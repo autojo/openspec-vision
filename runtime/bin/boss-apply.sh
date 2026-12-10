@@ -137,6 +137,11 @@ plan_paths_for() {
 # cmd_plan commit <change> [--project <name|path>] -- commit only the planning
 # artifacts. Code and runtime paths are never added or committed.
 cmd_plan() {
+  if [ "${1:-}" = "start" ]; then
+    shift
+    cmd_plan_start "$@"
+    return 0
+  fi
   local action="" change="" project_name="" arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift

@@ -115,15 +115,21 @@ SHALL NOT delete the OpenCode session, the worktree or the job state.
 - **THEN** its phase is cancelled and its worktree and session still exist for
   inspection
 
-### Requirement: The review role is read-only
+### Requirement: The review role cannot edit code
 
-The review role SHALL start with an OpenCode agent or permission set that
-denies editing and writing files, while the apply role may edit its worktree.
+The review role SHALL start with an OpenCode agent or permission set that denies
+editing code and any file outside `reviews/`; it SHALL be allowed to write its
+own review file under `reviews/`. The apply role may edit its worktree.
 
-#### Scenario: Reviewer tries to edit
+#### Scenario: Reviewer tries to edit code
 
-- **WHEN** a review job attempts to edit a file
+- **WHEN** a review job attempts to edit a source file
 - **THEN** the action is denied and the job can still report its findings
+
+#### Scenario: Reviewer writes its review
+
+- **WHEN** a review job writes `reviews/<sha>-independent.md`
+- **THEN** the write is allowed
 
 ### Requirement: The job path does not need Herdr
 

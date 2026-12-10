@@ -107,7 +107,8 @@ Configuration names four roles and maps each to a full selector
 vendor). The variant is the reasoning effort, for example
 `openai/gpt-6.2-sol#max`. `boss job start --role` resolves the selector and the
 OpenCode agent; `boss plan start` resolves the plan selector. The review agent
-denies edit/write and allows the read-only commands it needs (`git diff`,
+denies edits to code and to files outside `reviews/`, allows its own review
+file under `reviews/`, and allows the read-only commands it needs (`git diff`,
 reading files, tests). A same-vendor review is not independent; the loop change
 enforces the gap rule.
 

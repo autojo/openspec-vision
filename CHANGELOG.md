@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.5.0
+
+### Added
+
+- An additive OpenCode-only job path: `boss job start|status|collect|cancel`
+  runs an apply or review as an independent `opencode run` session with a full
+  model selector (`provider/model#variant`), a `boss/<change>` worktree, a
+  durable job state file, a detached waiter and a wake that continues the boss
+  session. No Herdr, ACP supervisor or tab is involved.
+- `boss plan start` starts an interactive planning session on the plan selector
+  without a worktree and prints its session id.
+- `[jobs]` role configuration for `plan`, `boss`, `apply` and `review`; the
+  review role reports a same-vendor review as a gap.
+- Installer support for the `boss-apply`, `boss-review` and `boss-plan` OpenCode
+  agent profiles. The review profile denies code edits and allows only
+  `reviews/**`.
+
 ## 1.4.3
 
 ### Added

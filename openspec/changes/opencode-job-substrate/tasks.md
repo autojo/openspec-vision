@@ -9,9 +9,10 @@
 - [ ] 1.2 Compare settle signals: the `opencode run` process exit versus the
       session stop state from `opencode session export`/`api`. Verifizieren: a
       throwaway run records which signal appears first and is reliable.
-- [ ] 1.3 Verify a review agent with edit/write denied can still run `git diff`,
-      read files and run the project's tests. Verifizieren: the denied edit
-      fails, the read commands succeed.
+- [ ] 1.3 Verify a review agent with code edits denied but `reviews/` writes
+      allowed can still run `git diff`, read files and run the project's tests.
+      Verifizieren: the code edit fails, the review-file write and the read
+      commands succeed.
 - [ ] 1.4 Verify model variants: `opencode run --model openai/gpt-6.2-sol#max`
       is accepted, an unknown variant fails, and agent-pinned variants versus
       `--model` precedence is recorded. Verifizieren: the throwaway runs show
@@ -65,10 +66,11 @@
 
 - [ ] 6.1 Map `plan`, `boss`, `apply` and `review` to full selectors and agents
       in the job configuration; plan and review may share `openai/gpt-6.2-sol#max`,
-      apply uses DeepSeek, and the review role is read-only. Verifizieren:
-      `boss job start --role` and the plan start pass the expected
-      `--model provider/model#variant`/`--agent`; an unknown variant fails; a
-      same-vendor review is reported as a gap rather than started as independent.
+      apply uses DeepSeek, and the review role uses `boss-review` (code edits
+      denied, `reviews/` allowed). Verifizieren: `boss job start --role` and
+      the plan start pass the expected `--model provider/model#variant`/`--agent`;
+      an unknown variant fails; a same-vendor review is reported as a gap rather
+      than started as independent.
 - [ ] 6.2 Add `boss plan start`: an interactive session on the plan selector
       without a worktree that may write `openspec/` and prints its session id.
       Verifizieren: with a stub `opencode`, the argv has no worktree, uses the
@@ -77,6 +79,11 @@
 - [ ] 6.3 Document the role mapping, the selector format and the fixed boss
       model. Verifizieren: the documented examples match the config keys and
       the help output.
+- [ ] 6.4 Install the OpenCode agent profiles `boss-apply`, `boss-review` and
+      `boss-plan` with `install.sh`; the review profile denies code edits and
+      allows `reviews/`. Verifizieren: the installer test finds all three files
+      in a temporary HOME and the review profile carries the two permission
+      rules; `boss job start --role review` passes `--agent boss-review`.
 
 ## 7. Documentation
 

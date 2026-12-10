@@ -7,6 +7,7 @@ boss_skill_src="$src/boss"
 runtime_src="$src/runtime/bin"
 runtime_lib_src="$src/runtime/lib"
 opencode_src="$src/commands/opencode"
+opencode_agents_src="$src/config/opencode/agents"
 claude_src="$src/commands/claude/boss"
 
 opencode_dir="$HOME/.config/opencode"
@@ -24,9 +25,10 @@ boss_skill_dirs=(
 boss_skill_marker=".vision-managed"
 runtime_files=(boss boss-lib.sh boss-waiter
   boss-apply.sh boss-status.sh boss-review.sh boss-run.sh boss-doctor.sh boss-mission.sh
-  boss-model.sh boss-acp)
+  boss-model.sh boss-acp boss-jobs.sh)
 runtime_lib_files=(boss_acp.py boss_model.py)
 opencode_commands_dir="$opencode_dir/commands"
+opencode_agents_dir="$opencode_dir/agents"
 claude_commands_dir="$claude_dir/commands/boss"
 config_dir="$HOME/.config/openspec-boss"
 state_dir="${BOSS_STATE_DIR:-$HOME/.local/state/openspec-boss}"
@@ -237,6 +239,16 @@ install_wrappers() {
   info "installed the boss command wrappers"
 }
 
+install_agents() {
+  local file
+  mkdir -p -- "$opencode_agents_dir"
+  for file in "$opencode_agents_src"/boss-*.md; do
+    [ -e "$file" ] || continue
+    copy_file "$file" "$opencode_agents_dir/$(basename -- "$file")" 0644
+  done
+  info "installed the boss OpenCode agents"
+}
+
 verify_install() {
   local bad=0 dir name file target
   local -a check_dirs=("${skill_dirs[@]}")
@@ -280,6 +292,16 @@ verify_install() {
       bad=1
     fi
   done
+  if [ "$no_boss_skill" -eq 0 ]; then
+    for file in "$opencode_agents_src"/boss-*.md; do
+      [ -e "$file" ] || continue
+      target="$opencode_agents_dir/$(basename -- "$file")"
+      if [ ! -f "$target" ] || [ -L "$target" ]; then
+        fail "verification failed: $target is not a regular file"
+        bad=1
+      fi
+    done
+  fi
   [ "$bad" -eq 0 ]
 }
 
@@ -292,6 +314,7 @@ install_all() {
   install_vision_skill
   if [ "$no_boss_skill" -eq 0 ]; then
     install_boss_skill
+    install_agents
   else
     info "skipping the boss skill (--no-boss-skill)"
   fi
@@ -352,6 +375,10 @@ uninstall_all() {
   done
   rm -f -- "$bin_dir/.boss-runtime-commit" "$bin_dir/.boss-runtime-origin"
   info "removed the boss runtime from $bin_dir"
+  if [ -d "$opencode_agents_dir" ]; then
+    rm -f -- "$opencode_agents_dir"/boss-*.md
+    info "removed the boss OpenCode agents"
+  fi
   remove_wrappers
   info "kept config $config_dir and state $state_dir"
 }

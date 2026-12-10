@@ -88,6 +88,26 @@ case "${1:-} ${2:-}" in
   "--version ")
     printf '%s\n' "${OPENCODE_STUB_VERSION:-opencode v2.1.1}"
     ;;
+  "run "*)
+    if [ -n "${OPENCODE_RUN_LOG:-}" ]; then
+      printf '%s\n' "$*" >>"$OPENCODE_RUN_LOG"
+    fi
+    case "$*" in
+      *"#nope"*) printf '%s\n' '{"error":"unknown model variant"}' >&2; exit 1 ;;
+    esac
+    printf '{"type":"step_start","sessionID":"%s"}\n' "${OPENCODE_STUB_SESSION_ID:-ses_stub_job}"
+    if [ -n "${OPENCODE_STUB_VERDICT_REL:-}" ] \
+       && printf '%s' "$*" | grep -q -- '--model '; then
+      mkdir -p "$(dirname "$OPENCODE_STUB_VERDICT_REL")" 2>/dev/null || true
+      verdict_text="${OPENCODE_STUB_VERDICT:-}"
+      [ -n "$verdict_text" ] || verdict_text='{"verdict":"clean","findings":[]}'
+      printf '%s\n' "$verdict_text" >"$OPENCODE_STUB_VERDICT_REL"
+    fi
+    if [ -n "${OPENCODE_STUB_JOB_SLEEP:-}" ]; then sleep "$OPENCODE_STUB_JOB_SLEEP"; fi
+    printf '{"type":"step_finish","sessionID":"%s","part":{"reason":"stop","cost":0.01,"tokens":{"input":1,"output":1}}}\n' \
+      "${OPENCODE_STUB_SESSION_ID:-ses_stub_job}"
+    exit 0
+    ;;
   "debug config")
     if [ -n "${OPENCODE_STUB_CWD_LOG:-}" ]; then
       printf 'debug:%s\n' "$PWD" >>"$OPENCODE_STUB_CWD_LOG"
@@ -1747,8 +1767,8 @@ check_eq "retarget project: next wake uses target" "boss-otherproj" \
   "$(HERDR_AGENTS_JSON="$AGENTS_PROJ" run_lib boss_resolve_agent \
     "$RET4/applies/$(run_lib sha1_hex "$PT")-cross-project-retarget.json" | sed -n '1p')"
 
-check_eq "retarget wrapper count" "18" "$(ls "$ROOT/commands/opencode"/boss-*.md | wc -l | tr -d ' ')"
-check_eq "retarget claude wrapper count" "18" "$(ls "$ROOT/commands/claude/boss"/*.md | wc -l | tr -d ' ')"
+check_eq "retarget wrapper count" "20" "$(ls "$ROOT/commands/opencode"/boss-*.md | wc -l | tr -d ' ')"
+check_eq "retarget claude wrapper count" "20" "$(ls "$ROOT/commands/claude/boss"/*.md | wc -l | tr -d ' ')"
 help_out="$(run_boss_fail --help)"
 check_contains "retarget: help" "boss retarget" "$help_out"
 
@@ -4144,6 +4164,11 @@ for tool in opencode claude; do
   check_regular_file "installer boss: $tool vision SKILL.md" \
     "$(dirname "$dir")/vision/SKILL.md"
 done
+check_regular_file "installer boss: apply agent" "$IB/.config/opencode/agents/boss-apply.md"
+check_regular_file "installer boss: review agent" "$IB/.config/opencode/agents/boss-review.md"
+check_regular_file "installer boss: plan agent" "$IB/.config/opencode/agents/boss-plan.md"
+check_contains "installer boss: review is read-only" "resource: \"reviews/**\"" \
+  "$(cat "$IB/.config/opencode/agents/boss-review.md" 2>/dev/null)"
 before="$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"
 if out="$(install_in "$IB")"; then ok; else bad "installer boss: second run failed: $out"; fi
 check_eq "installer boss: idempotent" "$before" "$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"
@@ -5879,6 +5904,103 @@ MSTATE2="$TMP/model-mission-state"; mkdir -p "$MSTATE2"
 out="$(BOSS_CONFIG="$MISCONF" HERDR_AGENTS_JSON="$ACP_AGENTS" run_boss_state "$MSTATE2" mission next v1 --project "$MIP" --skip-reconcile 2>&1)"
 check_contains "mission: model error reported" "model_not_offered" "$out"
 check_eq "mission: no fallback state" "no" "$([ -f "$(acp_state "$MSTATE2" "$MIP" mission-model)" ] && echo yes || echo no)"
+
+# 79. OpenCode jobs: state, start, waiter/wake, result, review, cancel,
+# plan start, fail-closed start and concurrent state writes.
+P_JOB="$TMP/project-job"
+make_git_project "$P_JOB"
+make_change "$P_JOB" job-apply '- [ ] 1.1 Code.'
+plan_commit "$P_JOB" job-apply >/dev/null
+JCONF="$TMP/jobs.toml"
+cat >"$JCONF" <<'EOF'
+[jobs]
+apply = "deepseek/deepseek-flash"
+review = { selector = "openai/gpt-6.2-sol#max", agent = "boss-review" }
+plan = { selector = "openai/gpt-6.2-sol#max", agent = "boss-plan" }
+EOF
+JSTATE="$TMP/job-state"; mkdir -p "$JSTATE"
+JLOG="$TMP/job-run.log"; : >"$JLOG"
+job_boss() {
+  BOSS_CONFIG="$JCONF" OPENCODE_RUN_LOG="$JLOG" \
+  OPENCODE_STUB_SESSION_ID="ses_job_1" OPENCODE_SESSION_ID="ses_boss_1" \
+    run_boss_state "$@"
+}
+job_fail() {
+  BOSS_CONFIG="$JCONF" OPENCODE_RUN_LOG="$JLOG" \
+  OPENCODE_STUB_SESSION_ID="ses_job_1" OPENCODE_SESSION_ID="ses_boss_1" \
+    run_boss_fail_state "$@"
+}
+JHASH="$(run_lib sha1_hex "$P_JOB")"
+JSF="$JSTATE/jobs/$JHASH-job-apply-apply.json"
+out="$(OPENCODE_STUB_JOB_SLEEP=1 job_boss "$JSTATE" job start job-apply --role apply --project "$P_JOB" --prompt "Apply it.")"
+check_eq "job apply: started" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "job apply: selector" "deepseek/deepseek-flash" "$(printf '%s' "$out" | jq -r '.selector')"
+check_eq "job apply: session" "ses_job_1" "$(printf '%s' "$out" | jq -r '.session_id')"
+JWT="$(printf '%s' "$out" | jq -r '.worktree')"
+check_eq "job apply: worktree exists" "1" "$([ -d "$JWT" ] && printf 1 || printf 0)"
+check_eq "job apply: branch exists" "1" \
+  "$(git -C "$P_JOB" branch --list 'boss/job-apply' | wc -l | tr -d ' ')"
+check_contains "job apply: argv has model" "--model deepseek/deepseek-flash" "$(cat "$JLOG")"
+sleep 4
+out="$(job_boss "$JSTATE" job status job-apply --role apply --project "$P_JOB" --json)"
+check_eq "job apply: settled" "settled" "$(printf '%s' "$out" | jq -r '.phase')"
+check_eq "job apply: end_turn" "end_turn" "$(printf '%s' "$out" | jq -r '.result.status')"
+check_eq "job apply: session kept" "ses_job_1" "$(printf '%s' "$out" | jq -r '.session_id')"
+check_eq "job apply: wake attempted" "1" "$(printf '%s' "$out" | jq -r '.wake.attempts')"
+check_contains "job apply: wake continues boss" "--session ses_boss_1" "$(cat "$JLOG")"
+out="$(job_boss "$JSTATE" job collect job-apply --role apply --project "$P_JOB")"
+check_eq "job apply: collect" "end_turn" "$(printf '%s' "$out" | jq -r '.status')"
+
+# Review: another vendor, read-only agent, structured verdict.
+out="$(OPENCODE_STUB_JOB_SLEEP=1 OPENCODE_STUB_VERDICT_REL="reviews/verdict.json" \
+  job_boss "$JSTATE" job start job-apply --role review --project "$P_JOB" \
+  --prompt "Review it." --review-file reviews/verdict.json)"
+check_eq "job review: selector" "openai/gpt-6.2-sol#max" "$(printf '%s' "$out" | jq -r '.selector')"
+check_eq "job review: agent" "boss-review" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "job review: independent" "true" "$(printf '%s' "$out" | jq -r '.independent')"
+sleep 4
+out="$(job_boss "$JSTATE" job status job-apply --role review --project "$P_JOB" --json)"
+check_eq "job review: verdict" "clean" "$(printf '%s' "$out" | jq -r '.result.verdict')"
+check_eq "job review: review file" "reviews/verdict.json" "$(printf '%s' "$out" | jq -r '.result.review_file')"
+out="$(job_boss "$JSTATE" job collect job-apply --role review --project "$P_JOB")"
+check_eq "job review: collect verdict" "clean" "$(printf '%s' "$out" | jq -r '.verdict')"
+
+# Cancel keeps the session, worktree and state.
+out="$(OPENCODE_STUB_JOB_SLEEP=20 job_boss "$JSTATE" job start job-apply --role apply --project "$P_JOB" --prompt "Slow.")"
+check_eq "job cancel: started" "started" "$(printf '%s' "$out" | jq -r '.status')"
+out="$(job_boss "$JSTATE" job cancel job-apply --role apply --project "$P_JOB")"
+check_eq "job cancel: status" "cancelled" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "job cancel: phase" "cancelled" "$(jq -r '.phase' "$JSF")"
+check_eq "job cancel: state kept" "1" "$([ -f "$JSF" ] && printf 1 || printf 0)"
+check_eq "job cancel: worktree kept" "1" "$([ -d "$JWT" ] && printf 1 || printf 0)"
+
+# Plan start: interactive, no worktree, plan selector and agent.
+out="$(OPENCODE_STUB_JOB_SLEEP=1 job_boss "$JSTATE" plan start "vision job" --project "$P_JOB" --json)"
+check_eq "job plan: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "job plan: selector" "openai/gpt-6.2-sol#max" "$(printf '%s' "$out" | jq -r '.selector')"
+check_eq "job plan: session" "ses_job_1" "$(printf '%s' "$out" | jq -r '.session_id')"
+check_contains "job plan: agent" "--agent boss-plan" "$(cat "$JLOG")"
+check_not_contains "job plan: no worktree" "--worktree" "$(cat "$JLOG")"
+
+# An unavailable variant fails closed and leaves no running job.
+err="$(job_fail "$JSTATE" job start job-apply --role apply --project "$P_JOB" --selector openai/gpt-6.2-sol#nope 2>&1)"
+check_contains "job start: unknown variant" "job_start_failed" "$err"
+check_eq "job start: no running job" "failed" "$(jq -r '.phase' "$JSF")"
+
+# Two concurrent state writers leave a valid, counted document.
+JCONC="$JSTATE/jobs/concurrent.json"; mkdir -p "$(dirname "$JCONC")"
+jq -n '{n:0}' >"$JCONC"
+( BOSS_STATE_DIR="$JSTATE" BOSS_CONFIG="$JCONF" bash -c \
+  '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-jobs.sh"; job_state_update "$2" ".n += 1"' \
+  _ "$ROOT" "$JCONC" ) &
+JOB_P1=$!
+( BOSS_STATE_DIR="$JSTATE" BOSS_CONFIG="$JCONF" bash -c \
+  '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-jobs.sh"; job_state_update "$2" ".n += 1"' \
+  _ "$ROOT" "$JCONC" ) &
+JOB_P2=$!
+wait "$JOB_P1" "$JOB_P2"
+check_eq "job state: concurrent count" "2" "$(jq -r '.n' "$JCONC")"
+check_eq "job state: concurrent valid" "0" "$(jq -e . "$JCONC" >/dev/null 2>&1; echo $?)"
 
 # --------------------------------------------------------------- result ---
 

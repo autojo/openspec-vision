@@ -908,6 +908,31 @@ During a run: **conservative, reversible, journaled, reported, no stop**.
   change nothing. Otherwise it continues without human input.
 <!-- shared:run:end -->
 
+## OpenCode jobs (additive)
+
+The runtime also exposes an OpenCode-only job path that does not use Herdr, ACP
+or a tab. It is additive; the Herdr path above remains in force until the
+OpenCode-only cutover.
+
+- `boss job start <change> --role apply|review` creates or reuses the change's
+  `boss/<change>` worktree, starts an `opencode run` session with the role's
+  full selector (`provider/model#variant`) and agent, records the session id in
+  the job state, and starts a detached waiter.
+- The waiter writes the structured result and wakes the boss by continuing
+  `$OPENCODE_SESSION_ID`; it retries a failed wake while the result stays
+  readable. `boss job status` reads the state, `boss job collect` returns only
+  the JSON result, and `boss job cancel` keeps the session, worktree and state.
+- A review job must carry `verdict` (`clean`/`findings`) and `review_file`; a
+  review without a verdict is rejected. The `boss-review` agent denies code
+  edits and allows `reviews/**`; `boss-apply` applies and `boss-plan` plans.
+- `boss plan start <scope>` starts an interactive planning session on the plan
+  selector without a worktree and prints its session id. Planning may write
+  `openspec/`, not code.
+- Configure the roles under `[jobs]`; `plan` and `review` may share a selector,
+  but the review vendor must differ from the apply vendor for an independent
+  review. The root `opencode.jsonc` model does not retain a `#variant`, so pin
+  it here or on the agent/session.
+
 ## Guardrails
 
 - Run one change at a time; an Executer gets exactly one change.

@@ -584,6 +584,59 @@ apply tab in that worktree workspace, reports each closed tab, and leaves
 unrelated tabs in the base workspace untouched. Doctor never runs
 `openspec init`; it only reports the command.
 
+## OpenCode jobs
+
+`boss` also has an additive OpenCode-only path that needs no Herdr, ACP
+supervisor or tab. It starts an apply or review as an independent OpenCode
+session, pins the role's full model selector, records the session and worktree
+in a job state file, and wakes the boss by continuing the boss's own OpenCode
+session.
+
+```bash
+boss job start <change> --role apply|review [--project <name|path>] [--prompt <text>]
+boss job status <change> [--role apply|review] [--project <name|path>] [--json]
+boss job collect <change> --role apply|review [--project <name|path>]
+boss job cancel <change> --role apply|review [--project <name|path>]
+boss plan start <scope> [--project <name|path>]
+```
+
+The roles live under `[jobs]` in `boss.toml`; each value is a full selector
+`provider/model#variant`, where the variant is the reasoning effort:
+
+```toml
+[jobs]
+apply = "deepseek/deepseek-flash"
+review = { selector = "openai/gpt-6.2-sol#max", agent = "boss-review" }
+plan = { selector = "openai/gpt-6.2-sol#max", agent = "boss-plan" }
+boss = "openai/gpt-6.2-sol#max"
+```
+
+The variant must be pinned here or on the session/agent; the root `model`
+default in `opencode.jsonc` does not retain it. An unknown variant fails the
+start instead of falling back to another effort. `./install.sh` installs the
+three OpenCode agent profiles: `boss-apply`, `boss-review` and `boss-plan`. The
+review agent denies code edits and allows only `reviews/**` writes.
+
+A job creates (or reuses) the change's `boss/<change>` worktree, starts
+`opencode run` there and stores the job in
+`$BOSS_STATE_DIR/jobs/<project-hash>-<change>-<role>.json`: phase, session id,
+worktree, branch, base/reviewed SHA, selector, agent, round, pid, waiter and
+result. The OpenCode JSON stream supplies the session id. A detached waiter
+waits for the process, records a structured result and continues the boss
+session with `opencode run --session "$OPENCODE_SESSION_ID"`; a failed wake is
+retried with backoff while the result stays readable.
+
+`collect` returns only the JSON result (`status`, `stop_reason`, `session_id`,
+`selector`, `worktree`, `cost_usd`, `tokens`). A review job also carries
+`verdict` (`clean` or `findings`) and `review_file`; a review without a verdict
+is rejected by `collect`. `cancel` stops the turn and waiter but keeps the
+session, worktree and state.
+
+`boss plan start` starts an interactive planning session on the plan selector
+without a worktree; it prints the session id and the `opencode --session <id>`
+command to continue. Planning may write `openspec/`, but not code. The existing
+Herdr/ACP path is unchanged while the OpenCode-only skill is built.
+
 ## Test gate
 
 `boss review` and `boss finish` run the project's test command with a persistent,

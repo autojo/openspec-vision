@@ -26,7 +26,7 @@ BIN_DIR="$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")"
 # The commands are split by area into modules next to this script. They only
 # define functions, so the order does not matter; splitting keeps one file from
 # growing past what a review can hold at once.
-for _boss_module in apply status review run doctor mission model; do
+for _boss_module in apply status review run doctor mission model jobs; do
   # shellcheck source=./boss-apply.sh
   . "$BOSS_LIB_DIR/boss-$_boss_module.sh"
 done
@@ -40,6 +40,11 @@ boss -- control session for OpenSpec apply cycles (see README.md)
 Usage:
   boss dispatch <change> [--project <name|path>] [--runner <name>] [--note <text>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]
   boss plan commit <change> [--project <name|path>]
+  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--selector <provider/model[#variant]>] [--agent <name>] [--json]
+  boss job start <change> --role apply|review [--project <name|path>] [--prompt <text>] [--prompt-file <path>] [--selector <provider/model[#variant]>] [--agent <name>] [--boss-session <id>] [--review-file <path>]
+  boss job status <change> [--role apply|review] [--project <name|path>] [--json]
+  boss job collect <change> --role apply|review [--project <name|path>]
+  boss job cancel <change> --role apply|review [--project <name|path>]
   boss status [<change>] [--project <name|path>] [--json]
   boss review <change> [--project <name|path>] [--json]
   boss model list [--project <name|path>] [--json]
@@ -417,6 +422,7 @@ main() {
     config-json) shift; config_json "$@" ;;
     dispatch) shift; cmd_dispatch "$@" ;;
     plan) shift; cmd_plan "$@" ;;
+    job) shift; cmd_job "$@" ;;
     status) shift; cmd_status "$@" ;;
     review) shift; cmd_review "$@" ;;
     model) shift; cmd_model "$@" ;;
