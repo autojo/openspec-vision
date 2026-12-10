@@ -998,7 +998,10 @@ committed diff, the change's proposal/specs/design/tasks, the tests and the
 project's `AGENTS.md`, judges arithmetic, spec coverage, user-visible wording
 and whether each test could fail, and writes `reviews/<sha>-independent.md`,
 starting `# Independent review by <model> - not a verdict`; it never edits code
-and never commits. Write each finding into that change's `tasks.md` and send it
+and never commits. The Explorer commits `reviews/<sha>-independent.md` on the
+apply branch - with the fix or as its own `docs(review)` commit - before
+`boss finish`, so the worktree cleanup does not discard it. Write each finding
+into that change's `tasks.md` and send it
 to the applying agent with `boss retrigger` - never fix it by hand in the
 Explorer session and never start a fresh dispatch. Commit the fix and ask the
 same session again, so it sees its own earlier findings and the new commit;

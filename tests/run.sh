@@ -2887,7 +2887,7 @@ $(cat "$TMP/shared-run.diff")
   awk 'FNR==NR { if (\$0==\"<!-- shared:run:begin -->\") {inb=1; next} if (\$0==\"<!-- shared:run:end -->\") {inb=0; next} if (inb) block=block \$0 \"\\n\"; next } \$0==\"<!-- shared:run:begin -->\" {print; printf \"%s\", block; skip=1; next} \$0==\"<!-- shared:run:end -->\" {skip=0} !skip' vision/SKILL.md boss/SKILL.md > boss/SKILL.md.new && mv boss/SKILL.md.new boss/SKILL.md"
 fi
 
-# 57. The independent review before deploy is in the shared block, both skills
+# 57a. The independent review before deploy is in the shared block, both skills
 # and the README: another vendor's model, a review file that is not a verdict,
 # the applying agent as the fixer, the open session and the reply.
 readme="$(cat "$ROOT/README.md")"
@@ -2902,12 +2902,14 @@ for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
   check_contains "independent review ($name): task list" "tasks.md" "$doc"
   check_contains "independent review ($name): same session" "same session again" "$doc"
   check_contains "independent review ($name): reply" "in your reply" "$doc"
+  check_contains "independent review ($name): review file committed" "Explorer commits" "$doc"
 done
 check_contains "independent review (readme): heading" "Independent review before deploy" "$readme"
 check_contains "independent review (readme): file" "reviews/<sha>-independent.md" "$readme"
 check_contains "independent review (readme): not a verdict" "# Independent review by <model> - not a verdict" "$readme"
 check_contains "independent review (readme): other vendor" '`openai/gpt-6.2-sol` against a DeepSeek apply' "$readme"
 check_contains "independent review (readme): reply" "is named in the reply to the operator" "$readme"
+check_contains "independent review (readme): review file committed" "Explorer commits the file" "$readme"
 
 # 58. Plan commit commits only the plan paths; clean and dirty-code cases.
 P_WT="$TMP/project-worktree"

@@ -166,7 +166,8 @@ review on a model of another vendor: `[model_roles] second_review`, for example
 committed diff, the change artifacts, the tests and the project's `AGENTS.md`,
 and writes `reviews/<sha>-independent.md` beginning
 `# Independent review by <model> - not a verdict`; it never edits code and never
-commits.
+commits. The Explorer commits the file on the apply branch before `boss finish`,
+so the worktree cleanup does not discard it.
 
 A finding goes into the change's `tasks.md` and back to the same apply with
 `boss retrigger`, never to a fresh dispatch and never fixed by hand in the
@@ -364,7 +365,7 @@ mode = ""
 [runners.openai-review]
 start = "acp"
 command = "opencode"
-model = "openai/gpt-6.2-astra"
+model = "openai/gpt-6.2-sol"
 effort = "xhigh"
 mode = ""
 

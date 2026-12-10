@@ -30,6 +30,12 @@ test could fail.
 - **THEN** it has written `reviews/<sha>-independent.md`, beginning with
   `# Independent review by <model> - not a verdict`
 
+#### Scenario: Review file survives finish
+
+- **WHEN** the review file exists and `boss finish` removes the worktree
+- **THEN** the Explorer has committed the file on the apply branch with the fix
+  or in its own `docs(review)` commit, so the cleanup does not discard it
+
 ### Requirement: A finding goes to the existing apply
 
 A finding from the independent review SHALL be written into the change's

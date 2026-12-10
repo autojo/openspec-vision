@@ -60,6 +60,11 @@
       install prints the installed commit. Verify `boss --version` prints
       `e21fb56-dirty` (the checkout) and both `.boss-runtime-commit` and
       `.boss-runtime-origin` exist next to the installed binary.
+- [x] 3.7 Make the review file survive `boss finish`: the Explorer commits
+      `reviews/<sha>-independent.md` on the apply branch before finish; the
+      shared block, README, spec delta and regression check say so. Verify the
+      text assertions include "Explorer commits" and the block stays
+      byte-identical.
 
 ## Workflow follow-up
 

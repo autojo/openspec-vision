@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.3
+
+### Added
+
+- The shared RUN procedure runs one independent review on a model of another
+  vendor after the Explorer's review and the commit, before `boss finish` and
+  any deploy. It is a subagent on the `[model_roles] second_review` model, reads
+  the committed diff, artifacts, tests and `AGENTS.md`, writes
+  `reviews/<sha>-independent.md` (`# Independent review by <model> - not a
+  verdict`) and never edits or commits. A finding goes into `tasks.md` and back
+  to the applying agent through `boss retrigger`; the same reviewer session is
+  asked again until it reports nothing left. The Explorer commits the review
+  file on the apply branch before finish so cleanup does not discard it, names
+  the other model in the reply, and reports a same-vendor review as a gap.
+- The P5 `## Runner Policy` guidance names the `second_review` role on another
+  vendor or records the gap.
+
 ## 1.4.2
 
 ### Added

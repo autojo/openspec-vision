@@ -27,7 +27,8 @@ SHALL NOT present the review as independent.
 The vision skill's shared RUN block SHALL carry the same independent-review
 loop as the boss skill: after the Explorer's review and the commit, before
 `boss finish` and any deploy, with the finding fixed by the applying agent, the
-same reviewer session re-checking, and the other model reported.
+same reviewer session re-checking, the other model reported, and the review file
+committed on the apply branch before the worktree is removed.
 
 #### Scenario: Loop present in the shared block
 
