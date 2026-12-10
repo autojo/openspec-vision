@@ -20,6 +20,11 @@ process can continue the boss session. `opencode session list` shows top-level
 sessions, which is what `opencode run --session` creates. The boss is an
 OpenCode agent with a fixed model.
 
+OpenCode expresses reasoning effort as a model variant: `opencode run --model
+openai/gpt-6.2-sol#max`. The variant must be pinned on the session, agent or job;
+the root `model` default does not retain it. GPT-6.2 Sol offers `low`, `medium`,
+`high`, `xhigh` and `max`; an unknown variant is a model-resolution error.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -94,18 +99,41 @@ small and observable; it is not a scheduler.
 *Alternative rejected:* a harness subagent as the waiter (does not exist outside
 the boss turn), or a plugin (deferred until the waiter path is proven).
 
-### 5. Roles map to models, and review is read-only
+### 5. Roles map to full model selectors, and review is read-only
 
-Configuration names three roles: `boss` (fixed orchestration model), `apply`
-(DeepSeek) and `review` (GPT Sol, another vendor). `boss job start --role`
-resolves the model and the OpenCode agent. The review agent denies edit/write
-and allows the read-only commands it needs (`git diff`, reading files, tests).
-A same-vendor review is not independent; the loop change enforces the gap rule.
+Configuration names four roles and maps each to a full selector
+(`provider/model#variant`): `plan` (strong, own interactive session), `boss`
+(fixed orchestration model), `apply` (DeepSeek) and `review` (GPT Sol, another
+vendor). The variant is the reasoning effort, for example
+`openai/gpt-6.2-sol#max`. `boss job start --role` resolves the selector and the
+OpenCode agent; `boss plan start` resolves the plan selector. The review agent
+denies edit/write and allows the read-only commands it needs (`git diff`,
+reading files, tests). A same-vendor review is not independent; the loop change
+enforces the gap rule.
+
+The selector is passed verbatim to `opencode run --model`, stored in the job or
+plan state, and shown by status. An unknown variant fails at model resolution;
+the CLI does not fall back. Pinning on the agent is possible and is the
+fallback when a session is started outside the job CLI.
 
 *Alternative rejected:* a single model with role prompts; it cannot enforce the
-vendor separation or the read-only boundary.
+vendor separation, the read-only boundary or the effort. *Alternative
+rejected:* a root `model` default with a separate `--effort` flag; OpenCode
+does not have one and the root default drops the variant.
 
-### 6. The result contract is JSON
+### 6. Planning is an interactive session, not a job
+
+Planning is a conversation: the user talks to the plan session, the session
+writes `openspec/changes/...`, and the result is a committed plan. It therefore
+does not use the job waiter or a worktree. `boss plan start <scope>` creates a
+top-level OpenCode session with the plan selector and the planning agent, prints
+the session id, and stops; the user continues there. The boss reads the
+resulting `openspec status` later and never plans.
+
+*Alternative rejected:* run planning as a job with a waiter; it would force the
+user to talk to the job through the boss and hide the plan session.
+
+### 7. The result contract is JSON
 
 The job writes a JSON object with `status` (`end_turn`, `failed`, `cancelled`),
 `session_id`, `model`, `worktree`, `stop_reason`, usage if available, and for
@@ -124,8 +152,12 @@ boss to read the review.
   the result remains in state; a later `boss job status` reconciles.
 - **A session can be orphaned** → the session id and worktree stay in state;
   `cancel` and a doctor check can report it. No automatic deletion in v1.
-- **Cost of a wrong model** → models are pinned per role and checked before the
-  first prompt; a missing model fails the start, not a silent fallback.
+- **Cost of a wrong model or effort** → selectors are pinned per role and
+  checked before the first prompt; a missing model or variant fails the start,
+  not a silent fallback. `#max` raises reasoning tokens and cost.
+- **The variant is not always visible in session metadata** → the state records
+  the requested selector and the CLI is the authority; the spike checks what the
+  session export exposes.
 - **Two orchestration paths during the rebuild** → this path is additive and
   unused by the skills until the cutover; the old path keeps working.
 
@@ -148,3 +180,6 @@ commit restores the old path. The old runtime is not modified.
   session's stop state through `opencode session export`/`api`? (Spike.)
 - Does an `--agent` with edit/write denied still allow the review to run
   `git diff` and tests? (Spike.)
+- Does `--agent` with a pinned `model#variant` override or merge with a
+  `--model` selector, and does the session export expose the effective variant?
+  (Spike.)

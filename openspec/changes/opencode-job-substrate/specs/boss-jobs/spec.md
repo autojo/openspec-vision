@@ -2,35 +2,65 @@
 
 ## Purpose
 
-Runs apply and review work as independent OpenCode sessions with pinned models,
-durable state, a detached waiter and a structured result the boss can route
-without reviewing the code itself.
+Runs apply and review work as independent OpenCode jobs and starts the
+interactive planning session, all with pinned model selectors, durable state, a
+detached waiter and a structured result the boss can route without reviewing the
+code itself.
 
 ## ADDED Requirements
 
 ### Requirement: Job start pins role, model and worktree
 
 A job start SHALL create or reuse the change's worktree, start an OpenCode
-session through `opencode run --session`, and pin the model named by the job's
-role. It SHALL record the returned session id before the first turn can settle.
+session through `opencode run --session`, and pin the full model selector
+(`provider/model#variant`) named by the job's role. It SHALL record the returned
+session id before the first turn can settle.
 
 #### Scenario: New apply job
 
 - **WHEN** the boss starts an apply job for a change
-- **THEN** the job has a worktree, a session id and the apply role's model, and
-  its state phase is running
+- **THEN** the job has a worktree, a session id and the apply role's model
+  selector, and its state phase is running
 
 #### Scenario: Model or session cannot start
 
-- **WHEN** the configured model is unavailable or the session cannot be created
+- **WHEN** the configured selector, its variant or the session cannot be
+  created
 - **THEN** the start fails with a named error and leaves no job in a running
   phase
+
+### Requirement: Role selectors pin model and effort
+
+The job configuration SHALL map `plan`, `boss`, `apply` and `review` to a full
+model selector (`provider/model#variant`), where the variant is the reasoning
+effort. The plan selector SHALL start an interactive planning session without a
+worktree; the boss selector is the fixed boss session model. A selector whose
+variant the model does not offer SHALL fail the start, and status SHALL show the
+selector that was used.
+
+#### Scenario: GPT Sol at maximum effort
+
+- **WHEN** the plan or review role is configured as `openai/gpt-6.2-sol#max`
+- **THEN** the OpenCode session starts with that selector and the state records
+  the variant `max`
+
+#### Scenario: Unknown variant
+
+- **WHEN** a role names a variant the model does not offer
+- **THEN** the start fails with a named error instead of falling back to the
+  default effort
+
+#### Scenario: Planning session
+
+- **WHEN** the boss starts the planning role
+- **THEN** an interactive session runs on the plan selector without a worktree
+  and may write `openspec/`, while the boss does not plan
 
 ### Requirement: Job state is durable
 
 The job state SHALL carry the change, role, phase, session id, worktree,
-branch, base SHA, model, round and waiter pid, and SHALL remain readable after
-the boss session restarts.
+branch, base SHA, model selector, round and waiter pid, and SHALL remain
+readable after the boss session restarts.
 
 #### Scenario: Boss restarts during a job
 
@@ -60,7 +90,7 @@ pane.
 ### Requirement: Jobs return a structured result
 
 A settled job SHALL record a JSON result with the stop status, session id and
-model. A review job SHALL additionally carry a machine readable verdict
+model selector. A review job SHALL additionally carry a machine readable verdict
 (`clean` or `findings`) and the path of its review file, so the boss can route
 it without reading the review prose.
 

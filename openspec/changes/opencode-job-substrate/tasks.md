@@ -12,6 +12,11 @@
 - [ ] 1.3 Verify a review agent with edit/write denied can still run `git diff`,
       read files and run the project's tests. Verifizieren: the denied edit
       fails, the read commands succeed.
+- [ ] 1.4 Verify model variants: `opencode run --model openai/gpt-6.2-sol#max`
+      is accepted, an unknown variant fails, and agent-pinned variants versus
+      `--model` precedence is recorded. Verifizieren: the throwaway runs show
+      the accepted selector and the failure, and the session export shows which
+      variant was effective.
 
 ## 2. Job state and command surface
 
@@ -20,17 +25,18 @@
       Verifizieren: `boss job --help` lists all four and the wrapper-drift check
       is green.
 - [ ] 2.2 Define the per-job state file (change, role, phase, session id,
-      worktree, branch, base/reviewed SHA, model, round, waiter pid) with a
+      worktree, branch, base/reviewed SHA, model selector, round, waiter pid) with a
       process-unique temp write and the existing lock pattern. Verifizieren:
       a state read/write test survives two concurrent writers without corruption.
 
 ## 3. Start a job
 
 - [ ] 3.1 Create or reuse the change's worktree and start a session in it with
-      the role's model and agent; record the session id before the first turn.
+      the role's model selector and agent; record the session id before the
+      first turn.
       Verifizieren: with a stub `opencode`, the recorded argv contains
-      `run --session`, `--model` and the worktree directory; state phase is
-      running.
+      `run --session`, `--model openai/gpt-6.2-sol#max` and the worktree
+      directory; state phase is running and the selector is stored.
 - [ ] 3.2 Fail closed on an unavailable model, missing agent or failed session
       start, with a named error and no running job. Verifizieren: the failure
       cases leave no `running` state and print the error code.
@@ -55,16 +61,22 @@
       keeps session, worktree and state. Verifizieren: after cancel the phase is
       cancelled and the worktree and state still exist.
 
-## 6. Roles and models
+## 6. Roles, selectors and planning
 
-- [ ] 6.1 Map `boss`, `apply` and `review` roles to models and agents in the job
-      configuration; apply uses DeepSeek, review uses GPT Sol on another vendor,
-      and the review role is read-only. Verifizieren: `boss job start --role`
-      passes the expected `--model`/`--agent`, and a same-vendor review is
-      reported as a gap rather than started as independent.
-- [ ] 6.2 Document the role mapping and the fixed boss model in the job docs.
-      Verifizieren: the documented `boss job start` examples match the config
-      keys the code reads.
+- [ ] 6.1 Map `plan`, `boss`, `apply` and `review` to full selectors and agents
+      in the job configuration; plan and review may share `openai/gpt-6.2-sol#max`,
+      apply uses DeepSeek, and the review role is read-only. Verifizieren:
+      `boss job start --role` and the plan start pass the expected
+      `--model provider/model#variant`/`--agent`; an unknown variant fails; a
+      same-vendor review is reported as a gap rather than started as independent.
+- [ ] 6.2 Add `boss plan start`: an interactive session on the plan selector
+      without a worktree that may write `openspec/` and prints its session id.
+      Verifizieren: with a stub `opencode`, the argv has no worktree, uses the
+      plan selector and the planning agent, and the command leaves the user a
+      resumable session id.
+- [ ] 6.3 Document the role mapping, the selector format and the fixed boss
+      model. Verifizieren: the documented examples match the config keys and
+      the help output.
 
 ## 7. Documentation
 
@@ -75,8 +87,9 @@
 
 ## 8. Integration
 
-- [ ] 8.1 Run an end-to-end job with a stub `opencode`: start apply, settle,
-      wake, start review, clean verdict, collect, cancel a second job. Verifizieren:
+- [ ] 8.1 Run an end-to-end flow with a stub `opencode`: start the plan
+      session, start apply, settle, wake, start review, clean verdict, collect,
+      cancel a second job. Verifizieren:
       the sequence creates no Herdr/ACP process and the full suite is green.
 
 ## Workflow follow-up

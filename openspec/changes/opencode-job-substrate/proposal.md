@@ -38,9 +38,15 @@ the old runtime.
 - Define the job result contract as JSON on stdout and in the state: a job ends
   `end_turn`, `failed` or `cancelled`, and a review job carries a machine
   readable verdict for the later review loop.
-- Pin roles to models in configuration: the boss model (fixed), the apply model
-  (DeepSeek) and the review model (GPT Sol), with the review role started as a
-  read-only OpenCode agent.
+- Pin roles to full model selectors (`provider/model#variant`) in
+  configuration: `plan` (strong, own interactive session), `boss` (fixed),
+  `apply` (DeepSeek) and `review` (GPT Sol, read-only). The variant is the
+  reasoning effort, for example `openai/gpt-6.2-sol#max`; an unknown variant
+  fails the start instead of silently using another effort.
+- Add `boss plan start` for the planning role: it starts an interactive
+  OpenCode session with the plan selector, without a worktree, so the vision
+  skill writes the OpenSpec artifacts and hands the change to the boss. The
+  boss itself never plans.
 - Cover the substrate with regression tests in a temporary HOME using a stub
   `opencode`, and document the commands and state fields.
 
@@ -52,9 +58,10 @@ or install a replacement runtime. Those are the follow-up changes
 
 ### New Capabilities
 
-- `boss-jobs`: the lifecycle of an independent OpenCode job: start, state,
-  waiter/wake, status, collect, cancel, model and worktree pinning, and the
-  structured result contract.
+- `boss-jobs`: the lifecycle of an independent OpenCode job and the shared role
+  selectors: start, state, waiter/wake, status, collect, cancel, model/variant
+  and worktree pinning, the planning-session start, and the structured result
+  contract.
 
 ### Modified Capabilities
 
@@ -66,7 +73,7 @@ them.
 
 - New `runtime/bin/boss-jobs.sh` (or an equivalent module) and its dispatch
   entry in `runtime/bin/boss`; `commands/commands.tsv` and the generated
-  wrappers.
+  wrappers, including `boss plan start`.
 - New job state directory under the existing boss state root, plus a small
   `[jobs]`/model-role configuration section.
 - `tests/run.sh` gains a stub `opencode` that records `run` arguments and can
