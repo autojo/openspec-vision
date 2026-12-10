@@ -173,14 +173,17 @@ boss to read the review.
 Rollback: the new command is additive; deleting its state and reverting the
 commit restores the old path. The old runtime is not modified.
 
-## Open Questions
+## Spike results
 
-- Does `opencode run --session <boss>` deliver a prompt to an idle session and
-  queue/fail predictably when it is busy? (Spike before the waiter.)
-- Is process exit a reliable settle signal, or should the waiter read the
-  session's stop state through `opencode session export`/`api`? (Spike.)
-- Does an `--agent` with edit/write denied still allow the review to run
-  `git diff` and tests? (Spike.)
-- Does `--agent` with a pinned `model#variant` override or merge with a
-  `--model` selector, and does the session export expose the effective variant?
-  (Spike.)
+- `opencode run --session <boss>` accepts a new prompt while the boss session
+  is running it; the session export contained the prompt and the call returned
+  0. The waiter still retries a failed call, because a busy turn can delay it.
+- The `opencode run` process writes `step_finish` (reason, cost, tokens) to its
+  JSON stream before it exits. The waiter waits for the process and reads that
+  final event; the session export is not needed for settle detection.
+- The installed `boss-review` agent refused a source-file edit and wrote
+  `reviews/spike.md`; reads and shell commands stayed available.
+- `--model` wins over an agent-pinned variant: an agent with
+  `openai/gpt-6.2-sol#high` plus `--model openai/gpt-6.2-sol#max` exported
+  `variant: "max"`. The session export exposes the effective variant, so the
+  job's selector is auditable.

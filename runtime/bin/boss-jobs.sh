@@ -37,8 +37,7 @@ job_role_config() {
   if [ -z "$selector" ]; then
     case "$role" in
       apply) selector="deepseek/deepseek-flash" ;;
-      review|plan) selector="openai/gpt-6.2-sol#max" ;;
-      boss) selector="" ;;
+      review|plan|boss) selector="openai/gpt-6.2-sol#max" ;;
       *) die_json "job_role_invalid" "unknown job role '$role'; use apply, review, plan or boss" ;;
     esac
   fi
