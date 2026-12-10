@@ -591,9 +591,11 @@ apply in the same workspace with `executer_busy`.
 7. **Finish** – if the review passes, handle the commit policy first:
    - Under `explorer`, commit exactly the reviewed change paths from the
      working tree, using the text of the apply's completion report as the
-     commit message. Do not commit unrelated paths. Then run `boss finish`.
-   - Under `agent`, verify the commits in `quality.git.commits`; then run
-     `boss finish`.
+     commit message. Do not commit unrelated paths.
+   - Under `agent`, verify the commits in `quality.git.commits`.
+   Before `boss finish` and before anything is deployed to dev or production,
+   run one independent review on a model of another vendor and resolve its
+   findings (see Independent review before deploy). Then run `boss finish`.
    `boss finish` closes the apply tab and cleans up; it needs the agent to be
    settled, nothing else. Under `explorer` it warns if the working tree is
    still dirty (it does not abort).
@@ -630,6 +632,24 @@ apply in the same workspace with `executer_busy`.
    `y`) or to end the apply (`boss finish <change> --force`), journal the
    decision with `boss journal` and continue. Never wait for the human. You
    make the decision, not the apply agent.
+
+#### Independent review before deploy
+
+After the Explorer's review passes and the work is committed, and before
+`boss finish` or any deploy to dev or production, run one independent review as
+a subagent on a model of another vendor - the `[model_roles] second_review`
+runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply. It reads the
+committed diff, the change's proposal/specs/design/tasks, the tests and the
+project's `AGENTS.md`, judges arithmetic, spec coverage, user-visible wording
+and whether each test could fail, and writes `reviews/<sha>-independent.md`,
+starting `# Independent review by <model> - not a verdict`; it never edits code
+and never commits. Write each finding into that change's `tasks.md` and send it
+to the applying agent with `boss retrigger` - never fix it by hand in the
+Explorer session and never start a fresh dispatch. Commit the fix and ask the
+same session again, so it sees its own earlier findings and the new commit;
+finish and deploy only when it reports nothing left. Name the other
+model in your reply - which model, what for, what it found - and report a gap
+rather than call a same-vendor review independent.
 
 #### Recommendations from research changes
 

@@ -157,6 +157,25 @@ finish it without a plan; that selects the `boss` skill.
 Planning assumes the target project uses OpenSpec. If it does not, the skill
 asks before initializing anything.
 
+## Independent review before deploy
+
+After the Explorer's own review passes and the change is committed, and before
+`boss finish` and any deploy to dev or production, the run takes one independent
+review on a model of another vendor: `[model_roles] second_review`, for example
+`openai/gpt-6.2-sol` against a DeepSeek apply. It runs as a subagent, reads the
+committed diff, the change artifacts, the tests and the project's `AGENTS.md`,
+and writes `reviews/<sha>-independent.md` beginning
+`# Independent review by <model> - not a verdict`; it never edits code and never
+commits.
+
+A finding goes into the change's `tasks.md` and back to the same apply with
+`boss retrigger`, never to a fresh dispatch and never fixed by hand in the
+Explorer. The reviewer session stays open and is asked again after the fix; the
+change finishes and deploys only when it reports nothing left. The other model
+is named in the reply to the operator - which model, what for, what it found -
+not only in the file. A `second_review` runner of the same vendor as the apply
+is not an independent review: report the gap instead.
+
 ## Missions with human tasks
 
 A mission change can contain work that only a human can do (a device, an
