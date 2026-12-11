@@ -3026,6 +3026,15 @@ check_eq "plan commit: commit id" "$(git -C "$P_WT" rev-parse HEAD)" \
 plan_files="$(git -C "$P_WT" show --name-only --format= HEAD)"
 check_contains "plan commit: includes change" "openspec/changes/wt-change/tasks.md" "$plan_files"
 check_not_contains "plan commit: no code" "code.txt" "$plan_files"
+# A journal-only dirty base is committed too; it must not block the next
+# dispatch with plan_uncommitted.
+printf -- '- journal line for the plan\n' >>"$P_WT/openspec/journal.md"
+out="$(plan_commit "$P_WT" wt-change)"
+check_eq "plan commit: journal status" "committed" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "plan commit: journal path" "openspec/journal.md" \
+  "$(printf '%s' "$out" | jq -r '.paths | join(" ")')"
+check_eq "plan commit: journal clean" "" \
+  "$(git -C "$P_WT" status --porcelain -- openspec/journal.md)"
 head_after="$(git -C "$P_WT" rev-parse HEAD)"
 out="$(plan_commit "$P_WT" wt-change)"
 check_eq "plan commit: clean no-op" "clean" "$(printf '%s' "$out" | jq -r '.status')"

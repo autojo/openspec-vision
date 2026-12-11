@@ -129,7 +129,7 @@ git_dirty_paths() {
 # plan_paths_for <project> -- existing plan pathspecs, one per line.
 plan_paths_for() {
   local project="$1" path
-  for path in openspec/vision.md openspec/missions openspec/changes; do
+  for path in openspec/vision.md openspec/journal.md openspec/missions openspec/changes; do
     [ -e "$project/$path" ] && printf '%s\n' "$path"
   done
 }
