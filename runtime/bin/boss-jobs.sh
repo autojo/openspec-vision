@@ -37,14 +37,15 @@ job_role_config() {
   if [ -z "$selector" ]; then
     case "$role" in
       apply) selector="deepseek/deepseek-flash" ;;
-      review|plan|boss) selector="openai/gpt-6.2-sol#max" ;;
+      review-gpt) selector="openai/gpt-6.2-sol#xhigh" ;;
+      review*|plan|boss) selector="openai/gpt-6.2-sol#max" ;;
       *) die_json "job_role_invalid" "unknown job role '$role'; use apply, review, plan or boss" ;;
     esac
   fi
   if [ -z "$agent" ]; then
     case "$role" in
       apply) agent="boss-apply" ;;
-      review) agent="boss-review" ;;
+      review*) agent="boss-review" ;;
       plan) agent="boss-plan" ;;
     esac
   fi
@@ -132,7 +133,7 @@ job_default_prompt() {
       printf 'Apply the OpenSpec change %s in %s.\n' "$change" "$worktree"
       printf 'Follow the project apply instructions, implement every task, run the tests and commit the tested work when the commit policy says so. End your turn when done or blocked.\n'
       ;;
-    review)
+    review*)
       printf 'Independently review the committed OpenSpec change %s in %s.\n' "$change" "$worktree"
       printf 'Read the proposal, specs, design, tasks, the committed diff, the tests and AGENTS.md. Do not edit code.\n'
       printf 'Write %s as JSON {"verdict":"clean"|"findings","findings":[],"reviewed_sha":"<sha>"} and %s as Markdown starting with "# Independent review by <model> - not a verdict".\n' "$review_file" "$review_md"
@@ -184,10 +185,12 @@ cmd_job_start() {
   done
   [ -n "$change" ] || { job_usage; exit 2; }
   case "$role" in
-    apply|review) ;;
-    '') die_json "job_role_missing" "pass --role apply or --role review" ;;
-    *) die_json "job_role_invalid" "job role '$role' is not startable; use apply or review" ;;
+    apply|review|review-*) ;;
+    '') die_json "job_role_missing" "pass --role apply, review or review-<name>" ;;
+    *) die_json "job_role_invalid" "job role '$role' is not startable; use apply, review or review-<name>" ;;
   esac
+  local is_review=0
+  case "$role" in review*) is_review=1 ;; esac
 
   local project
   project="$(resolve_project "$project_name")" || exit 1
@@ -205,8 +208,8 @@ cmd_job_start() {
 
   job_selector_valid "$selector" \
     || die_json "job_selector_invalid" "invalid model selector '$selector'; expected provider/model[#variant]"
-  if [ "$role" = "review" ] && [ -z "$agent" ]; then
-    die_json "review_agent_missing" "the review role needs a read-only OpenCode agent; set [jobs.review].agent"
+  if [ "$is_review" -eq 1 ] && [ -z "$agent" ]; then
+    die_json "review_agent_missing" "the review role needs a read-only OpenCode agent; set [jobs.$role].agent"
   fi
   if ! command -v opencode >/dev/null 2>&1; then
     die_json "opencode_missing" "the opencode command is not on PATH"
@@ -272,15 +275,15 @@ cmd_job_start() {
     --arg reviewed "$reviewed_sha" --arg log "$log" --arg err "$err" \
     --arg rc "$rcfile" --arg boss_session "$boss_session" \
     --arg review_json "$review_json" --arg review_md "$review_md" \
-    --argjson pid "$pid" --argjson round "$round" \
+    --argjson pid "$pid" --argjson round "$round" --argjson is_review "$is_review" \
     '{change:$change, project:$project, role:$role, phase:"starting",
       selector:$selector, model:$model, variant:(if $variant=="" then null else $variant end),
       agent:(if $agent=="" then null else $agent end),
       worktree:$worktree, branch:$branch, base_head:$base, reviewed_sha:$reviewed,
       session_id:null, pid:$pid, waiter_pid:null, log:$log, err_log:$err, rc_file:$rc,
       boss_session:(if $boss_session=="" then null else $boss_session end),
-      review_file:(if $role=="review" then $review_json else null end),
-      review_md:(if $role=="review" then $review_md else null end),
+      review_file:(if $is_review==1 then $review_json else null end),
+      review_md:(if $is_review==1 then $review_md else null end),
       round:$round, started_at:(now | strftime("%Y-%m-%dT%H:%M:%S%z")),
       settled_at:null, result:null, gap:null, independent:null,
       wake:{attempts:0, at:null, error:null, skipped:($boss_session=="")}}' \
@@ -297,7 +300,7 @@ cmd_job_start() {
 
   # Same-vendor review is not independent; it is reported, not relabelled.
   local independent="null" gap="null"
-  if [ "$role" = "review" ]; then
+  if [ "$is_review" -eq 1 ]; then
     local apply_selector apply_provider review_provider
     apply_selector="$(job_role_config apply | cut -f1)"
     apply_provider="$(job_selector_provider "$apply_selector")"
@@ -496,9 +499,13 @@ cmd_job_collect() {
   phase="$(jq -r '.phase // empty' "$state")"
   result="$(jq -c '.result // null' "$state")"
   [ "$result" != "null" ] || die_json "job_not_settled" "the $role job for '$change' has not settled (phase $phase)"
-  if [ "$role" = "review" ] && [ "$(printf '%s' "$result" | jq -r '.verdict // empty')" = "" ]; then
-    die_json "review_verdict_missing" "the review job for '$change' wrote no verdict; the result is not a review"
-  fi
+  case "$role" in
+    review*)
+      if [ "$(printf '%s' "$result" | jq -r '.verdict // empty')" = "" ]; then
+        die_json "review_verdict_missing" "the review job for '$change' wrote no verdict; the result is not a review"
+      fi
+      ;;
+  esac
   printf '%s\n' "$result"
 }
 

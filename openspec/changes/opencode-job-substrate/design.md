@@ -101,12 +101,14 @@ the boss turn), or a plugin (deferred until the waiter path is proven).
 
 ### 5. Roles map to full model selectors, and review is read-only
 
-Configuration names four roles and maps each to a full selector
+Configuration names the roles and maps each to a full selector
 (`provider/model#variant`): `plan` (strong, own interactive session), `boss`
-(fixed orchestration model), `apply` (DeepSeek) and `review` (GPT Sol, another
-vendor). The variant is the reasoning effort, for example
-`openai/gpt-6.2-sol#max`. `boss job start --role` resolves the selector and the
-OpenCode agent; `boss plan start` resolves the plan selector. The review agent
+(fixed orchestration model), `apply` (DeepSeek) and one or more review roles.
+This setup uses `review` = Claude Opus 5 at xhigh and `review-gpt` = GPT-6.2 Sol
+at xhigh; each keeps its own state, so both can review the same commit. The
+variant is the reasoning effort, for example
+`claude-agent/claude-opus-5#xhigh`. `boss job start --role` resolves the selector
+and the OpenCode agent; `boss plan start` resolves the plan selector. The review agent
 denies edits to code and to files outside `reviews/`, allows its own review
 file under `reviews/`, and allows the read-only commands it needs (`git diff`,
 reading files, tests). A same-vendor review is not independent; the loop change

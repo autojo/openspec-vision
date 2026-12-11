@@ -360,6 +360,7 @@ helpers = ["claude-sonnet-*"]        # allowed secondary models
 start = "acp"
 command = "opencode"
 model = "deepseek/deepseek-flash"
+effort = "max"
 mode = ""
 
 [runners.openai-review]
@@ -605,8 +606,9 @@ The roles live under `[jobs]` in `boss.toml`; each value is a full selector
 
 ```toml
 [jobs]
-apply = "deepseek/deepseek-flash"
-review = { selector = "openai/gpt-6.2-sol#max", agent = "boss-review" }
+apply = "deepseek/deepseek-flash#max"
+review = { selector = "claude-agent/claude-opus-5#xhigh", agent = "boss-review" }
+review-gpt = { selector = "openai/gpt-6.2-sol#xhigh", agent = "boss-review" }
 plan = { selector = "openai/gpt-6.2-sol#max", agent = "boss-plan" }
 boss = "openai/gpt-6.2-sol#max"
 ```
@@ -615,7 +617,9 @@ The variant must be pinned here or on the session/agent; the root `model`
 default in `opencode.jsonc` does not retain it. An unknown variant fails the
 start instead of falling back to another effort. `./install.sh` installs the
 three OpenCode agent profiles: `boss-apply`, `boss-review` and `boss-plan`. The
-review agent denies code edits and allows only `reviews/**` writes.
+review agent denies code edits and allows only `reviews/**` writes. Add a role
+per reviewer (`review`, `review-gpt`) when two independent models should review
+the same commit; each role has its own state and result.
 
 A job creates (or reuses) the change's `boss/<change>` worktree, starts
 `opencode run` there and stores the job in

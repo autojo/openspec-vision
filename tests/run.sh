@@ -5916,6 +5916,7 @@ cat >"$JCONF" <<'EOF'
 [jobs]
 apply = "deepseek/deepseek-flash"
 review = { selector = "openai/gpt-6.2-sol#max", agent = "boss-review" }
+review-gpt = { selector = "openai/gpt-6.2-sol#xhigh", agent = "boss-review" }
 plan = { selector = "openai/gpt-6.2-sol#max", agent = "boss-plan" }
 EOF
 JSTATE="$TMP/job-state"; mkdir -p "$JSTATE"
@@ -5964,6 +5965,18 @@ check_eq "job review: verdict" "clean" "$(printf '%s' "$out" | jq -r '.result.ve
 check_eq "job review: review file" "reviews/verdict.json" "$(printf '%s' "$out" | jq -r '.result.review_file')"
 out="$(job_boss "$JSTATE" job collect job-apply --role review --project "$P_JOB")"
 check_eq "job review: collect verdict" "clean" "$(printf '%s' "$out" | jq -r '.verdict')"
+
+# A second review role keeps its own state and selector.
+out="$(OPENCODE_STUB_JOB_SLEEP=1 OPENCODE_STUB_VERDICT_REL="reviews/verdict-gpt.json" \
+  job_boss "$JSTATE" job start job-apply --role review-gpt --project "$P_JOB" \
+  --prompt "Review with GPT." --review-file reviews/verdict-gpt.json)"
+check_eq "job review-gpt: selector" "openai/gpt-6.2-sol#xhigh" "$(printf '%s' "$out" | jq -r '.selector')"
+check_eq "job review-gpt: agent" "boss-review" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "job review-gpt: independent" "true" "$(printf '%s' "$out" | jq -r '.independent')"
+sleep 4
+out="$(job_boss "$JSTATE" job collect job-apply --role review-gpt --project "$P_JOB")"
+check_eq "job review-gpt: collect verdict" "clean" "$(printf '%s' "$out" | jq -r '.verdict')"
+check_eq "job review-gpt: selector kept" "openai/gpt-6.2-sol#xhigh" "$(printf '%s' "$out" | jq -r '.selector')"
 
 # Cancel keeps the session, worktree and state.
 out="$(OPENCODE_STUB_JOB_SLEEP=20 job_boss "$JSTATE" job start job-apply --role apply --project "$P_JOB" --prompt "Slow.")"

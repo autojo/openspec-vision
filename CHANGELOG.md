@@ -11,8 +11,12 @@
   session. No Herdr, ACP supervisor or tab is involved.
 - `boss plan start` starts an interactive planning session on the plan selector
   without a worktree and prints its session id.
-- `[jobs]` role configuration for `plan`, `boss`, `apply` and `review`; the
-  review role reports a same-vendor review as a gap.
+- `[jobs]` role configuration for `plan`, `boss`, `apply` and multiple review
+  roles (`review`, `review-gpt`); each review role keeps its own state, so
+  Claude Opus 5 at xhigh and GPT-6.2 Sol at xhigh can review the same commit.
+  The review role reports a same-vendor review as a gap.
+- The standard DeepSeek runner (`opencode-deepseek`) pins `effort = "max"`, and
+  the job apply role uses `deepseek/deepseek-flash#max`.
 - Installer support for the `boss-apply`, `boss-review` and `boss-plan` OpenCode
   agent profiles. The review profile denies code edits and allows only
   `reviews/**`.

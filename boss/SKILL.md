@@ -925,6 +925,8 @@ OpenCode-only cutover.
 - A review job must carry `verdict` (`clean`/`findings`) and `review_file`; a
   review without a verdict is rejected. The `boss-review` agent denies code
   edits and allows `reviews/**`; `boss-apply` applies and `boss-plan` plans.
+- One role per reviewer (`review`, `review-gpt`) keeps separate states, so
+  Claude Opus 5 at xhigh and GPT-6.2 Sol at xhigh can review the same commit.
 - `boss plan start <scope>` starts an interactive planning session on the plan
   selector without a worktree and prints its session id. Planning may write
   `openspec/`, not code.

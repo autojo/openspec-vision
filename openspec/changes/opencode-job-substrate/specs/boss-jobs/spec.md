@@ -31,12 +31,10 @@ session id before the first turn can settle.
 
 ### Requirement: Role selectors pin model and effort
 
-The job configuration SHALL map `plan`, `boss`, `apply` and `review` to a full
-model selector (`provider/model#variant`), where the variant is the reasoning
-effort. The plan selector SHALL start an interactive planning session without a
-worktree; the boss selector is the fixed boss session model. A selector whose
-variant the model does not offer SHALL fail the start, and status SHALL show the
-selector that was used.
+The job configuration SHALL map `plan`, `boss`, `apply` and each review role to
+a full model selector (`provider/model#variant`), where the variant is the
+reasoning effort. A selector whose variant the model does not offer SHALL fail
+the start, and status SHALL show the selector that was used.
 
 #### Scenario: GPT Sol at maximum effort
 
@@ -49,6 +47,23 @@ selector that was used.
 - **WHEN** a role names a variant the model does not offer
 - **THEN** the start fails with a named error instead of falling back to the
   default effort
+
+### Requirement: Review roles keep separate state
+
+The configuration SHALL allow one or more review roles (for example `review`
+and `review-gpt`). Each review role SHALL keep its own job state and result, so
+two reviewers can review the same commit.
+
+#### Scenario: Two reviewers on one commit
+
+- **WHEN** `review` and `review-gpt` are started for the same change
+- **THEN** each role has its own state and result
+
+### Requirement: Planning runs in an interactive session
+
+The plan selector SHALL start an interactive OpenCode session without a
+worktree. That session may write `openspec/` and SHALL NOT implement code; the
+boss SHALL NOT plan.
 
 #### Scenario: Planning session
 
@@ -117,9 +132,10 @@ SHALL NOT delete the OpenCode session, the worktree or the job state.
 
 ### Requirement: The review role cannot edit code
 
-The review role SHALL start with an OpenCode agent or permission set that denies
-editing code and any file outside `reviews/`; it SHALL be allowed to write its
-own review file under `reviews/`. The apply role may edit its worktree.
+Each review role SHALL start with an OpenCode agent or permission set that
+denies editing code and any file outside `reviews/`; it SHALL be allowed to
+write its own review file under `reviews/`. The apply role may edit its
+worktree.
 
 #### Scenario: Reviewer tries to edit code
 

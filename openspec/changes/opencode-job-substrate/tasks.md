@@ -84,6 +84,10 @@
       allows `reviews/`. Verifizieren: the installer test finds all three files
       in a temporary HOME and the review profile carries the two permission
       rules; `boss job start --role review` passes `--agent boss-review`.
+- [x] 6.5 Add the second review role `review-gpt` with
+      `openai/gpt-6.2-sol#xhigh`, the read-only `boss-review` agent and its own
+      state/result. Verifizieren: starting and collecting `review-gpt` returns
+      the GPT selector and a clean verdict, independent of `review`.
 
 ## 7. Documentation
 
