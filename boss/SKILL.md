@@ -633,6 +633,12 @@ apply in the same workspace with `executer_busy`.
    decision with `boss journal` and continue. Never wait for the human. You
    make the decision, not the apply agent.
 
+#### Model triangle
+
+Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
+DeepSeek, and review on a third vendor (`claude-agent/claude-opus-5#xhigh`). A
+plan and a review by the same vendor are a gap, not an independent review.
+
 #### Independent review before deploy
 
 After the Explorer's review passes and the work is committed, and before

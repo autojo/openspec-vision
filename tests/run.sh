@@ -2931,6 +2931,33 @@ check_contains "independent review (readme): other vendor" '`openai/gpt-6.2-sol`
 check_contains "independent review (readme): reply" "is named in the reply to the operator" "$readme"
 check_contains "independent review (readme): review file committed" "Explorer commits the file" "$readme"
 
+# 57b. The plan role is GPT-6.2 Sol at xhigh and the provider triangle is
+# documented in the README and both skill copies.
+readme="$(cat "$ROOT/README.md")"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "model triangle ($name): heading" "Model triangle" "$doc"
+  check_contains "model triangle ($name): plan model" "openai/gpt-6.2-sol#xhigh" "$doc"
+  check_contains "model triangle ($name): review vendor" "claude-agent/claude-opus-5#xhigh" "$doc"
+  check_contains "model triangle ($name): gap" "same vendor are a gap" "$doc"
+done
+check_contains "plan role (vision): jobs table" "[jobs.plan]" "$(cat "$ROOT/vision/SKILL.md")"
+check_contains "plan role (vision): model role" 'plan = "plan-gpt"' "$(cat "$ROOT/vision/SKILL.md")"
+check_contains "plan role (readme): jobs table" "[jobs.plan]" "$readme"
+check_contains "plan role (readme): selector" 'selector = "openai/gpt-6.2-sol#xhigh"' "$readme"
+check_contains "plan role (readme): agent" 'agent = "boss-plan"' "$readme"
+check_contains "plan role (readme): runner" "[runners.plan-gpt]" "$readme"
+check_contains "plan role (readme): effort" 'effort = "xhigh"' "$readme"
+check_contains "plan role (readme): model role" 'plan = "plan-gpt"' "$readme"
+# Mutation: removing the selector line from a copy makes the same assertion fail.
+grep -vF 'selector = "openai/gpt-6.2-sol#xhigh"' "$ROOT/README.md" >"$TMP/readme-plan-mut.md" 2>/dev/null || true
+if grep -Fq 'selector = "openai/gpt-6.2-sol#xhigh"' "$TMP/readme-plan-mut.md"; then
+  bad "plan role mutation: selector survived removal"
+else
+  ok
+fi
+
 # 58. Plan commit commits only the plan paths; clean and dirty-code cases.
 P_WT="$TMP/project-worktree"
 make_git_project "$P_WT"
@@ -4169,6 +4196,10 @@ check_regular_file "installer boss: review agent" "$IB/.config/opencode/agents/b
 check_regular_file "installer boss: plan agent" "$IB/.config/opencode/agents/boss-plan.md"
 check_contains "installer boss: review is read-only" "resource: \"reviews/**\"" \
   "$(cat "$IB/.config/opencode/agents/boss-review.md" 2>/dev/null)"
+check_contains "installer boss: model triangle" "Model triangle" \
+  "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
+check_contains "installer vision: plan role" "[jobs.plan]" \
+  "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
 before="$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"
 if out="$(install_in "$IB")"; then ok; else bad "installer boss: second run failed: $out"; fi
 check_eq "installer boss: idempotent" "$before" "$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"

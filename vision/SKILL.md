@@ -323,11 +323,14 @@ Run this for each mission in version order. Edit
   per-apply limit and the data classes that may go to that provider. Every
   metered runner needs a limit and an amount in the Spending / API cost row of
   `## Authorization`; a metered runner without that amount keeps the charter
-  gate closed. Name the independent-review model here as the `second_review`
-  role on another vendor than the applying model (for example
-  `openai/gpt-6.2-sol` against a DeepSeek apply), or record the gap if no such
-  runner exists. Use `boss model list` and `boss doctor` to check the values
-  against `boss.toml`.
+  gate closed. Name the planning model as the `plan` role in `[model_roles]`
+  (`plan = "plan-gpt"`) and `[jobs.plan]`
+  (`selector = "openai/gpt-6.2-sol#xhigh"`, `agent = "boss-plan"`); the
+  `plan-gpt` runner uses `effort = "xhigh"`. Name the independent-review model
+  here as the `second_review` role on another vendor than the applying model
+  (for example `claude-agent/claude-opus-5#xhigh` against a DeepSeek apply), or
+  record the gap if no such runner exists. Use `boss model list` and
+  `boss doctor` to check the values against `boss.toml`.
 - `## Start` – `start_after: <slug> (waiting_human|done)` when this mission may
   run beside its predecessor; otherwise "independent".
 - `## Authorization` – one row per category with `granted`, `denied` or
@@ -987,6 +990,12 @@ apply in the same workspace with `executer_busy`.
    `y`) or to end the apply (`boss finish <change> --force`), journal the
    decision with `boss journal` and continue. Never wait for the human. You
    make the decision, not the apply agent.
+
+#### Model triangle
+
+Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
+DeepSeek, and review on a third vendor (`claude-agent/claude-opus-5#xhigh`). A
+plan and a review by the same vendor are a gap, not an independent review.
 
 #### Independent review before deploy
 

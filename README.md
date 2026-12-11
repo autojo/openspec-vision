@@ -609,7 +609,7 @@ The roles live under `[jobs]` in `boss.toml`; each value is a full selector
 apply = "deepseek/deepseek-flash#max"
 review = { selector = "claude-agent/claude-opus-5#xhigh", agent = "boss-review" }
 review-gpt = { selector = "openai/gpt-6.2-sol#xhigh", agent = "boss-review" }
-plan = { selector = "openai/gpt-6.2-sol#max", agent = "boss-plan" }
+plan = { selector = "openai/gpt-6.2-sol#xhigh", agent = "boss-plan" }
 boss = "openai/gpt-6.2-sol#max"
 ```
 
@@ -620,6 +620,31 @@ three OpenCode agent profiles: `boss-apply`, `boss-review` and `boss-plan`. The
 review agent denies code edits and allows only `reviews/**` writes. Add a role
 per reviewer (`review`, `review-gpt`) when two independent models should review
 the same commit; each role has its own state and result.
+
+The repository ships no `boss.toml` template; add this snippet to
+`~/.config/openspec-boss/boss.toml`. Plan on GPT-6.2 Sol at xhigh, apply on
+DeepSeek, review on a third vendor (Claude Opus 5 at xhigh); a plan and a review
+by the same vendor are a gap, not an independent review.
+
+```toml
+[jobs.plan]
+selector = "openai/gpt-6.2-sol#xhigh"
+agent = "boss-plan"
+
+[runners.plan-gpt]
+start = "acp"
+command = "opencode"
+model = "openai/gpt-6.2-sol"
+effort = "xhigh"
+isolate = false
+mode = ""
+policy = "allow"
+commit = "explorer"
+apply = "/opsx-apply {change}"
+
+[model_roles]
+plan = "plan-gpt"
+```
 
 A job creates (or reuses) the change's `boss/<change>` worktree, starts
 `opencode run` there and stores the job in
