@@ -991,6 +991,30 @@ apply in the same workspace with `executer_busy`.
    decision with `boss journal` and continue. Never wait for the human. You
    make the decision, not the apply agent.
 
+#### Writing the artifacts
+
+Artifacts are the contract the apply and the review are held to. Five rules:
+
+1. **Promise only what the code can deliver.** Every `SHALL` names the file or
+   files that implement it and the test that fails when it is removed. A GPX
+   roll of 200 clean 2.9 m samples cannot report 90% of its raw sum; the plan
+   promised it and the applier built it.
+2. **Write the unhappy paths.** Every state the function can take - no session,
+   no data, a broken link, empty input, a missing row, offline - is a scenario.
+   A copied `redirect("/")` looped for a valid session without an athlete row.
+3. **Say where the change lives.** Every requirement names the page, route or
+   component that must render or call it; "add a navigation entry" without "the
+   page renders the bar" is incomplete. The entry was invisible because no page
+   rendered the bar.
+4. **One statement, one file.** Every line of documentation and every comment
+   must match the code; the design lists the text files whose statement
+   changes. A delta set that only added rules left three older deltas demanding
+   "without login", so a merge would have produced contradictory rules.
+5. **Accept at the level the driver sees.** The test checks the page or route,
+   not only the unit - and the absence, not only the presence. A test checked a
+   hint's presence instead of the planner's absence, a fixture stopped holding
+   its bug, and a card recomputed its own number.
+
 #### Model triangle
 
 Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
@@ -1017,6 +1041,13 @@ same session again, so it sees its own earlier findings and the new commit;
 finish and deploy only when it reports nothing left. Name the other
 model in your reply - which model, what for, what it found - and report a gap
 rather than call a same-vendor review independent.
+
+Answer three questions in the review:
+
+- Follow every link and button in the change to its target and say what a user
+  sees when they press it.
+- Does the change contradict rules that stay in the tree? A delta that only adds is a trap; name the older deltas that must be superseded.
+- For every new assertion, name the mutation that makes it fail.
 
 #### Recommendations from research changes
 

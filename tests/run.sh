@@ -2958,6 +2958,57 @@ else
   ok
 fi
 
+# 57c. The artifact-writing rules and review questions are in the shared block,
+# both skill copies and the README, and each rule's assertion dies when its
+# paragraph is removed from a copy.
+mutate_remove_paragraph() {
+  local src="$1" dest="$2" key="$3"
+  python3 - "$src" "$dest" "$key" <<'PY'
+import sys
+src, dest, key = sys.argv[1:4]
+lines = open(src, encoding="utf-8").read().splitlines(True)
+out, skip = [], False
+for line in lines:
+    if not skip and key in line:
+        skip = True
+        continue
+    if skip:
+        if line.strip() == "":
+            skip = False
+        continue
+    out.append(line)
+open(dest, "w", encoding="utf-8").writelines(out)
+PY
+}
+readme="$(cat "$ROOT/README.md")"
+artifact_phrases="Promise only what the code can deliver.|Write the unhappy paths.|Say where the change lives.|One statement, one file.|Accept at the level the driver sees.|200 clean 2.9 m|without an athlete row|invisible because no page|without login|planner's absence|Follow every link and button|A delta that only adds is a trap|For every new assertion, name the mutation"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  IFS='|' read -r -a artifact_list <<<"$artifact_phrases"
+  for needle in "${artifact_list[@]}"; do
+    check_contains "artifact rules ($name): $needle" "$needle" "$doc"
+  done
+done
+IFS='|' read -r -a artifact_list <<<"$artifact_phrases"
+for needle in "${artifact_list[@]}"; do
+  check_contains "artifact rules (readme): $needle" "$needle" "$readme"
+done
+check_contains "artifact rules (readme): heading" "Writing the artifacts" "$readme"
+# Mutation: each rule/question paragraph removed from a copy makes the same
+# assertion fail. The key is the phrase the assertion checks.
+for key in "Promise only what the code can deliver." "Write the unhappy paths." \
+  "Say where the change lives." "One statement, one file." \
+  "Accept at the level the driver sees." "Follow every link and button" \
+  "A delta that only adds is a trap" "For every new assertion, name the mutation"; do
+  mutate_remove_paragraph "$ROOT/vision/SKILL.md" "$TMP/artifact-mut.md" "$key"
+  if grep -Fq "$key" "$TMP/artifact-mut.md"; then
+    bad "artifact mutation: '$key' survived removal"
+  else
+    ok
+  fi
+done
+
 # 58. Plan commit commits only the plan paths; clean and dirty-code cases.
 P_WT="$TMP/project-worktree"
 make_git_project "$P_WT"
@@ -4199,6 +4250,12 @@ check_contains "installer boss: review is read-only" "resource: \"reviews/**\"" 
 check_contains "installer boss: model triangle" "Model triangle" \
   "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
 check_contains "installer vision: plan role" "[jobs.plan]" \
+  "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
+check_contains "installer boss: artifact rules" "Writing the artifacts" \
+  "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
+check_contains "installer boss: promise rule" "Promise only what the code can deliver." \
+  "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
+check_contains "installer vision: review questions" "For every new assertion, name the mutation" \
   "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
 before="$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"
 if out="$(install_in "$IB")"; then ok; else bad "installer boss: second run failed: $out"; fi
