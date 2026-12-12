@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.2
+
+### Fixed
+
+- The skill names the per-tool spelling of the OpenSpec commands: OpenCode
+  uses `/opsx-apply`, Claude Code `/opsx:explore` …, and a Herdr-native runner
+  takes the command from its `apply` template in `boss.toml`. The previous
+  text implied one spelling for every tool.
+
 ## 1.6.1
 
 ### Changed

@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.6.1"
+  version: "1.6.2"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -813,7 +813,9 @@ The following is the boss run procedure, embedded so each skill is
 self-contained. It is adapted only where a slash command would load another
 skill: plan, propose, apply, archive, sync and update use the real OpenSpec
 commands (`/opsx-explore`, `/opsx-propose`, `/opsx-apply`, `/opsx-archive`,
-`/opsx-sync`, `/opsx-update`); the direct `openspec` CLI remains for status,
+`/opsx-sync`, `/opsx-update` – the OpenCode spellings; Claude Code spells them
+`/opsx:explore` … `/opsx:apply`, and a native runner's `apply` template in
+`boss.toml` carries the one for its tool); the direct `openspec` CLI remains for status,
 gates and validation. All boss command spellings, gates and rules are unchanged.
 
 > **Step 2 (Clarify) is for execution details.** Design questions and the
@@ -1268,11 +1270,13 @@ Follow this fixed table instead of asking (review outcome -> one action):
 - Multiple projects: planning always via `cd <project>` in the target
   project, `boss` commands via `--project <name|path>`.
 - The Explorer uses the direct CLI for status, gates, review, finish and its
-  own planning phase. The plan and apply subagents run the real OpenSpec
-  commands: `/opsx-explore` and `/opsx-propose` in the plan, `/opsx-apply` in
-  the apply, and `/opsx-archive`, `/opsx-sync` and `/opsx-update` when the
-  workflow calls them. The Explorer does not reimplement those agent workflows
-  in prose.
+  own planning phase. The plan and apply agents run the OpenSpec commands:
+  `/opsx-explore` and `/opsx-propose` in the plan, `/opsx-apply` in the apply,
+  and `/opsx-archive`, `/opsx-sync` and `/opsx-update` when the workflow calls
+  them (OpenCode spellings; Claude Code uses the colon form, e.g.
+  `/opsx:apply`, and a native runner uses the `apply` template from
+  `boss.toml`). The Explorer does not reimplement those agent workflows in
+  prose.
 
 ### Evidence, coordination and reporting
 

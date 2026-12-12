@@ -3020,7 +3020,7 @@ for needle in "## Planning a change" "boss plan start" "/opsx-explore" \
   "small, fully" "why nothing is open" "Exploration is not committed"; do
   check_contains "boss plan rule: $needle" "$needle" "$boss_doc"
 done
-for needle in "/opsx-apply" "/opsx-archive" "/opsx-sync" "/opsx-update"; do
+for needle in "/opsx-apply" "/opsx-archive" "/opsx-sync" "/opsx-update" "/opsx:apply"; do
   check_contains "boss real command: $needle" "$needle" "$boss_doc"
 done
 check_not_contains "boss: no direct-CLI-only rule" "direct CLI only" "$boss_doc"
@@ -5634,7 +5634,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.6.1" "1.6.1" "$out"
+check_contains "runtime: --version names 1.6.2" "1.6.2" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
