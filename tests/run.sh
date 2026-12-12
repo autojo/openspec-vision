@@ -3009,6 +3009,33 @@ for key in "Promise only what the code can deliver." "Write the unhappy paths." 
   fi
 done
 
+# 57d. The boss skill hands a larger change to the plan subagent; the shared
+# Clarify step covers execution details only.
+boss_doc="$(cat "$ROOT/boss/SKILL.md")"
+vision_doc="$(cat "$ROOT/vision/SKILL.md")"
+plan_agent="$(cat "$ROOT/config/opencode/agents/boss-plan.md")"
+for needle in "## Planning a change" "boss plan start" "openspec-explore" \
+  "openspec-propose" "each with a recommendation" "more than one module" \
+  "user or rider sees" "more than one defensible answer" "small, fully" \
+  "why nothing is open" "Exploration is not committed"; do
+  check_contains "boss plan rule: $needle" "$needle" "$boss_doc"
+done
+check_not_contains "boss plan rule: not in vision" "## Planning a change" "$vision_doc"
+for needle in "execution questions" "execution details" "never the Explorer's own seat"; do
+  check_contains "shared clarify ($needle): boss" "$needle" "$boss_doc"
+  check_contains "shared clarify ($needle): vision" "$needle" "$vision_doc"
+done
+check_contains "plan agent: explore" "openspec-explore" "$plan_agent"
+check_contains "plan agent: propose" "openspec-propose" "$plan_agent"
+check_contains "plan agent: not committed" "not committed" "$plan_agent"
+# Mutation: removing the not-committed paragraph makes the same assertion fail.
+mutate_remove_paragraph "$ROOT/boss/SKILL.md" "$TMP/plan-rule-mut.md" "Exploration is not committed"
+if grep -Fq "Exploration is not committed" "$TMP/plan-rule-mut.md"; then
+  bad "boss plan mutation: not-committed sentence survived removal"
+else
+  ok
+fi
+
 # 58. Plan commit commits only the plan paths; clean and dirty-code cases.
 P_WT="$TMP/project-worktree"
 make_git_project "$P_WT"
@@ -4265,6 +4292,12 @@ check_contains "installer boss: artifact rules" "Writing the artifacts" \
 check_contains "installer boss: promise rule" "Promise only what the code can deliver." \
   "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
 check_contains "installer vision: review questions" "For every new assertion, name the mutation" \
+  "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
+check_contains "installer boss: plan rule" "## Planning a change" \
+  "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
+check_contains "installer boss: plan agent explore" "openspec-explore" \
+  "$(cat "$IB/.config/opencode/agents/boss-plan.md" 2>/dev/null)"
+check_contains "installer vision: shared clarify" "execution questions" \
   "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
 before="$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"
 if out="$(install_in "$IB")"; then ok; else bad "installer boss: second run failed: $out"; fi
@@ -5582,6 +5615,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
+check_contains "runtime: --version names 1.6.0" "1.6.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"

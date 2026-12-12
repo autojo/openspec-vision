@@ -4,7 +4,7 @@ description: Runs one existing OpenSpec change or a small ad-hoc batch from a ce
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.1.1"
+  version: "1.6.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -12,17 +12,40 @@ metadata:
 
 This skill is the run-only entry point: it drives one existing OpenSpec change,
 or a small ad-hoc batch of changes, from a central Explorer session. It has no
-PLAN phase.
+PLAN phase of its own: a larger change is explored and proposed in the plan
+subagent (see Planning a change); a small, fully specified change goes straight
+to the artifacts.
 
-- Missing artifacts are created directly with `openspec instructions` and
-  checked with `openspec validate --strict`; no planning interview, vision or
-  feature map is involved.
+- A small, fully specified change's missing artifacts are created directly with
+  `openspec instructions` and checked with `openspec validate --strict`; no
+  planning interview, vision or feature map is involved. A larger change is
+  handed to the plan subagent first.
 - A change inside a mission is selected with `boss mission next`, with the same
   gates and reconcile rule described below.
 - A large project – roughly 20-50 changes, a vision, feature map, milestone
   plan or ordered version missions – belongs to the vision skill, not here.
 - The procedure below is the same text the vision skill embeds. Editing it in
   one of the two files alone fails the drift test in `tests/run.sh`.
+
+## Planning a change
+
+A larger change is explored before it is proposed, and both happen in the plan
+subagent, not in the Explorer seat. Start it with
+`boss plan start <change> --project <p> --prompt "<the open questions and their
+recommendations>"`. The prompt hands the open questions over and tells the
+`boss-plan` agent to run the `openspec-explore` skill first, settle them with
+the operator (each with a recommendation), and only then write the change with
+`openspec-propose` (proposal, design, specs and tasks).
+
+Exploration never happens in the Explorer's own seat: hand the questions over
+instead of thinking them through here and then asking for a proposal.
+Exploration is not committed; only what it produced (the change artifacts and
+the plan commit) lands in the repository.
+
+A larger change touches more than one module, adds a surface a user or rider sees,
+or contains a choice with more than one defensible answer. A small, fully
+specified change with one obvious solution goes straight to the artifacts; say
+in one line why nothing is open.
 
 ## Run procedure
 
@@ -456,10 +479,14 @@ skill: planning commands are the direct `openspec` commands, fixes use
 `openspec instructions` + `openspec validate`, and archiving uses
 `openspec archive`. All boss command spellings, gates and rules are unchanged.
 
-> **Step 2 (Clarify) belongs to planning.** In a planned run every open
-> question is settled in the mission charter before the run; in a run-only run
-> it is asked once before the single dispatch. During a run the autonomy policy
-> below applies and the skill never waits for the human.
+> **Step 2 (Clarify) is for execution details.** Design questions and the
+> assumptions the plan rests on belong to the planning step that produced the
+> change: the vision plan phase, or for the boss skill the `boss-plan` subagent.
+> They are never thought through in the Explorer's own seat. In a planned run
+> the charter settles them before the run; in a run-only run the plan subagent
+> settles them before the artifacts are written. Step 2 asks only the remaining
+> execution questions once before the dispatch. During a run the autonomy
+> policy below applies and the skill never waits for the human.
 
 #### Explorer and Executer
 
@@ -488,19 +515,21 @@ apply in the same workspace with `executer_busy`.
    a tab. Require `herdr integration status` to report `opencode: current`
    (integration v13 or newer).
 2. **Clarify** – before the first `boss dispatch` of a new change, or of one
-   whose design changed substantially: ask the human the open design questions
-   and wait for the answers. List the assumptions the plan rests on –
-   thresholds, markups, scope, which data counts, alternatives you discarded –
-   as questions, each with your recommendation, and ask them with the tool's
-   question mechanism. Dispatch only after an explicit approval in a separate
-   message from the human. A pure error fix with no open choice (an off-by-one
-   with one obvious solution) needs no question – say in one sentence why
-   nothing is open. A broad delegation ("continue autonomously, deploy to
-   prod") covers review, deploy and retrigger after review findings, but does
-   not replace the questions before the dispatch. A retrigger that changes the
-   design goes through here again; a retrigger for pure review findings does
-   not. This happens during planning or once before a run-only
-   dispatch – never mid-run.
+   whose plan is already complete and whose execution details changed: ask the
+   human the open execution questions – permissions, environment, data, which
+   real case to use – and wait for the answers. Design questions and the
+   assumptions the plan rests on (thresholds, markups, scope, which data
+   counts, alternatives discarded) belong to the planning step that produced
+   the change: the vision plan phase, or for the boss skill the `boss-plan`
+   subagent, never the Explorer's own seat. Ask with the tool's question
+   mechanism and dispatch only after an explicit approval in a separate message
+   from the human. A pure error fix with no open choice (an off-by-one with one
+   obvious solution) needs no question – say in one sentence why nothing is
+   open. A broad delegation ("continue autonomously, deploy to prod") covers
+   review, deploy and retrigger after review findings, but does not replace the
+   questions before the dispatch. A retrigger that changes the design goes back
+   to the plan; a retrigger for pure review findings does not. Execution
+   clarifications happen once before a run-only dispatch, never mid-run.
 3. **Dispatch** – once all artifacts of the change are ready:
    `boss dispatch <change> --project <name|path> [--runner <name>] [--note "<text>"] [--as <pane|agent>]`.
    In a mission, use `boss mission next <slug> --project <p> [--as <pane|agent>]` instead of naming

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.6.0
+
+### Added
+
+- A larger change is explored before it is proposed, in the plan subagent:
+  `boss plan start` hands over the open questions and the plan agent runs
+  `openspec-explore` first, settles them with the operator each with a
+  recommendation, and only then writes the change with `openspec-propose`
+  (proposal, design, specs and tasks). A larger change touches more than one
+  module, adds a surface a user or rider sees, or contains a choice with more
+  than one defensible answer; a small, fully specified change goes straight to
+  the artifacts and says why nothing is open. The exploration is not committed;
+  only what it produced – the change artifacts and the plan commit – lands in
+  the repository. The boss skill's Clarify step now covers execution details
+  only; design questions go to the plan.
+
 ## 1.5.0
 
 ### Added
