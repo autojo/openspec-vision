@@ -3014,18 +3014,23 @@ done
 boss_doc="$(cat "$ROOT/boss/SKILL.md")"
 vision_doc="$(cat "$ROOT/vision/SKILL.md")"
 plan_agent="$(cat "$ROOT/config/opencode/agents/boss-plan.md")"
-for needle in "## Planning a change" "boss plan start" "openspec-explore" \
-  "openspec-propose" "each with a recommendation" "more than one module" \
-  "user or rider sees" "more than one defensible answer" "small, fully" \
-  "why nothing is open" "Exploration is not committed"; do
+for needle in "## Planning a change" "boss plan start" "/opsx-explore" \
+  "MUST BEGIN" "openspec-propose" "each with a recommendation" \
+  "more than one module" "user or rider sees" "more than one defensible answer" \
+  "small, fully" "why nothing is open" "Exploration is not committed"; do
   check_contains "boss plan rule: $needle" "$needle" "$boss_doc"
 done
 check_not_contains "boss plan rule: not in vision" "## Planning a change" "$vision_doc"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  check_contains "shared plan prompt ($name): must begin" "MUST BEGIN" "$(cat "$f")"
+  check_contains "shared plan prompt ($name): slash" '--prompt "/opsx-explore' "$(cat "$f")"
+done
 for needle in "execution questions" "execution details" "never the Explorer's own seat"; do
   check_contains "shared clarify ($needle): boss" "$needle" "$boss_doc"
   check_contains "shared clarify ($needle): vision" "$needle" "$vision_doc"
 done
-check_contains "plan agent: explore" "openspec-explore" "$plan_agent"
+check_contains "plan agent: explore" "/opsx-explore" "$plan_agent"
 check_contains "plan agent: propose" "openspec-propose" "$plan_agent"
 check_contains "plan agent: not committed" "not committed" "$plan_agent"
 # Mutation: removing the not-committed paragraph makes the same assertion fail.
@@ -4295,7 +4300,7 @@ check_contains "installer vision: review questions" "For every new assertion, na
   "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
 check_contains "installer boss: plan rule" "## Planning a change" \
   "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
-check_contains "installer boss: plan agent explore" "openspec-explore" \
+check_contains "installer boss: plan agent explore" "/opsx-explore" \
   "$(cat "$IB/.config/opencode/agents/boss-plan.md" 2>/dev/null)"
 check_contains "installer vision: shared clarify" "execution questions" \
   "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"

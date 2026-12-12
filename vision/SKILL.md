@@ -849,6 +849,13 @@ apply in the same workspace with `executer_busy`.
    server, so never "fix" permissions by setting `OPENCODE_CONFIG_CONTENT` in
    a tab. Require `herdr integration status` to report `opencode: current`
    (integration v13 or newer).
+   A larger change is explored before it is proposed. In the boss skill, the
+   plan dispatch prompt MUST BEGIN with the slash command:
+   `boss plan start <change> --project <p> --prompt "/opsx-explore <the
+   question> ... then write the artifacts"`. A prose instruction to "run the
+   openspec-explore skill first" is not enough; hand the question over instead
+   of thinking it through here. The vision plan phase explores in P2 itself and
+   does not dispatch this prompt.
 2. **Clarify** – before the first `boss dispatch` of a new change, or of one
    whose plan is already complete and whose execution details changed: ask the
    human the open execution questions – permissions, environment, data, which
