@@ -117,7 +117,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.6.0"
+BOSS_VERSION="1.6.1"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its

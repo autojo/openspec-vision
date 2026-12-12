@@ -3,10 +3,10 @@
 # intentional change to runtime/bin; CI verifies it.
 62dfd4da2b05f88dea28bece2d210e7c3836dd34f3ab516c5ed7f7c57c22d6d7  runtime/bin/boss
 a46d48c7cf45781c46ee313624b5972cc8848fea75555b2a2e2d6a0f76ebae4c  runtime/bin/boss-acp
-1e3aa8079955601ad9ac6a9864eb4d27f2073aec8bb4f275b2194ecf583764aa  runtime/bin/boss-apply.sh
+07f5bf08aa616fc75492d97bacbf6968b485530c6f33984ba44cb0287407db42  runtime/bin/boss-apply.sh
 dd8c01c475f6bc369dc9c3d8da1f2f06919bfb8ff77218823f1044e23c11bd92  runtime/bin/boss-doctor.sh
-4cf510edc00ebe84ac7f1fbc342c27372526377c1ebe6b5331ecfc077a3da722  runtime/bin/boss-jobs.sh
-6f692038cdfd0caa58ed3ccd45ca8df957a3ed997c3e103c0802eb7eed9c6ab7  runtime/bin/boss-lib.sh
+1674bb215dc3f4612ae3ed9c0c800b657d20e3c7e7914059668cc6216160b759  runtime/bin/boss-jobs.sh
+deba63a3d142886ee52921f05f139549770d5bf5433373642d4baf15a476ee95  runtime/bin/boss-lib.sh
 540a27b8cbeeff585c839f215c535b28d5ae64a34fe0782e994f401ad10e5ea0  runtime/bin/boss-mission.sh
 9890ea5dfdd78cbc04ced4e8a709e782258f6f4a0315d450bae5cdbc02432d65  runtime/bin/boss-model.sh
 b69f2ffcaa9cb4d5de0b1509db20df940ec08762ab47a49bd47abe94b9d1d09c  runtime/bin/boss-review.sh

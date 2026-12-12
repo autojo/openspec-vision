@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.1
+
+### Changed
+
+- The boss, plan and apply agents run the real OpenSpec commands:
+  `/opsx-explore` and `/opsx-propose` in the plan, `/opsx-apply` in the apply,
+  and `/opsx-archive`, `/opsx-sync` and `/opsx-update` when the workflow calls
+  them. `boss plan start` enforces a prompt that begins with `/opsx-explore`;
+  the job and ACP apply prompts begin with `/opsx-apply`. The Explorer keeps
+  the direct CLI for status, gates, review and finish.
+
 ## 1.6.0
 
 ### Added

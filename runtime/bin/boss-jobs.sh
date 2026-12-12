@@ -130,8 +130,8 @@ job_default_prompt() {
   local role="$1" change="$2" worktree="$3" review_file="$4" review_md="$5"
   case "$role" in
     apply)
-      printf 'Apply the OpenSpec change %s in %s.\n' "$change" "$worktree"
-      printf 'Follow the project apply instructions, implement every task, run the tests and commit the tested work when the commit policy says so. End your turn when done or blocked.\n'
+      printf '/opsx-apply %s\n' "$change"
+      printf 'Follow the OpenSpec apply skill in %s; it owns the steps and may call the other OpenSpec skills it needs. Implement every task, run the tests and commit the tested work when the commit policy says so. Do not reimplement the workflow from prose. End your turn when done or blocked.\n' "$worktree"
       ;;
     review*)
       printf 'Independently review the committed OpenSpec change %s in %s.\n' "$change" "$worktree"
@@ -234,6 +234,12 @@ cmd_job_start() {
   [ -n "$review_file" ] && review_json="$review_file"
   if [ -z "$prompt_text" ]; then
     prompt_text="$(job_default_prompt "$role" "$change" "$worktree" "$worktree/$review_json" "$worktree/$review_md")"
+  elif [ "$role" = "apply" ]; then
+    case "$prompt_text" in
+      /opsx-apply*) ;;
+      *) prompt_text="/opsx-apply $change
+$prompt_text" ;;
+    esac
   fi
 
   local state
@@ -570,7 +576,22 @@ cmd_plan_start() {
   job_selector_valid "$selector" \
     || die_json "job_selector_invalid" "invalid model selector '$selector'; expected provider/model[#variant]"
   command -v opencode >/dev/null 2>&1 || die_json "opencode_missing" "the opencode command is not on PATH"
-  [ -n "$prompt" ] || prompt="Start the planning session for '$scope' in $project. Use the project's planning/vision workflow, write the OpenSpec artifacts, and do not implement code. Ask the user when a decision is needed."
+  if [ -z "$prompt" ]; then
+    prompt="/opsx-explore $scope
+Explore the change and settle the open questions with the operator, each with a recommendation.
+Then run /opsx-propose $scope and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete."
+  else
+    case "$prompt" in
+      /opsx-explore*) ;;
+      *) prompt="/opsx-explore $scope
+$prompt" ;;
+    esac
+    case "$prompt" in
+      *"/opsx-propose"*) ;;
+      *) prompt="$prompt
+Then run /opsx-propose $scope and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete." ;;
+    esac
+  fi
 
   mkdir -p "$BOSS_LOGS_DIR" || die_json "state_write" "cannot create $BOSS_LOGS_DIR"
   local log err rcfile title

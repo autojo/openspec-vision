@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.6.0"
+  version: "1.6.1"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -545,8 +545,9 @@ shutdown budget, even when the prompt is unanswered; no supervisor, socket or
 heartbeat file is left. `boss resume`
 calls `session/load` when the agent advertises it, and an
 `unresumable` result means use `boss retrigger` for an explicit new session. The
-apply prompt is the OpenSpec CLI workflow
-(`openspec instructions apply --change <change> --json`), not a slash command.
+apply prompt starts with the real OpenSpec apply command `/opsx-apply <change>`
+and follows the OpenSpec apply skill; the skill owns the steps and calls the
+other OpenSpec skills it needs.
 
 A dispatch runs the installed runtime, never the repository branch you are
 reading. After a merged runtime change, run `./install.sh` and check
@@ -810,9 +811,10 @@ pane (or `--to <pane|agent>`); never hand-edit the state file.
 
 The following is the boss run procedure, embedded so each skill is
 self-contained. It is adapted only where a slash command would load another
-skill: planning commands are the direct `openspec` commands, fixes use
-`openspec instructions` + `openspec validate`, and archiving uses
-`openspec archive`. All boss command spellings, gates and rules are unchanged.
+skill: plan, propose, apply, archive, sync and update use the real OpenSpec
+commands (`/opsx-explore`, `/opsx-propose`, `/opsx-apply`, `/opsx-archive`,
+`/opsx-sync`, `/opsx-update`); the direct `openspec` CLI remains for status,
+gates and validation. All boss command spellings, gates and rules are unchanged.
 
 > **Step 2 (Clarify) is for execution details.** Design questions and the
 > assumptions the plan rests on belong to the planning step that produced the
@@ -990,9 +992,10 @@ apply in the same workspace with `executer_busy`.
    commit base (`base_head`) are reset. If the change belongs to a mission,
    call `boss mission next <slug> --project <p>` afterwards to start the next
    step (see Missions). Archiving is a separate decision: run
-   `openspec archive <change>` in the target project when the change can be
-   archived – that may be before or long after `finish`, e.g. when other
-   changes still depend on its spec deltas. If only marked human tasks remain,
+   `/opsx-archive <change>` (the OpenSpec archive skill; `openspec archive` is
+   its underlying CLI) in the target project when the change can be archived –
+   that may be before or long after `finish`, e.g. when other changes still
+   depend on its spec deltas. If only marked human tasks remain,
    do not `finish`: run `boss park <change> [--note "<what the human must
    do>"]` instead, journal the handoff, and call `boss mission next`.
 8. **Blocked / interrupt** – if the completion message is `blocked`: `boss status
@@ -1264,8 +1267,12 @@ Follow this fixed table instead of asking (review outcome -> one action):
   `boss doctor` without `--json` are explicit text output.
 - Multiple projects: planning always via `cd <project>` in the target
   project, `boss` commands via `--project <name|path>`.
-- This skill uses direct CLI only. It never invokes another skill or a
-  tool-specific slash command for planning, fixing, finishing or archiving.
+- The Explorer uses the direct CLI for status, gates, review, finish and its
+  own planning phase. The plan and apply subagents run the real OpenSpec
+  commands: `/opsx-explore` and `/opsx-propose` in the plan, `/opsx-apply` in
+  the apply, and `/opsx-archive`, `/opsx-sync` and `/opsx-update` when the
+  workflow calls them. The Explorer does not reimplement those agent workflows
+  in prose.
 
 ### Evidence, coordination and reporting
 

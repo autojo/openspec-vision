@@ -3015,11 +3015,18 @@ boss_doc="$(cat "$ROOT/boss/SKILL.md")"
 vision_doc="$(cat "$ROOT/vision/SKILL.md")"
 plan_agent="$(cat "$ROOT/config/opencode/agents/boss-plan.md")"
 for needle in "## Planning a change" "boss plan start" "/opsx-explore" \
-  "MUST BEGIN" "openspec-propose" "each with a recommendation" \
+  "MUST BEGIN" "/opsx-propose" "each with a recommendation" \
   "more than one module" "user or rider sees" "more than one defensible answer" \
   "small, fully" "why nothing is open" "Exploration is not committed"; do
   check_contains "boss plan rule: $needle" "$needle" "$boss_doc"
 done
+for needle in "/opsx-apply" "/opsx-archive" "/opsx-sync" "/opsx-update"; do
+  check_contains "boss real command: $needle" "$needle" "$boss_doc"
+done
+check_not_contains "boss: no direct-CLI-only rule" "direct CLI only" "$boss_doc"
+apply_agent="$(cat "$ROOT/config/opencode/agents/boss-apply.md")"
+check_contains "apply agent: real apply command" "/opsx-apply" "$apply_agent"
+check_not_contains "apply agent: no prose recipe" "openspec instructions apply" "$apply_agent"
 check_not_contains "boss plan rule: not in vision" "## Planning a change" "$vision_doc"
 for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
   name="$(basename "$(dirname "$f")")"
@@ -3031,7 +3038,7 @@ for needle in "execution questions" "execution details" "never the Explorer's ow
   check_contains "shared clarify ($needle): vision" "$needle" "$vision_doc"
 done
 check_contains "plan agent: explore" "/opsx-explore" "$plan_agent"
-check_contains "plan agent: propose" "openspec-propose" "$plan_agent"
+check_contains "plan agent: propose" "/opsx-propose" "$plan_agent"
 check_contains "plan agent: not committed" "not committed" "$plan_agent"
 # Mutation: removing the not-committed paragraph makes the same assertion fail.
 mutate_remove_paragraph "$ROOT/boss/SKILL.md" "$TMP/plan-rule-mut.md" "Exploration is not committed"
@@ -4302,6 +4309,10 @@ check_contains "installer boss: plan rule" "## Planning a change" \
   "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
 check_contains "installer boss: plan agent explore" "/opsx-explore" \
   "$(cat "$IB/.config/opencode/agents/boss-plan.md" 2>/dev/null)"
+check_contains "installer boss: apply command" "/opsx-apply" \
+  "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
+check_contains "installer boss: apply agent" "/opsx-apply" \
+  "$(cat "$IB/.config/opencode/agents/boss-apply.md" 2>/dev/null)"
 check_contains "installer vision: shared clarify" "execution questions" \
   "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
 before="$(cat "$IB/.config/opencode/skills/boss/SKILL.md")"
@@ -4639,8 +4650,10 @@ check_eq "acp dispatch: heartbeat file" "true" \
   "$([ -f "$(jq -r '.acp.heartbeat_file' "$S1")" ] && echo true || echo false)"
 acp_prompt="$(jq -r '.acp.prompt' "$S1")"
 check_contains "acp prompt: change name" "acp-allow" "$acp_prompt"
-check_contains "acp prompt: CLI workflow" "openspec instructions apply" "$acp_prompt"
-check_not_contains "acp prompt: no slash command" "/opsx" "$acp_prompt"
+check_contains "acp prompt: real apply command" "/opsx-apply" "$acp_prompt"
+check_not_contains "acp prompt: no CLI recipe" "openspec instructions apply" "$acp_prompt"
+check_eq "acp prompt: one apply command" "1" \
+  "$(printf '%s' "$acp_prompt" | awk '{ n += gsub(/\/opsx-apply/, "") } END { print n+0 }')"
 check_contains "acp prompt: commit policy" "do not commit" "$acp_prompt"
 TR1="$(jq -r '.acp.transcript' "$S1")"
 check_contains "acp transcript: message update" "Hello from fake" "$(cat "$TR1")"
@@ -5256,14 +5269,15 @@ check_eq "acp-event: still one wake" "1" "$(acp_count "$EEV" wake)"
 check_eq "acp-event: settled recorded" "1" "$(acp_count "$EEV" settled)"
 rm -f "$ESF"
 
-# 71. The ACP prompt is CLI-based and never assumes a slash command.
+# 71. The ACP prompt starts with the real OpenSpec apply command.
 pprompt="$(run_apply_lib compose_acp_apply_prompt "$AP" prompt-change "" "" "" \
   "Commit policy: do not commit." "End your turn." "")"
 check_contains "acp prompt unit: change" "prompt-change" "$pprompt"
-check_contains "acp prompt unit: CLI apply" "openspec instructions apply" "$pprompt"
-check_not_contains "acp prompt unit: no slash" "/opsx" "$pprompt"
+check_contains "acp prompt unit: real apply command" "/opsx-apply prompt-change" "$pprompt"
+check_not_contains "acp prompt unit: no CLI recipe" "openspec instructions apply" "$pprompt"
 pprompt="$(run_apply_lib compose_acp_apply_prompt "$AP" prompt-change "" "" "" "" "" "/opsx-apply prompt-change")"
-check_not_contains "acp prompt unit: slash template ignored" "/opsx" "$pprompt"
+check_eq "acp prompt unit: slash template ignored" "1" \
+  "$(printf '%s' "$pprompt" | awk '{ n += gsub(/\/opsx-apply/, "") } END { print n+0 }')"
 
 # 72. End-to-end: dispatch -> blocked -> answer -> end_turn -> status -> finish.
 make_change "$AP" acp-e2e '- [ ] 1.1 Do the work.'
@@ -5620,7 +5634,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.6.0" "1.6.0" "$out"
+check_contains "runtime: --version names 1.6.1" "1.6.1" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -6078,6 +6092,7 @@ check_eq "job apply: worktree exists" "1" "$([ -d "$JWT" ] && printf 1 || printf
 check_eq "job apply: branch exists" "1" \
   "$(git -C "$P_JOB" branch --list 'boss/job-apply' | wc -l | tr -d ' ')"
 check_contains "job apply: argv has model" "--model deepseek/deepseek-flash" "$(cat "$JLOG")"
+check_contains "job apply: real apply command" "/opsx-apply" "$(cat "$JLOG")"
 sleep 4
 out="$(job_boss "$JSTATE" job status job-apply --role apply --project "$P_JOB" --json)"
 check_eq "job apply: settled" "settled" "$(printf '%s' "$out" | jq -r '.phase')"
@@ -6129,6 +6144,8 @@ check_eq "job plan: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "job plan: selector" "openai/gpt-6.2-sol#max" "$(printf '%s' "$out" | jq -r '.selector')"
 check_eq "job plan: session" "ses_job_1" "$(printf '%s' "$out" | jq -r '.session_id')"
 check_contains "job plan: agent" "--agent boss-plan" "$(cat "$JLOG")"
+check_contains "job plan: explore command" "/opsx-explore" "$(cat "$JLOG")"
+check_contains "job plan: propose command" "/opsx-propose" "$(cat "$JLOG")"
 check_not_contains "job plan: no worktree" "--worktree" "$(cat "$JLOG")"
 
 # An unavailable variant fails closed and leaves no running job.

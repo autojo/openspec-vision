@@ -660,25 +660,15 @@ external_verify_prompt_block() {
 }
 
 # compose_acp_apply_prompt <project> <change> <note> <lessons> <external>
-# <commit> <yield> [<runner-extra>] -- the prompt for an ACP apply. The
-# workflow reference is the OpenSpec CLI, never a slash command: an ACP agent
-# does not implement the editor-specific '/opsx-apply' recipe. The existing
-# note/lessons/external/commit/yield blocks follow unchanged. A runner `apply`
-# value that starts with a slash command is ignored for the same reason.
+# <commit> <yield> [<runner-extra>] -- the prompt for an ACP apply. It starts
+# with the real OpenSpec apply command; the OpenCode apply skill owns the
+# workflow and may call the other OpenSpec skills it needs. The note/lessons/
+# external/commit/yield blocks follow unchanged.
 compose_acp_apply_prompt() {
   local project="$1" change="$2" note="$3" lessons="$4" external="$5" commit="$6" yield="$7" extra="${8:-}"
-  local instr files instruction head out
-  instr="$(cd "$project" && openspec instructions apply --change "$change" --json 2>/dev/null || true)"
-  files=""
-  instruction=""
-  if [ -n "$instr" ] && printf '%s' "$instr" | jq -e . >/dev/null 2>&1; then
-    files="$(printf '%s' "$instr" | jq -r '[.contextFiles[]?[]?] | .[0:8] | join(", ")' 2>/dev/null || true)"
-    instruction="$(printf '%s' "$instr" | jq -r '.instruction // empty' 2>/dev/null || true)"
-  fi
-  head="Follow the OpenSpec apply workflow for change \"$change\"."
-  head="$head Run 'openspec instructions apply --change \"$change\" --json' in the project and follow the returned instruction and task list."
-  [ -n "$instruction" ] && head="$head $instruction"
-  [ -n "$files" ] && head="$head Context files: $files."
+  local head out
+  head="/opsx-apply $change"
+  head="$head Follow the OpenSpec apply skill in $project; it owns the steps and may call the other OpenSpec skills it needs. Do not reimplement the workflow from prose."
   out="$head"
   [ -n "$note" ] && out="$out $note"
   [ -n "$lessons" ] && out="$out $lessons"
