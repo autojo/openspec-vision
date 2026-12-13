@@ -615,65 +615,59 @@ await_runner_ready() {
   fi
 }
 
-# prompt_delivery_check <target> <text> <marker> <before-seq> <before-state>
-# -- 0 when a prompt that Herdr reported as stalled was nevertheless delivered.
-# The check needs evidence from THIS submission: the agent's state_change_seq
-# must have advanced, or the agent must have left idle, and the pane must show
-# the explicit marker (a review SHA) or the prompt's first line. An old round's
-# text or a pre-existing working state therefore cannot satisfy a new round.
-prompt_delivery_check() {
-  local target="$1" text="$2" marker="${3:-}" before_seq="${4:-}" before_state="${5:-}"
-  local first probe agent_json state after_seq pane visible
-  first="${text%%$'\n'*}"
-  probe="$marker"
-  if [ -z "$probe" ]; then
-    probe="$first"
-    [ "${#probe}" -le 48 ] || probe="$(printf '%s' "$first" | cut -c1-48)"
-  fi
-  agent_json="$(herdr agent get "$target" 2>/dev/null || true)"
-  state="$(printf '%s' "$agent_json" | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
-  after_seq="$(printf '%s' "$agent_json" | jq -r '.result.agent.state_change_seq // empty' 2>/dev/null || true)"
-  if [ -n "$before_seq" ] && [ -n "$after_seq" ] \
-     && [ "$after_seq" -gt "$before_seq" ] 2>/dev/null; then
+# prompt_marker <text> <marker> -- the text the pane check looks for.
+prompt_marker() {
+  local text="$1" marker="${2:-}" first
+  if [ -n "$marker" ]; then
+    printf '%s\n' "$marker"
     return 0
   fi
-  case "$state" in
-    ""|idle|no_agent) ;;
-    *)
-      case "$before_state" in
-        ""|idle|no_agent) return 0 ;;
-      esac
-      return 1
-      ;;
-  esac
-  pane="$(printf '%s' "$agent_json" | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+  first="${text%%$'\n'*}"
+  [ "${#first}" -le 48 ] || first="$(printf '%s' "$first" | cut -c1-48)"
+  printf '%s\n' "$first"
+}
+
+# pane_marker_count <target> <marker> -- occurrences of the marker in the pane's
+# visible output. A count is request-specific: a previous round's text is
+# already in the before-count and cannot satisfy a new submission.
+pane_marker_count() {
+  local target="$1" marker="$2" pane visible
+  [ -n "$marker" ] || { printf '0\n'; return 0; }
+  pane="$(herdr agent get "$target" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
   [ -n "$pane" ] || pane="$target"
   visible="$(herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
-  [ -n "$visible" ] || return 1
-  [ -n "$probe" ] && printf '%s' "$visible" | grep -Fq -- "$probe" && return 0
-  return 1
+  [ -n "$visible" ] || { printf '0\n'; return 0; }
+  printf '%s' "$visible" | grep -Fo -- "$marker" 2>/dev/null | wc -l | tr -d ' '
+}
+
+# prompt_delivery_check <target> <marker> <before-count> -- 0 when the pane now
+# contains the marker more often than before this submission. A sequence change
+# or an earlier round's text alone is not evidence.
+prompt_delivery_check() {
+  local target="$1" marker="$2" before="${3:-0}" after
+  after="$(pane_marker_count "$target" "$marker")"
+  [ "$after" -gt "$before" ] 2>/dev/null
 }
 
 # send_prompt <agent> <text> [<delivery-marker>] -- deliver a prompt and verify
 # it took effect: herdr reports agent_prompt_stalled when the input did not lead
 # to a working agent (e.g. the TUI was still booting); retry with backoff until
-# the budget BOSS_AGENT_PROMPT_TIMEOUT_MS is used up. A stalled or timed-out
-# response is checked against evidence from this submission first, so a fast
-# turn is not sent twice and an earlier round cannot satisfy a new one.
+# the budget BOSS_AGENT_PROMPT_TIMEOUT_MS is used up. Delivered evidence is a
+# new occurrence of the prompt marker in the pane, so a stale previous round or
+# an unrelated state change cannot hide a dropped prompt.
 send_prompt() {
-  local agent="$1" text="$2" marker="${3:-}" out rc code deadline wait_s now remaining rpc_timeout
-  local before_json before_seq before_state
+  local agent="$1" text="$2" marker="${3:-}" out rc code deadline wait_s now remaining rpc_timeout before
+  local probe
+  probe="$(prompt_marker "$text" "$marker")"
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
   wait_s="$BOSS_AGENT_PROMPT_RETRY_S"
   while :; do
     now="$(now_ms)"
     remaining=$(( deadline - now ))
     [ "$remaining" -gt 0 ] || break
-    rpc_timeout=$(( remaining < 30000 ? remaining : 30000 ))
-    [ "$rpc_timeout" -ge 1000 ] || rpc_timeout=1000
-    before_json="$(herdr agent get "$agent" 2>/dev/null || true)"
-    before_seq="$(printf '%s' "$before_json" | jq -r '.result.agent.state_change_seq // empty' 2>/dev/null || true)"
-    before_state="$(printf '%s' "$before_json" | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+    rpc_timeout=$remaining
+    [ "$rpc_timeout" -le 30000 ] || rpc_timeout=30000
+    before="$(pane_marker_count "$agent" "$probe")"
     out="$(herdr agent prompt "$agent" "$text" --wait --until working --timeout "$rpc_timeout" 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -682,14 +676,13 @@ send_prompt() {
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     case "$code" in
       agent_prompt_stalled|timeout)
-        if prompt_delivery_check "$agent" "$text" "$marker" "$before_seq" "$before_state"; then
+        if prompt_delivery_check "$agent" "$probe" "$before"; then
           log "prompt reported $code but this submission was delivered; not resending"
           return 0
         fi
         now="$(now_ms)"
         remaining=$(( deadline - now ))
         [ "$remaining" -gt 0 ] || break
-        # Keep the sleep inside the remaining budget.
         [ "$wait_s" -gt 0 ] || wait_s=1
         if [ $(( wait_s * 1000 )) -gt "$remaining" ]; then
           wait_s=$(( remaining / 1000 ))
@@ -721,15 +714,25 @@ external_verify_prompt_block() {
 }
 
 # compose_acp_apply_prompt <project> <change> <note> <lessons> <external>
-# <commit> <yield> [<runner-extra>] -- the prompt for an ACP apply. It starts
-# with the real OpenSpec apply command; the OpenCode apply skill owns the
-# workflow and may call the other OpenSpec skills it needs. The note/lessons/
-# external/commit/yield blocks follow unchanged.
+# <commit> <yield> [<runner-extra>] -- the prompt for an ACP apply. An ACP
+# agent does not execute the editor-specific '/opsx-apply' recipe, so the
+# workflow reference is the OpenSpec CLI; the returned instruction owns the
+# steps and may call the other OpenSpec skills. The note/lessons/external/
+# commit/yield blocks follow unchanged.
 compose_acp_apply_prompt() {
   local project="$1" change="$2" note="$3" lessons="$4" external="$5" commit="$6" yield="$7" extra="${8:-}"
-  local head out
-  head="/opsx-apply $change"
-  head="$head Follow the OpenSpec apply skill in $project; it owns the steps and may call the other OpenSpec skills it needs. Do not reimplement the workflow from prose."
+  local instr files instruction head out
+  instr="$(cd "$project" && openspec instructions apply --change "$change" --json 2>/dev/null || true)"
+  files=""
+  instruction=""
+  if [ -n "$instr" ] && printf '%s' "$instr" | jq -e . >/dev/null 2>&1; then
+    files="$(printf '%s' "$instr" | jq -r '[.contextFiles[]?[]?] | .[0:8] | join(", ")' 2>/dev/null || true)"
+    instruction="$(printf '%s' "$instr" | jq -r '.instruction // empty' 2>/dev/null || true)"
+  fi
+  head="Follow the OpenSpec apply workflow for change \"$change\"."
+  head="$head Run 'openspec instructions apply --change \"$change\" --json' in the project and follow the returned instruction and task list."
+  [ -n "$instruction" ] && head="$head $instruction"
+  [ -n "$files" ] && head="$head Context files: $files."
   out="$head"
   [ -n "$note" ] && out="$out $note"
   [ -n "$lessons" ] && out="$out $lessons"

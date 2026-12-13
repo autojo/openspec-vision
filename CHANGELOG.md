@@ -19,9 +19,9 @@
   --permission-mode --settings <text>`), with the per-engine OpenSpec command
   spelling (`/opsx-*` versus `/opsx:*`). An unknown engine fails instead of
   guessing a spelling.
-- A Claude review settings file (`defaultMode: "dontAsk"`, read-only tools, the
-  project test command, `Edit(reviews/**)` and `Write(reviews/**)`) installed
-  next to `boss.toml`; the review runner passes it with `--settings`.
+- A Claude review settings file (`defaultMode: "dontAsk"`, read-only tools and
+  commands, `Edit(reviews/**)` and `Write(reviews/**)`, no project test scripts)
+  installed next to `boss.toml`; the review runner passes it with `--settings`.
 - A same-vendor review is reported as a gap (`gap: "same_vendor"`), never as an
   independent review.
 
@@ -63,6 +63,16 @@
   `[jobs]`.
 - The installer is documented as a merged-base step; it is not run from an
   unmerged change worktree.
+
+## 1.6.3
+
+### Fixed
+
+- An ACP apply prompt is back on the OpenSpec CLI workflow
+  (`openspec instructions apply --change <change> --json`). An ACP agent does
+  not execute the editor-specific `/opsx-apply` recipe, so the slash-command
+  prompt from 1.6.1 produced an empty `end_turn` without a single tool call.
+  Native and job apply prompts keep the real `/opsx-apply` command.
 
 ## 1.6.2
 

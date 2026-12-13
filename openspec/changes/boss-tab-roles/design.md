@@ -108,9 +108,9 @@ private server per tab and loses the shared session store.
 The OpenCode review uses the existing `boss-review` agent profile, which denies
 code edits and allows `reviews/**`. Claude Code has no OpenCode agent profile,
 so a review runner installs a settings file with `defaultMode: "dontAsk"` and an
-allowlist: read-only tools, `git diff`/`log`/`show`, the project test command,
-`Edit(reviews/**)` and `Write(reviews/**)`. Everything else is denied. The
-runner passes it with `--settings`.
+allowlist: read-only tools, read-only git/openspec commands, `Edit(reviews/**)`
+and `Write(reviews/**)`. Project test scripts are not allowed because they can
+write; everything else is denied. The runner passes it with `--settings`.
 
 *Alternative rejected:* `--disallowedTools Edit,Write` blocks the review file as
 well and cannot allow a path.

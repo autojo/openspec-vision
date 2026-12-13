@@ -627,21 +627,25 @@ herdr_close_apply_tabs() {
 # review tab that belongs to this change and checkout. The agent name alone is
 # not enough: another project can have the same change slug, so a match also
 # requires the workspace and a cwd under the apply/worktree root. A label match
-# is used only inside the given workspace, never globally. Prints each tab id
-# whose close succeeded; a failed close is not reported as closed.
+# is used only inside the given workspace and only for a tab whose pane cwd is
+# under that same root; it is never global. Prints each tab id whose close
+# succeeded and returns 1 when a close failed (the caller keeps the sidecar).
 herdr_close_review_tab() {
-  local change="$1" ws="${2:-}" root="${3:-}" name norm agents tabs ids id
+  local change="$1" ws="${2:-}" root="${3:-}" name norm agents tabs panes ids id failed=0
   name="$(review_agent_name "$change")"
   norm="$(normalize_name "$change")"
   agents="$(herdr agent list 2>/dev/null || true)"
   [ -n "$agents" ] || agents='{}'
   tabs="$(herdr tab list 2>/dev/null || true)"
   [ -n "$tabs" ] || tabs='{}'
-  ids="$(jq -rn --argjson a "$agents" --argjson t "$tabs" \
+  panes="$(herdr pane list 2>/dev/null || true)"
+  [ -n "$panes" ] || panes='{}'
+  ids="$(jq -rn --argjson a "$agents" --argjson t "$tabs" --argjson p "$panes" \
     --arg name "$name" --arg label "review-$norm" --arg ws "$ws" --arg root "$root" \
     --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
     (($a.result.agents // .agents // []) | map(select(type == "object"))) as $agents
     | (($t.result.tabs // .tabs // []) | map(select(type == "object"))) as $tabs
+    | (($p.result.panes // .panes // []) | map(select(type == "object"))) as $panes
     | ( $agents
         | map(select(.name == $name)
               | select(.pane_id != $self)
@@ -652,8 +656,14 @@ herdr_close_review_tab() {
               | (.tab_id // ""))
       ) + ( if $ws == "" then [] else
             $tabs
-            | map(select(.label == $label)
+            | map(. as $tab
+                  | (($panes | map(select(.tab_id == $tab.tab_id)) | .[0]) // {}) as $pane
+                  | select(.label == $label)
                   | select((.workspace_id // "") == $ws)
+                  | select(($pane.pane_id // "") != $self)
+                  | select($root == ""
+                           or ($pane.cwd // "") == $root
+                           or (($pane.cwd // "") | startswith($root + "/")))
                   | (.tab_id // ""))
           end )
     | map(select(length > 0)) | unique | .[]' 2>/dev/null || true)"
@@ -662,8 +672,11 @@ herdr_close_review_tab() {
     [ -n "$id" ] || continue
     if herdr tab close "$id" >/dev/null 2>&1; then
       printf '%s\n' "$id"
+    else
+      failed=1
     fi
   done <<<"$ids"
+  return "$failed"
 }
 
 # worktree_cleanup_failed -- undo a half-created worktree dispatch. Removes the
@@ -846,7 +859,12 @@ review_settings_for() {
   local settings
   settings="$(printf '%s' "$1" | jq -r '.settings // empty')"
   [ -n "$settings" ] || settings="$(claude_review_settings_path)"
-  printf '%s\n' "$settings"
+  settings="$(expand_home "$settings")"
+  case "$settings" in
+    /*) ;;
+    *) settings="$PWD/$settings" ;;
+  esac
+  resolve_path "$settings"
 }
 
 # review_settings_validate <path> -- fail closed unless the settings file is
@@ -864,6 +882,7 @@ review_settings_validate() {
     | ($p.allow // []) as $allow
     | if ($p.defaultMode // "") != "dontAsk" then "defaultMode must be dontAsk"
       elif ([ $allow[] | select(. == "Edit" or . == "Write") ] | length) > 0 then "a bare Edit/Write allow would permit code edits"
+      elif ([ $allow[] | select(test("^(Edit|Write)\\(") and . != "Edit(reviews/**)" and . != "Write(reviews/**)") ] | length) > 0 then "an Edit/Write rule outside reviews/** would permit code edits"
       elif ([ $allow[] | select(. == "Edit(reviews/**)") ] | length) == 0 then "Edit(reviews/**) is missing"
       elif ([ $allow[] | select(. == "Write(reviews/**)") ] | length) == 0 then "Write(reviews/**) is missing"
       elif ([ $allow[] | select(. == "Bash(openspec:*)" or . == "Bash(*)") ] | length) > 0 then "a broad Bash allow can change the tree"
@@ -970,7 +989,6 @@ engine_start_args() {
           "$(jq -nc --arg a "$agent" '{agent: $a}')"
       fi
       [ -n "$agent" ] && printf -- '--agent\n%s\n' "$agent"
-      printf -- '--prompt\n'
       ;;
     claude)
       if [ -n "$model" ]; then
@@ -994,12 +1012,11 @@ engine_start_args() {
       fi
       printf -- '--permission-mode\n%s\n' "$mode"
       settings="$(printf '%s' "$runner" | jq -r '.settings // empty')"
-      if [ -z "$settings" ] && [ "$role" = "review" ]; then
-        # Fail closed: a missing settings file makes the start fail instead of
-        # running an unrestricted review.
-        settings="$(claude_review_settings_path)"
-      fi
       if [ "$role" = "review" ]; then
+        # Resolve the configured or installed file once to an absolute path and
+        # validate that exact file; '~' and a relative path must not depend on
+        # where Claude starts.
+        settings="$(review_settings_for "$runner")"
         review_settings_validate "$settings"
       fi
       [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
@@ -1019,7 +1036,7 @@ engine_start_args() {
 # A custom prompt that starts with the other engine's explore command or with
 # propose is rejected instead of being sent with the wrong command.
 plan_prompt_for() {
-  local kind="$1" scope="$2" prompt="${3:-}" explore propose other body=""
+  local kind="$1" scope="$2" prompt="${3:-}" explore propose other body="" token
   explore="$(engine_command "$kind" explore)" || return 1
   propose="$(engine_command "$kind" propose)" || return 1
   case "$kind" in
@@ -1028,23 +1045,27 @@ plan_prompt_for() {
   esac
 
   if [ -n "$prompt" ]; then
-    case "$prompt" in
-      "$other"*) die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore" ;;
-      /opsx-explore*|/opsx:explore*)
-        case "$prompt" in
-          "$explore"*) ;;
-          *) die_json "plan_prompt_engine" "the plan prompt begins with the wrong explore command; use $explore" ;;
-        esac
+    # Trim first so a leading space cannot hide a workflow token.
+    body="$(printf '%s' "$prompt" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    token="${body%%[[:space:]]*}"
+    case "$token" in
+      "$explore")
+        body="${body#"$explore"}"
+        body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
         ;;
-      /opsx-propose*|/opsx:propose*)
+      "$other")
+        die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore"
+        ;;
+      /opsx-propose|/opsx:propose)
         die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
         ;;
     esac
-    case "$prompt" in
-      "$explore"*) body="${prompt#"$explore"}" ;;
-      *) body="$prompt" ;;
+    # A workflow command embedded in operator context would run before the gate.
+    case "$body" in
+      *"/opsx-propose"*|*"/opsx:propose"*)
+        die_json "plan_prompt_propose" "the plan prompt carries propose in the operator context; keep workflow commands out of the question"
+        ;;
     esac
-    body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   fi
 
   printf '%s %s\n' "$explore" "$scope"
@@ -1074,7 +1095,9 @@ runner_vendor_of() {
   local runner="$1" cfg="${2:-}" model entry vendor kind
   model="$(printf '%s' "$runner" | jq -r '.model // empty')"
   if [ -n "$model" ] && [ -n "$cfg" ]; then
-    entry="$(printf '%s' "$cfg" | jq -c --arg m "$model" '.models[$m] // null' 2>/dev/null || printf null)"
+    local model_key="$model"
+    case "$model_key" in *'#'*) model_key="${model_key%%#*}" ;; esac
+    entry="$(printf '%s' "$cfg" | jq -c --arg m "$model_key" '.models[$m] // null' 2>/dev/null || printf null)"
     if [ -n "$entry" ] && [ "$entry" != "null" ]; then
       vendor="$(printf '%s' "$entry" | jq -r '.vendor // .provider // empty')"
       [ -n "$vendor" ] && { printf '%s\n' "$vendor"; return 0; }

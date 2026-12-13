@@ -548,9 +548,10 @@ shutdown budget, even when the prompt is unanswered; no supervisor, socket or
 heartbeat file is left. `boss resume`
 calls `session/load` when the agent advertises it, and an
 `unresumable` result means use `boss retrigger` for an explicit new session. The
-apply prompt starts with the real OpenSpec apply command `/opsx-apply <change>`
-and follows the OpenSpec apply skill; the skill owns the steps and calls the
-other OpenSpec skills it needs.
+apply prompt hands the change to the OpenSpec CLI workflow
+(`openspec instructions apply --change <change> --json`); an ACP agent does not
+execute the editor-specific `/opsx-apply` recipe. A native or job apply prompt
+starts with the engine's `/opsx-apply` command instead.
 
 A dispatch runs the installed runtime, never the repository branch you are
 reading. After a merged runtime change, run `./install.sh` from the merged base
@@ -860,10 +861,10 @@ apply in the same workspace with `executer_busy`.
    a tab. Require `herdr integration status` to report `opencode: current`
    (integration v13 or newer).
    A larger change is explored before it is proposed. In the boss skill,
-   `boss plan start <change> --project <p> --prompt "/opsx-explore <the
-   question> ... then write the artifacts"` opens a `plan-<change>` tab in the
-   Explorer's workspace with the plan runner; the prompt MUST BEGIN with the
-   engine's explore command. A prose instruction to "run the openspec-explore
+   `boss plan start <change> --project <p> --prompt "<the question and
+   options>"` opens a `plan-<change>` tab in the Explorer's workspace with the
+   plan runner; the prompt MUST BEGIN with the engine's explore command
+   (`/opsx-explore` on OpenCode, `/opsx:explore` on Claude Code). A prose instruction to "run the openspec-explore
    skill first" is not enough; hand the question over instead of thinking it
    through here. The vision plan phase explores in P2 itself and does not
    dispatch this prompt.
@@ -1044,7 +1045,7 @@ Artifacts are the contract the apply and the review are held to. Five rules:
 
 Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
 DeepSeek, and review on a third vendor (`claude-agent/claude-opus-5#xhigh`). A
-plan and a review by the same vendor are a gap, not an independent review.
+review and the apply by the same vendor are a gap, not an independent review.
 
 #### Independent review before deploy
 

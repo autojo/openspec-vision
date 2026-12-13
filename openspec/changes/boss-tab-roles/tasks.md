@@ -124,6 +124,58 @@
       this run. Installation is the Explorer's step from the merged base.
       Verify the task list and the skill say so.
 
+## 9. Second independent review findings
+
+- [x] 9.1 P1: merge the current base `13d9251` into this branch (resolved and staged; the Explorer commits the merge), resolve the
+      changelog, skill-version, manifest, `boss-lib.sh` and test-version
+      conflicts, keep 1.7.0 plus the ACP CLI prompt and its assertions,
+      regenerate the manifest, and run the suite on the combined tree.
+- [x] 9.2 P1: the review role still permits writes outside `reviews/`. Replace
+      the OpenCode broad shell allow with an allowlist of read-only commands,
+      make the Claude validator reject extra Edit/Write rules outside
+      `reviews/`, isolate test writes, and verify an edit and a shell write to a
+      source file are denied while both review files are writable.
+- [x] 9.3 P1: a stale sidecar can certify a replacement reviewer. Bind reuse to
+      the recorded pane, tab, workspace and session, not just the agent name;
+      normalize `model#variant` before catalog lookup; leave independence
+      unverified when the apply model is unknown; test a replaced pane, a
+      changed apply config and the same vendor through distinct providers.
+- [x] 9.4 P1: finish can still close another project's review tab through the
+      label branch. Verify checkout and caller ownership there too, keep the
+      sidecar and warn when a close fails, and test two same-label projects in
+      one workspace plus a failed close.
+- [x] 9.5 P2: plan and review submit their first prompt in startup argv before
+      the readiness gate. Wait for readiness before the prompt or use
+      engine-specific startup evidence; test a boot dialog, a valid first turn
+      still working at the wait, and actual command expansion on both engines.
+- [x] 9.6 P2: the documented Claude settings path with `~` fails validation.
+      Expand `~`, resolve the path once to an absolute file, pass that exact
+      file, and test the documented TOML value and a relative path.
+- [x] 9.7 P2: stale text or an unrelated sequence change can still hide a
+      dropped prompt. Use request-specific evidence with a pre-send snapshot or
+      nonce, keep the RPC and retry inside the remaining budget, and test an
+      unchanged pane with the previous SHA, an unrelated sequence increment and
+      budget exhaustion.
+- [x] 9.8 P2: manual dispatch ignores runner bullets in a configured mission
+      directory and picks the first of conflicting declarations. Use
+      `[missions].dir`, define the conflict resolution, document the bullet
+      scope, and test a configured directory and four distinct
+      explicit/bullet/role/global values.
+- [x] 9.9 P2: custom planning input can still put propose before the gate.
+      Trim and match tokens before the prefix checks, reject a leading-space or
+      malformed propose, keep operator context out of the workflow commands,
+      and show per-engine examples; test malformed prefixes and embedded
+      proposes.
+- [x] 9.10 P2: the old README plan recipe and the active model-triangle specs
+      still prescribe `[jobs.plan]`, `second_review` and an ACP `plan-gpt` that
+      the tab adapter rejects. Update the recipe to `[roles]`, supersede the
+      triangle selectors and the job-substrate design's session-ID claim while
+      preserving the job API, and test the published TOML through the tab
+      command.
+- [x] 9.11 P2: the suite still reads the active `opencode-job-substrate` and
+      `plan-model-triangle` directories unconditionally. Resolve active or
+      archived paths, simulate both archives, and keep the assertions stable.
+
 ## Workflow follow-up
 
 - Archive the change after the review passes and the branch is merged.

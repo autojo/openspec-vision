@@ -9,8 +9,71 @@ permissions:
     resource: "reviews/**"
     effect: allow
   - action: shell
-    resource: "*"
+    resource: "git diff*"
     effect: allow
+  - action: shell
+    resource: "git log*"
+    effect: allow
+  - action: shell
+    resource: "git show*"
+    effect: allow
+  - action: shell
+    resource: "git status*"
+    effect: allow
+  - action: shell
+    resource: "openspec list*"
+    effect: allow
+  - action: shell
+    resource: "openspec show*"
+    effect: allow
+  - action: shell
+    resource: "openspec status*"
+    effect: allow
+  - action: shell
+    resource: "openspec validate*"
+    effect: allow
+  - action: shell
+    resource: "openspec instructions*"
+    effect: allow
+  - action: shell
+    resource: "openspec view*"
+    effect: allow
+  - action: shell
+    resource: "openspec context*"
+    effect: allow
+  - action: shell
+    resource: "cat *"
+    effect: allow
+  - action: shell
+    resource: "ls*"
+    effect: allow
+  - action: shell
+    resource: "grep *"
+    effect: allow
+  - action: shell
+    resource: "rg *"
+    effect: allow
+  - action: shell
+    resource: "find *"
+    effect: allow
+  - action: shell
+    resource: "wc *"
+    effect: allow
+  - action: shell
+    resource: "pwd"
+    effect: allow
+  - action: shell
+    resource: "git diff*--output*"
+    effect: deny
+  - action: shell
+    resource: "git log*--output*"
+    effect: deny
+  - action: shell
+    resource: "git show*--output*"
+    effect: deny
+  - action: shell
+    resource: "tee *"
+    effect: deny
   - action: shell
     resource: "openspec archive*"
     effect: deny

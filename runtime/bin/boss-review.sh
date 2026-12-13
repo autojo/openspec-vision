@@ -255,7 +255,8 @@ find_review_agent() {
       | select($w == "" or (.workspace_id // "") == $w)
       | .pane_id as $pid
       | select(($pid // "") != $self)
-      | {pane_id, tab_id, workspace_id}] | .[0] // empty'
+      | {pane_id, tab_id, workspace_id,
+         session_id: (.agent_session.value // .agent_session.id // null)}] | .[0] // empty'
 }
 
 # review_start_usage -- the 'boss review start' usage line.
@@ -309,21 +310,9 @@ cmd_review_start() {
   fi
   [ -d "$review_root" ] || die_json "worktree_missing" "the review root $review_root for '$change' is missing"
 
-  # The apply vendor comes from the model the dispatch recorded. Only an old
-  # state without .model falls back to resolving its runner name.
-  if [ -z "$apply_vendor" ] && [ -n "$state_file" ] && [ -f "$state_file" ]; then
-    local apply_name apply_runner
-    apply_name="$(jq -r '.runner // empty' "$state_file" 2>/dev/null || true)"
-    apply_runner="$(resolve_role_runner apply "$apply_name")" || exit 1
-    apply_vendor="$(runner_vendor_of "$apply_runner" "$(config_json)")"
-    [ -n "$apply_model" ] || apply_model="$(printf '%s' "$apply_runner" | jq -r '.model // empty')"
-  fi
-  if [ -z "$apply_vendor" ]; then
-    local default_apply
-    default_apply="$(resolve_role_runner apply "")" || exit 1
-    apply_vendor="$(runner_vendor_of "$default_apply" "$(config_json)")"
-    [ -n "$apply_model" ] || apply_model="$(printf '%s' "$default_apply" | jq -r '.model // empty')"
-  fi
+  # The apply vendor comes only from the model the dispatch recorded. A state
+  # without .model is unknown: substituting today's role/default would compare
+  # the review against a configuration that never applied the change.
 
   local review_runner kind requested_vendor independence independent gap
   independence="null"; independent="null"; gap="null"
@@ -356,9 +345,25 @@ cmd_review_start() {
     else
       rs_json="null"
     fi
-    if [ "$rs_json" != "null" ] \
-       && [ "$(printf '%s' "$rs_json" | jq -r '.project // ""')" = "$project" ] \
-       && [ "$(printf '%s' "$rs_json" | jq -r '.agent // ""')" = "$agent_name" ]; then
+    local matched=1 rs_missing=0 rs_session cur_session
+    [ "$rs_json" != "null" ] || { matched=0; rs_missing=1; }
+    [ "$(printf '%s' "$rs_json" | jq -r '.project // ""')" = "$project" ] || matched=0
+    [ "$(printf '%s' "$rs_json" | jq -r '.agent // ""')" = "$agent_name" ] || matched=0
+    [ "$(printf '%s' "$rs_json" | jq -r '.pane_id // ""')" = "$pane_id" ] || matched=0
+    [ "$(printf '%s' "$rs_json" | jq -r '.tab_id // ""')" = "$tab_id" ] || matched=0
+    [ "$(printf '%s' "$rs_json" | jq -r '.workspace_id // ""')" = "$workspace_id" ] || matched=0
+    rs_session="$(printf '%s' "$rs_json" | jq -r '.session_id // empty')"
+    cur_session="$(printf '%s' "$existing" | jq -r '.session_id // empty')"
+    if [ -n "$rs_session" ] && [ -n "$cur_session" ] && [ "$rs_session" != "$cur_session" ]; then
+      matched=0
+    fi
+    if [ "$rs_missing" = "1" ]; then
+      runner_out=""
+      engine_out=""
+      review_vendor_out=""
+      independent="null"
+      gap='"unverified_reused_session"'
+    elif [ "$matched" = "1" ]; then
       runner_out="$(printf '%s' "$rs_json" | jq -r '.runner // empty')"
       engine_out="$(printf '%s' "$rs_json" | jq -r '.engine // empty')"
       review_vendor_out="$(printf '%s' "$rs_json" | jq -r '.review_vendor // empty')"
@@ -370,7 +375,7 @@ cmd_review_start() {
       engine_out=""
       review_vendor_out=""
       independent="null"
-      gap='"unverified_reused_session"'
+      gap='"replaced_reviewer"'
     fi
     apply_vendor_out="$apply_vendor"
     send_prompt "$pane_id" "$prompt" "$reviewed_sha"
@@ -392,7 +397,6 @@ cmd_review_start() {
     [ -n "$engine_args" ] || die_json "unknown_engine" "the review runner '$(printf '%s' "$review_runner" | jq -r '.name')' produced no start command"
     local -a agent_args=()
     while IFS= read -r a; do [ -n "$a" ] && agent_args+=("$a"); done <<<"$engine_args"
-    agent_args+=("$prompt")
 
     [ -n "$workspace_id" ] || workspace_id="$(ensure_workspace "$review_root" "$(basename "$review_root")")"
 
@@ -413,8 +417,11 @@ cmd_review_start() {
 
     start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
     await_runner_ready "$agent_name" "$pane_id" "$review_runner"
+    send_prompt "$agent_name" "$prompt"
     BOSS_FAILED_TAB=""
     status="started"
+    local started_session
+    started_session="$(herdr agent get "$pane_id" 2>/dev/null | jq -r '.result.agent.agent_session.value // .result.agent.agent_session.id // empty' 2>/dev/null || true)"
     runner_out="$(printf '%s' "$review_runner" | jq -r '.name')"
     engine_out="$kind"
     review_vendor_out="$requested_vendor"
@@ -428,7 +435,7 @@ cmd_review_start() {
         --arg pane "$pane_id" --arg tab "$tab_id" \
         --arg runner "$runner_out" --arg engine "$engine_out" \
         --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
-        --arg am "$apply_model" --arg sha "$reviewed_sha" \
+        --arg am "$apply_model" --arg sha "$reviewed_sha" --arg sid "$started_session" \
         --argjson independent "$independent" --argjson gap "$gap" \
         '{change: $change, project: $project, workspace_id: $workspace,
           agent: $agent, pane_id: $pane, tab_id: $tab,
@@ -437,6 +444,7 @@ cmd_review_start() {
           review_vendor: (if $rv == "" then null else $rv end),
           apply_vendor: (if $av == "" then null else $av end),
           apply_model: (if $am == "" then null else $am end),
+          session_id: (if $sid == "" then null else $sid end),
           reviewed_sha: $sha, independent: $independent, gap: $gap,
           created_at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
     log "review: change=$change project=$project runner=$runner_out agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"

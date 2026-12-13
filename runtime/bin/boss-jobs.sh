@@ -602,7 +602,6 @@ cmd_plan_start() {
   [ -n "$engine_args" ] || die_json "unknown_engine" "the plan runner '$(printf '%s' "$runner" | jq -r '.name')' produced no start command"
   local -a agent_args=()
   while IFS= read -r a; do [ -n "$a" ] && agent_args+=("$a"); done <<<"$engine_args"
-  agent_args+=("$prompt")
 
   local -a env_args=()
   while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$runner")
@@ -621,6 +620,7 @@ cmd_plan_start() {
 
   start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
   await_runner_ready "$agent_name" "$pane_id" "$runner"
+  send_prompt "$agent_name" "$prompt"
   BOSS_FAILED_TAB=""
 
   log "plan: scope=$scope project=$project runner=$(printf '%s' "$runner" | jq -r '.name') agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"

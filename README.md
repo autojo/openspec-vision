@@ -273,9 +273,14 @@ A mission can start each change with a different runner. Add an optional
 - coding-change
 ```
 
-`boss mission next` uses the named runner; without an annotation it uses
-`default` from `boss.toml`. An unknown runner name returns `unknown_runner` with
-the configured names and starts nothing. `boss mission status` shows the
+The `runner:` bullet is an apply runner: `boss mission next` and manual
+`boss dispatch` use it; `boss plan start` and `boss review start` use
+`[roles.plan]`/`[roles.review]` and do not read it. Without an annotation the
+apply uses `[roles.apply]`, then the global `default`. The mission directory is
+`[missions] dir` (default `openspec/missions`); if two missions declare
+different runners for the same change, dispatch fails with `runner_conflict`
+instead of picking one silently. An unknown runner name returns `unknown_runner`
+with the configured names and starts nothing. `boss mission status` shows the
 effective runner for every change and in `dependencies`; `boss doctor` warns
 about unknown mission runners. `boss resume` keeps the runner recorded by the
 original dispatch; `boss retrigger` continues the same agent and apply command.
@@ -343,6 +348,12 @@ The tab adapters read the runner fields directly: an OpenCode tab uses
 path and are ignored by the tab adapters. A fresh generated config includes
 `[roles] apply = "opencode-deepseek"` and that ACP runner when `opencode` is on
 `PATH`.
+
+The Claude review settings are a write boundary, not a suggestion: the
+allowlist contains read-only tools and read-only git/openspec commands plus
+`Edit(reviews/**)` and `Write(reviews/**)`. Project test scripts are excluded
+because they can write; `boss review` still runs the project's test command on
+the Explorer side.
 
 The assignment rule used by the vision skill:
 
@@ -699,28 +710,29 @@ the same commit; each role has its own state and result.
 
 The repository ships no `boss.toml` template; add this snippet to
 `~/.config/openspec-boss/boss.toml`. Plan on GPT-6.2 Sol at xhigh, apply on
-DeepSeek, review on a third vendor (Claude Opus 5 at xhigh); a plan and a review
-by the same vendor are a gap, not an independent review.
+DeepSeek, review on a third vendor (Claude Opus 5 at xhigh); a review and the
+apply by the same vendor are a gap, not an independent review.
 
 ```toml
+[roles]
+plan = "plan-gpt"
+
+[runners.plan-gpt]
+kind = "opencode"
+model = "openai/gpt-6.2-sol"
+variant = "xhigh"
+agent = "boss-plan"
+commit = "explorer"
+
+# The additive boss job API keeps its own selector and agent:
 [jobs.plan]
 selector = "openai/gpt-6.2-sol#xhigh"
 agent = "boss-plan"
-
-[runners.plan-gpt]
-start = "acp"
-command = "opencode"
-model = "openai/gpt-6.2-sol"
-effort = "xhigh"
-isolate = false
-mode = ""
-policy = "allow"
-commit = "explorer"
-apply = "/opsx-apply {change}"
-
-[model_roles]
-plan = "plan-gpt"
 ```
+
+`plan-gpt` is a native OpenCode tab runner here; do not give it
+`start = "acp"` or the tab adapter refuses it. The job API selects its model
+through `[jobs.plan]` independently.
 
 A job creates (or reuses) the change's `boss/<change>` worktree, starts
 `opencode run` there and stores the job in

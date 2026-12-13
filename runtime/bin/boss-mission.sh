@@ -788,14 +788,23 @@ cmd_mission_next() {
 # change's declaration outranks the role default, matching the documented
 # --runner > bullet > [roles] > default order.
 change_runner_bullet() {
-  local project="$1" change="$2" f spec
-  for f in "$project"/openspec/missions/*.md; do
+  local project="$1" change="$2" dir f spec matches="" unique first
+  dir="$(missions_dir "$project")" || return 0
+  for f in "$dir"/*.md; do
     [ -f "$f" ] || continue
     spec="$(mission_parse "$f" 2>/dev/null | jq -r --arg c "$change" \
       '[.change_specs[]? | select(.name == $c) | .runner][0] // empty' 2>/dev/null || true)"
-    [ -n "$spec" ] && { printf '%s\n' "$spec"; return 0; }
+    [ -n "$spec" ] && matches="$matches$spec
+"
   done
-  return 0
+  [ -n "$matches" ] || return 0
+  unique="$(printf '%s' "$matches" | sed '/^$/d' | sort -u)"
+  if [ "$(printf '%s\n' "$unique" | grep -c .)" -gt 1 ]; then
+    die_json "runner_conflict" "missions declare different runners for '$change': $(printf '%s' "$unique" | paste -sd ', ' -)" \
+      "$(jq -nc --arg c "$change" --argjson r "$(printf '%s' "$unique" | jq -Rsc 'split("\n") | map(select(length > 0))')" '{change: $c, runners: $r}')"
+  fi
+  first="$(printf '%s\n' "$unique" | sed -n '1p')"
+  printf '%s\n' "$first"
 }
 
 # cmd_mission_add <slug> <change> <project-name> -- append a change to the mission
