@@ -623,60 +623,40 @@ herdr_close_apply_tabs() {
   done <<<"$ids"
 }
 
-# herdr_close_review_tab <change> <workspace-id> <checkout-root> -- close the
-# review tab that belongs to this change and checkout. The agent name alone is
-# not enough: another project can have the same change slug, so a match also
-# requires the workspace and a cwd under the apply/worktree root. A label match
-# is used only inside the given workspace and only for a tab whose pane cwd is
-# under that same root; it is never global. Prints each tab id whose close
-# succeeded and returns 1 when a close failed (the caller keeps the sidecar).
+# herdr_close_review_tab <project> <change> -- close only the review tab
+# recorded for this project/change. The ownership sidecar is the
+# authority: an unrecorded same-label tab, a nested checkout or another
+# project's reviewer is never closed. The entire caller tab is excluded (both
+# the verified caller and the inherited pane), so a split in the caller tab
+# cannot be closed. Prints the closed tab id; returns 1 when the close failed
+# so the caller keeps the ownership record.
 herdr_close_review_tab() {
-  local change="$1" ws="${2:-}" root="${3:-}" name norm agents tabs panes ids id failed=0
-  name="$(review_agent_name "$change")"
-  norm="$(normalize_name "$change")"
-  agents="$(herdr agent list 2>/dev/null || true)"
-  [ -n "$agents" ] || agents='{}'
-  tabs="$(herdr tab list 2>/dev/null || true)"
-  [ -n "$tabs" ] || tabs='{}'
+  local project="$1" change="$2" state tab pane caller caller_tab panes
+  state="$(review_state_file_for "$project" "$change")"
+  [ -f "$state" ] || return 0
+  [ "$(jq -r '.project // ""' "$state" 2>/dev/null || true)" = "$project" ] || return 0
+  [ "$(jq -r '.change // ""' "$state" 2>/dev/null || true)" = "$change" ] || return 0
+  tab="$(jq -r '.tab_id // empty' "$state" 2>/dev/null || true)"
+  pane="$(jq -r '.pane_id // empty' "$state" 2>/dev/null || true)"
   panes="$(herdr pane list 2>/dev/null || true)"
   [ -n "$panes" ] || panes='{}'
-  ids="$(jq -rn --argjson a "$agents" --argjson t "$tabs" --argjson p "$panes" \
-    --arg name "$name" --arg label "review-$norm" --arg ws "$ws" --arg root "$root" \
-    --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
-    (($a.result.agents // .agents // []) | map(select(type == "object"))) as $agents
-    | (($t.result.tabs // .tabs // []) | map(select(type == "object"))) as $tabs
-    | (($p.result.panes // .panes // []) | map(select(type == "object"))) as $panes
-    | ( $agents
-        | map(select(.name == $name)
-              | select(.pane_id != $self)
-              | select($ws == "" or (.workspace_id // "") == $ws)
-              | select($root == ""
-                       or (.cwd // "") == $root
-                       or ((.cwd // "") | startswith($root + "/")))
-              | (.tab_id // ""))
-      ) + ( if $ws == "" then [] else
-            $tabs
-            | map(. as $tab
-                  | (($panes | map(select(.tab_id == $tab.tab_id)) | .[0]) // {}) as $pane
-                  | select(.label == $label)
-                  | select((.workspace_id // "") == $ws)
-                  | select(($pane.pane_id // "") != $self)
-                  | select($root == ""
-                           or ($pane.cwd // "") == $root
-                           or (($pane.cwd // "") | startswith($root + "/")))
-                  | (.tab_id // ""))
-          end )
-    | map(select(length > 0)) | unique | .[]' 2>/dev/null || true)"
-  [ -n "$ids" ] || return 0
-  while IFS= read -r id; do
-    [ -n "$id" ] || continue
-    if herdr tab close "$id" >/dev/null 2>&1; then
-      printf '%s\n' "$id"
-    else
-      failed=1
-    fi
-  done <<<"$ids"
-  return "$failed"
+  if [ -z "$tab" ] && [ -n "$pane" ]; then
+    tab="$(printf '%s' "$panes" | jq -r --arg p "$pane" \
+      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
+  fi
+  [ -n "$tab" ] || return 0
+  caller="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  caller_tab=""
+  if [ -n "$caller" ]; then
+    caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller" \
+      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
+  fi
+  [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ] && return 0
+  if herdr tab close "$tab" >/dev/null 2>&1; then
+    printf '%s\n' "$tab"
+    return 0
+  fi
+  return 1
 }
 
 # worktree_cleanup_failed -- undo a half-created worktree dispatch. Removes the
@@ -845,53 +825,6 @@ engine_command() {
   esac
 }
 
-# claude_review_settings_path -- the installed read-only settings file a Claude
-# review runner passes with --settings. It sits next to boss.toml, so it is
-# installed once per machine and operator-owned configuration can still point
-# at another file.
-claude_review_settings_path() {
-  printf '%s/.config/openspec-boss/claude-review.settings.json\n' "$HOME"
-}
-
-# review_settings_for <runner-json> -- the Claude settings path a review runner
-# passes with --settings: its declared 'settings' or the installed default.
-review_settings_for() {
-  local settings
-  settings="$(printf '%s' "$1" | jq -r '.settings // empty')"
-  [ -n "$settings" ] || settings="$(claude_review_settings_path)"
-  settings="$(expand_home "$settings")"
-  case "$settings" in
-    /*) ;;
-    *) settings="$PWD/$settings" ;;
-  esac
-  resolve_path "$settings"
-}
-
-# review_settings_validate <path> -- fail closed unless the settings file is
-# the read-only review policy: dontAsk, no broad Edit/Write, reviews/** allowed,
-# and no mutating openspec/test-script wildcard. The runtime checks the file it
-# will pass, so a wrong or missing file cannot silently run an unrestricted
-# review.
-review_settings_validate() {
-  local path="$1" problem=""
-  [ -n "$path" ] || die_json "review_settings_missing" "no Claude review settings file is configured"
-  [ -f "$path" ] || die_json "review_settings_missing" "the Claude review settings file $path does not exist" \
-    "$(jq -nc --arg p "$path" '{path: $p}')"
-  problem="$(jq -r '
-    (.permissions // {}) as $p
-    | ($p.allow // []) as $allow
-    | if ($p.defaultMode // "") != "dontAsk" then "defaultMode must be dontAsk"
-      elif ([ $allow[] | select(. == "Edit" or . == "Write") ] | length) > 0 then "a bare Edit/Write allow would permit code edits"
-      elif ([ $allow[] | select(test("^(Edit|Write)\\(") and . != "Edit(reviews/**)" and . != "Write(reviews/**)") ] | length) > 0 then "an Edit/Write rule outside reviews/** would permit code edits"
-      elif ([ $allow[] | select(. == "Edit(reviews/**)") ] | length) == 0 then "Edit(reviews/**) is missing"
-      elif ([ $allow[] | select(. == "Write(reviews/**)") ] | length) == 0 then "Write(reviews/**) is missing"
-      elif ([ $allow[] | select(. == "Bash(openspec:*)" or . == "Bash(*)") ] | length) > 0 then "a broad Bash allow can change the tree"
-      elif ([ $allow[] | select(test("^Bash\\(((\\./)?tests/run\\.sh|just test|npm test|pnpm test|yarn test|pytest|make test)")) ] | length) > 0 then "a project test command can write outside reviews/**"
-      else "" end' "$path" 2>/dev/null || printf 'invalid JSON')"
-  [ -z "$problem" ] || die_json "review_settings_invalid" "the Claude review settings file $path is not read-only: $problem" \
-    "$(jq -nc --arg p "$path" --arg m "$problem" '{path: $p, problem: $m}')"
-}
-
 # review_state_file_for <project> <change> -- the review tab sidecar path.
 review_state_file_for() {
   printf '%s/%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$1")" "$(normalize_name "$2")"
@@ -917,21 +850,21 @@ review_state_write() {
   fi
 }
 
-# apply_vendor_from_state <state-file> -- the vendor the apply actually recorded
-# at dispatch time (.model.vendor/provider, then a provider/model prefix), or
-# empty for an older state without .model.
+# apply_vendor_from_state <state-file> <config-json> -- the vendor of the model
+# the apply actually confirmed, looked up in the explicit [models] vendor map.
+# An unpinned or unconfirmed declaration is unknown: a provider string or a
+# model prefix does not prove a model vendor.
 apply_vendor_from_state() {
-  local state="$1" model declared vendor provider
+  local state="$1" cfg="${2:-}" model confirmed key vendor
   model="$(jq -c '.model // null' "$state" 2>/dev/null || printf null)"
-  if [ -n "$model" ] && [ "$model" != "null" ]; then
-    declared="$(printf '%s' "$model" | jq -r '.declared // empty')"
-    vendor="$(printf '%s' "$model" | jq -r '.vendor // .provider // empty')"
-    [ -n "$vendor" ] || {
-      case "$declared" in */*) vendor="${declared%%/*}" ;; esac
-    }
-    [ -n "$vendor" ] && { printf '%s\n' "$vendor"; return 0; }
-  fi
-  printf '\n'
+  [ -n "$model" ] && [ "$model" != "null" ] || { printf '\n'; return 0; }
+  confirmed="$(printf '%s' "$model" | jq -r '.confirmed // empty')"
+  [ -n "$confirmed" ] || { printf '\n'; return 0; }
+  key="$confirmed"
+  case "$key" in *'#'*) key="${key%%#*}" ;; esac
+  [ -n "$cfg" ] || { printf '\n'; return 0; }
+  vendor="$(printf '%s' "$cfg" | jq -r --arg m "$key" '.models[$m].vendor // empty' 2>/dev/null || true)"
+  printf '%s\n' "$vendor"
 }
 
 # review_independence_vendors <review-vendor> <apply-vendor> -- the same
@@ -960,7 +893,12 @@ review_independence_vendors() {
 # a Claude runner as its positional argument. Keeping the prompt out of the
 # line protocol preserves its newlines as one argument.
 engine_start_args() {
-  local role="$1" runner="$2" kind model variant agent mode settings
+  local role="$1" runner="$2" kind model variant agent mode settings start
+  start="$(printf '%s' "$runner" | jq -r '.start // "herdr"')"
+  if [ "$start" = "acp" ]; then
+    die_json "role_tab_acp_unsupported" "the ${role} tab needs a Herdr-native runner; runner '$(printf '%s' "$runner" | jq -r '.name')' uses start = \"acp\"" \
+      "$(jq -nc --arg r "$role" --arg n "$(printf '%s' "$runner" | jq -r '.name')" '{role: $r, runner: $n}')"
+  fi
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   model="$(printf '%s' "$runner" | jq -r '.model // empty')"
   variant="$(printf '%s' "$runner" | jq -r '.variant // empty')"
@@ -977,7 +915,7 @@ engine_start_args() {
       fi
       # A plan or review without its role profile would start a full-access
       # agent. Default to the installed profile; an explicit agent wins for a
-      # plan, while a review must use the read-only boss-review profile.
+      # plan, while a review must use the boss-review profile.
       if [ -z "$agent" ]; then
         case "$role" in
           plan) agent="boss-plan" ;;
@@ -997,28 +935,11 @@ engine_start_args() {
       local effort
       effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
       [ -n "$effort" ] && printf -- '--effort\n%s\n' "$effort"
-      mode="$(printf '%s' "$runner" | jq -r '.permission_mode // empty')"
-      if [ "$role" = "review" ]; then
-        # A Claude review must stay read-only. An explicit non-dontAsk mode is
-        # refused rather than silently overriding the review policy.
-        if [ -z "$mode" ]; then
-          mode="dontAsk"
-        elif [ "$mode" != "dontAsk" ]; then
-          die_json "review_permission_mode" "a Claude review runner must use permission_mode = \"dontAsk\", got '$mode'" \
-            "$(jq -nc --arg m "$mode" '{permission_mode: $m}')"
-        fi
-      elif [ -z "$mode" ]; then
-        mode="bypassPermissions"
-      fi
+      mode="$(printf '%s' "$runner" | jq -r '.permission_mode // "bypassPermissions"')"
       printf -- '--permission-mode\n%s\n' "$mode"
+      # Settings are optional operator configuration; the runtime does not
+      # enforce a review policy.
       settings="$(printf '%s' "$runner" | jq -r '.settings // empty')"
-      if [ "$role" = "review" ]; then
-        # Resolve the configured or installed file once to an absolute path and
-        # validate that exact file; '~' and a relative path must not depend on
-        # where Claude starts.
-        settings="$(review_settings_for "$runner")"
-        review_settings_validate "$settings"
-      fi
       [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
       ;;
     *)
@@ -1086,29 +1007,18 @@ review_prompt_for() {
   printf 'End your turn after writing both files.\n'
 }
 
-# runner_vendor_of <runner-json> [<config-json>] -- the model vendor a review
-# independence check compares. The [models] entry's vendor/provider wins (an
-# alias such as 'opus' does not carry one in its name), then a provider/model
-# prefix, then the engine's vendor for a Claude runner. Unknown stays empty
-# and is reported as a gap instead of being called independent.
+# runner_vendor_of <runner-json> <config-json> -- the model vendor from the
+# explicit [models] vendor map, keyed by the model without a #variant. No
+# provider string, model prefix or engine fallback: those do not prove a model
+# vendor, so an absent entry is unknown.
 runner_vendor_of() {
-  local runner="$1" cfg="${2:-}" model entry vendor kind
+  local runner="$1" cfg="${2:-}" model key vendor
   model="$(printf '%s' "$runner" | jq -r '.model // empty')"
-  if [ -n "$model" ] && [ -n "$cfg" ]; then
-    local model_key="$model"
-    case "$model_key" in *'#'*) model_key="${model_key%%#*}" ;; esac
-    entry="$(printf '%s' "$cfg" | jq -c --arg m "$model_key" '.models[$m] // null' 2>/dev/null || printf null)"
-    if [ -n "$entry" ] && [ "$entry" != "null" ]; then
-      vendor="$(printf '%s' "$entry" | jq -r '.vendor // .provider // empty')"
-      [ -n "$vendor" ] && { printf '%s\n' "$vendor"; return 0; }
-    fi
-  fi
-  case "$model" in
-    */*) printf '%s\n' "${model%%/*}"; return 0 ;;
-  esac
-  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
-  [ "$kind" = "claude" ] && { printf 'anthropic\n'; return 0; }
-  printf '\n'
+  [ -n "$model" ] && [ -n "$cfg" ] || { printf '\n'; return 0; }
+  key="$model"
+  case "$key" in *'#'*) key="${key%%#*}" ;; esac
+  vendor="$(printf '%s' "$cfg" | jq -r --arg m "$key" '.models[$m].vendor // empty' 2>/dev/null || true)"
+  printf '%s\n' "$vendor"
 }
 
 # review_independence <review-runner-json> <apply-runner-json> <config-json> --

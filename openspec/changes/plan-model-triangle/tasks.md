@@ -4,8 +4,8 @@
 
 - [x] 1.1 Add the provider-triangle rule to the shared run block in
       `vision/SKILL.md`: plan on `openai/gpt-6.2-sol#xhigh`, apply on DeepSeek,
-      review on `claude-agent/claude-opus-5#xhigh`; a same-vendor plan/review is
-      a gap. Verifizieren: the block contains the three roles and the gap
+      review on `claude-agent/claude-opus-5#xhigh`; a review and the apply
+      sharing a vendor is a gap. Verifizieren: the block contains the three roles and the gap
       sentence, and the drift test passes after syncing `boss/SKILL.md` with
       the awk command.
 - [x] 1.2 Name the plan role and its model in the P5 `## Runner Policy`
@@ -17,11 +17,10 @@
 
 ## 2. Configuration snippet
 
-- [x] 2.1 Document the exact snippet in `README.md`: `[jobs.plan]` with
-      `selector = "openai/gpt-6.2-sol#xhigh"` and `agent = "boss-plan"`,
-      `[runners.plan-gpt]` at `effort = "xhigh"`, and
-      `[model_roles] plan = "plan-gpt"`. Verifizieren: the README contains the
-      three keys and the exact selector.
+- [x] 2.1 Document the exact recipe in `README.md`: add `plan = "plan-gpt"` to
+      the existing `[roles]` table, then a native `[runners.plan-gpt]`
+      (`kind = "opencode"`, `model`, `variant`, `agent`) and the separate
+      `[jobs.plan]` API. Verifizieren: the published TOML starts a plan tab.
 - [x] 2.2 Document the same snippet in the boss/vision skill text and state
       that the repository ships no `boss.toml` template, so the operator applies
       it. Verifizieren: the text contains the snippet keys and the no-template

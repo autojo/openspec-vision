@@ -5,9 +5,11 @@
 ### Added
 
 - `[roles]` selects a runner per `plan`, `apply`, `review` and `boss` role.
-  Resolution order is the explicit `--runner`, a `runner:` bullet in the change
-  or mission, the role default from `[roles]`, then the global `default`. The
-  apply role defaults to the cheap DeepSeek runner in the documented config.
+  Resolution order is the explicit `--runner`, then the role default from
+  `[roles]`, then the global `default`. The apply role additionally reads a
+  `runner:` bullet in the change or mission; plan, review and boss ignore it.
+  The apply role defaults to the cheap DeepSeek runner in the documented
+  config.
 - Plan and independent review run as interactive Herdr tabs. `boss plan start`
   creates `plan-<scope>` in the Explorer's workspace with the plan runner,
   waits for readiness and sends the explore-then-propose prompt; it starts no
@@ -19,9 +21,6 @@
   --permission-mode --settings <text>`), with the per-engine OpenSpec command
   spelling (`/opsx-*` versus `/opsx:*`). An unknown engine fails instead of
   guessing a spelling.
-- A Claude review settings file (`defaultMode: "dontAsk"`, read-only tools and
-  commands, `Edit(reviews/**)` and `Write(reviews/**)`, no project test scripts)
-  installed next to `boss.toml`; the review runner passes it with `--settings`.
 - A same-vendor review is reported as a gap (`gap: "same_vendor"`), never as an
   independent review.
 
@@ -33,26 +32,28 @@
 - `boss finish` closes the `review-<change>` tab in addition to the apply tab,
   for a base checkout and a worktree finish.
 - A stalled prompt is verified against the pane output and the agent state
-  before a retry, so a fast turn is not sent twice; an undelivered prompt is
-  still retried within the budget.
+  before a retry. Every submission carries a one-off tag, so a fast turn is not
+  sent twice and a changed pane without the tag is not resent; an undelivered
+  prompt is still retried within the budget.
 - `boss plan start` drops `--selector` and `--agent`; `--runner` replaces them.
   `[jobs]` and `boss job` remain for compatibility and are no longer used by the
   skill for plan or review. The live `boss.toml` stays operator-owned.
 
 ### Fixed
 
-- Engine and policy validation now runs before a plan/review tab or workspace is
-  created; an unsupported engine or a refused read-only policy starts nothing.
-- OpenCode reviews must use `boss-review`, and a Claude review validates its
-  `dontAsk` settings file; the settings allow only read-only commands plus
-  `reviews/**` writes.
+- Engine and transport validation now runs before a plan/review tab or
+  workspace is created; an unsupported engine or an explicit ACP transport
+  starts nothing.
+- OpenCode reviews use the `boss-review` profile; the review prompt asks the
+  reviewer not to edit code, but the runtime does not enforce a write policy.
 - A reused review tab reports the runner and vendor it actually started with
   (sidecar state), refuses a conflicting `--runner`, and never labels an
-  unverified reused session independent.
-- Review cleanup is scoped to the change's workspace and checkout, uses the
-  matched pane, honors `--project`, and does not report a failed close.
-- Prompt delivery is tied to the current submission (state sequence or a
-  round-specific marker), so an earlier round cannot satisfy a new one.
+  unverified reused session independent. A replaced pane/tab or a missing or
+  changed session is a visible gap and sends no prompt.
+- Review cleanup closes only the tab recorded for the project/change, excludes
+  the whole caller tab, and keeps the ownership record when a close fails.
+- Prompt delivery is tied to the current submission by a one-off tag; a changed
+  pane without the tag is ambiguous and is not resent.
 - Manual dispatch reads a `runner:` mission bullet; a fresh generated config
   sets the DeepSeek apply role; the tab fields (`variant`/`model#variant`,
   `agent`, `permission_mode`, `settings`) are documented.

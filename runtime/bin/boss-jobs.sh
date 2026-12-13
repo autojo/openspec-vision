@@ -217,7 +217,7 @@ cmd_job_start() {
   job_selector_valid "$selector" \
     || die_json "job_selector_invalid" "invalid model selector '$selector'; expected provider/model[#variant]"
   if [ "$is_review" -eq 1 ] && [ -z "$agent" ]; then
-    die_json "review_agent_missing" "the review role needs a read-only OpenCode agent; set [jobs.$role].agent"
+    die_json "review_agent_missing" "the review role needs its own OpenCode agent; set [jobs.$role].agent"
   fi
   if ! command -v opencode >/dev/null 2>&1; then
     die_json "opencode_missing" "the opencode command is not on PATH"
@@ -586,6 +586,10 @@ cmd_plan_start() {
   local project runner kind workspace_id agent_name tab_label
   project="$(resolve_project "$project_name")" || exit 1
   runner="$(resolve_role_runner plan "$runner_name")" || exit 1
+  if [ "$(printf '%s' "$runner" | jq -r '.start // "herdr"')" = "acp" ]; then
+    die_json "role_tab_acp_unsupported" "the plan tab needs a Herdr-native runner; runner '$(printf '%s' "$runner" | jq -r '.name')' uses start = \"acp\"" \
+      "$(jq -nc --arg n "$(printf '%s' "$runner" | jq -r '.name')" '{role: "plan", runner: $n}')"
+  fi
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   workspace_id="${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
   [ -n "$workspace_id" ] || die_json "not_in_herdr" "cannot determine the Explorer workspace for the plan tab"

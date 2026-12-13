@@ -1044,8 +1044,8 @@ Artifacts are the contract the apply and the review are held to. Five rules:
 #### Model triangle
 
 Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
-DeepSeek, and review on a third vendor (`claude-agent/claude-opus-5#xhigh`). A
-review and the apply by the same vendor are a gap, not an independent review.
+DeepSeek, and review on another vendor than the apply (for example
+`claude-agent/claude-opus-5#xhigh`). A review and the apply by the same vendor are a gap, not an independent review.
 
 #### Independent review before deploy
 

@@ -300,7 +300,7 @@ cmd_review_start() {
   if [ -n "$state_file" ] && [ -f "$state_file" ]; then
     workspace_id="$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)"
     apply_model="$(jq -r '.model.declared // empty' "$state_file" 2>/dev/null || true)"
-    apply_vendor="$(apply_vendor_from_state "$state_file")"
+    apply_vendor="$(apply_vendor_from_state "$state_file" "$(config_json)")"
     [ -n "$worktree" ] || worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
     if [ -n "$worktree" ]; then
       review_root="$worktree"
@@ -352,35 +352,44 @@ cmd_review_start() {
     [ "$(printf '%s' "$rs_json" | jq -r '.pane_id // ""')" = "$pane_id" ] || matched=0
     [ "$(printf '%s' "$rs_json" | jq -r '.tab_id // ""')" = "$tab_id" ] || matched=0
     [ "$(printf '%s' "$rs_json" | jq -r '.workspace_id // ""')" = "$workspace_id" ] || matched=0
-    rs_session="$(printf '%s' "$rs_json" | jq -r '.session_id // empty')"
-    cur_session="$(printf '%s' "$existing" | jq -r '.session_id // empty')"
-    if [ -n "$rs_session" ] && [ -n "$cur_session" ] && [ "$rs_session" != "$cur_session" ]; then
-      matched=0
-    fi
+    # Positive live identity is required. A missing sidecar, a replaced
+    # pane/tab/workspace or a missing/changed session is a visible gap and
+    # sends no prompt.
     if [ "$rs_missing" = "1" ]; then
-      runner_out=""
-      engine_out=""
-      review_vendor_out=""
-      independent="null"
+      matched=0
       gap='"unverified_reused_session"'
-    elif [ "$matched" = "1" ]; then
+    else
+      rs_session="$(printf '%s' "$rs_json" | jq -r '.session_id // empty')"
+      cur_session="$(printf '%s' "$existing" | jq -r '.session_id // empty')"
+      if [ -z "$rs_session" ] || [ -z "$cur_session" ] || [ "$rs_session" != "$cur_session" ]; then
+        matched=0
+        if [ -n "$rs_session" ] && [ -n "$cur_session" ]; then
+          gap='"replaced_reviewer"'
+        else
+          gap='"unverified_session"'
+        fi
+      elif [ "$matched" = "0" ]; then
+        gap='"replaced_reviewer"'
+      fi
+    fi
+    if [ "$matched" = "1" ]; then
       runner_out="$(printf '%s' "$rs_json" | jq -r '.runner // empty')"
       engine_out="$(printf '%s' "$rs_json" | jq -r '.engine // empty')"
       review_vendor_out="$(printf '%s' "$rs_json" | jq -r '.review_vendor // empty')"
       independence="$(review_independence_vendors "$review_vendor_out" "$apply_vendor")"
       independent="$(printf '%s' "$independence" | jq -c '.independent')"
       gap="$(printf '%s' "$independence" | jq -c '.gap')"
+      apply_vendor_out="$apply_vendor"
+      send_prompt "$pane_id" "$prompt"
+      status="reused"
     else
       runner_out=""
       engine_out=""
       review_vendor_out=""
       independent="null"
-      gap='"replaced_reviewer"'
+      status="unverified"
     fi
-    apply_vendor_out="$apply_vendor"
-    send_prompt "$pane_id" "$prompt" "$reviewed_sha"
-    status="reused"
-    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=reused runner=${runner_out:-unknown}"
+    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=$status runner=${runner_out:-unknown}${gap:+ gap=$gap}"
   else
     review_runner="$(resolve_role_runner review "$runner_name")" || exit 1
     kind="$(printf '%s' "$review_runner" | jq -r '.kind // empty')"
@@ -388,7 +397,7 @@ cmd_review_start() {
     independence="$(review_independence_vendors "$requested_vendor" "$apply_vendor")"
     independent="$(printf '%s' "$independence" | jq -c '.independent')"
     gap="$(printf '%s' "$independence" | jq -c '.gap')"
-    # Validate the engine and the read-only policy before a workspace or tab is
+    # Validate the engine and the tab adapter before a workspace or tab is
     # created. Process substitution would hide the exit status, so capture it.
     local engine_args
     if ! engine_args="$(engine_start_args review "$review_runner")"; then

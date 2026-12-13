@@ -8,7 +8,6 @@ runtime_src="$src/runtime/bin"
 runtime_lib_src="$src/runtime/lib"
 opencode_src="$src/commands/opencode"
 opencode_agents_src="$src/config/opencode/agents"
-claude_review_settings_src="$src/config/claude/review-settings.json"
 claude_src="$src/commands/claude/boss"
 
 opencode_dir="$HOME/.config/opencode"
@@ -250,16 +249,6 @@ install_agents() {
   info "installed the boss OpenCode agents"
 }
 
-# install_review_settings -- install the read-only Claude Code settings file a
-# review runner passes with --settings. It sits next to boss.toml so the
-# documented runner entry can name one stable path.
-install_review_settings() {
-  [ -f "$claude_review_settings_src" ] || { fail "missing $claude_review_settings_src"; return 1; }
-  mkdir -p -- "$config_dir"
-  copy_file "$claude_review_settings_src" "$config_dir/claude-review.settings.json" 0644
-  info "installed the Claude review settings into $config_dir"
-}
-
 verify_install() {
   local bad=0 dir name file target
   local -a check_dirs=("${skill_dirs[@]}")
@@ -312,11 +301,6 @@ verify_install() {
         bad=1
       fi
     done
-    target="$config_dir/claude-review.settings.json"
-    if [ ! -f "$target" ] || [ -L "$target" ]; then
-      fail "verification failed: $target is not a regular file"
-      bad=1
-    fi
   fi
   [ "$bad" -eq 0 ]
 }
@@ -331,7 +315,6 @@ install_all() {
   if [ "$no_boss_skill" -eq 0 ]; then
     install_boss_skill
     install_agents
-    install_review_settings
   else
     info "skipping the boss skill (--no-boss-skill)"
   fi
@@ -396,7 +379,6 @@ uninstall_all() {
     rm -f -- "$opencode_agents_dir"/boss-*.md
     info "removed the boss OpenCode agents"
   fi
-  rm -f -- "$config_dir/claude-review.settings.json"
   remove_wrappers
   info "kept config $config_dir and state $state_dir"
 }

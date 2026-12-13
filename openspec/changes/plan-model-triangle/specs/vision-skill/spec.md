@@ -4,11 +4,10 @@
 
 ### Requirement: Planning runner is a strong outside vendor
 
-The plan phase SHALL plan on a strong model of another vendor than the apply
-model, and the review SHALL use a third vendor. The default triangle is
-`openai/gpt-6.2-sol` at `variant = "xhigh"` for plan, DeepSeek for apply, and
-`claude-agent/claude-opus-5#xhigh` for review. The plan role SHALL be documented
-with `[roles] plan = "plan-gpt"` and the tab runner fields (`kind`, `model`,
+The plan phase SHALL use the configured plan runner, a strong model of another
+vendor than the apply model. The default is `openai/gpt-6.2-sol` at
+`variant = "xhigh"`. The plan role SHALL be documented with
+`[roles] plan = "plan-gpt"` and the tab runner fields (`kind`, `model`,
 `variant`, `agent`); the additive job API keeps `[jobs.plan]`.
 
 #### Scenario: Planning uses the plan tab runner
@@ -17,12 +16,15 @@ with `[roles] plan = "plan-gpt"` and the tab runner fields (`kind`, `model`,
 - **THEN** the plan tab uses `openai/gpt-6.2-sol` at xhigh and the `boss-plan`
   profile, not the apply model
 
+### Requirement: Review independence
+
+The review SHALL use a different model vendor than the apply. A plan and the
+review sharing a vendor is a planning choice, not the independent-review check.
+
 #### Scenario: Review shares the apply vendor
 
 - **WHEN** the configured review and apply models come from the same vendor
 - **THEN** the skill reports the gap instead of calling the review independent
-  (a plan and the review sharing a vendor is a planning choice, not the
-  independent-review check)
 
 ### Requirement: Plan role snippet is documented
 

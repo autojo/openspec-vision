@@ -714,8 +714,8 @@ Artifacts are the contract the apply and the review are held to. Five rules:
 #### Model triangle
 
 Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
-DeepSeek, and review on a third vendor (`claude-agent/claude-opus-5#xhigh`). A
-review and the apply by the same vendor are a gap, not an independent review.
+DeepSeek, and review on another vendor than the apply (for example
+`claude-agent/claude-opus-5#xhigh`). A review and the apply by the same vendor are a gap, not an independent review.
 
 #### Independent review before deploy
 
@@ -1020,15 +1020,17 @@ or a tab. It is additive and no longer used by this skill for plan or review.
   readable. `boss job status` reads the state, `boss job collect` returns only
   the JSON result, and `boss job cancel` keeps the session, worktree and state.
 - A review job must carry `verdict` (`clean`/`findings`) and `review_file`; a
-  review without a verdict is rejected. The `boss-review` agent denies code
-  edits and allows `reviews/**`; `boss-apply` applies and `boss-plan` plans.
+  review without a verdict is rejected. The `boss-review` profile is the
+  OpenCode review agent and the prompt asks it not to edit code; `boss-apply`
+  applies and `boss-plan` plans.
 - One job role per reviewer (`review`, `review-gpt`) keeps separate states, so
   Claude Opus 5 at xhigh and GPT-6.2 Sol at xhigh can review the same commit.
 - The tab roles use `[roles]`, not `[jobs]`: `plan`, `apply`, `review` and
-  `boss`, with the order explicit `--runner`, `runner:` bullet, role default,
-  global `default`. `boss plan start` creates a `plan-<scope>` tab in the
-  Explorer workspace and `boss review start <change>` creates or reuses
-  `review-<change>` in the apply workspace; neither starts `opencode run`.
+  `boss`, with the order explicit `--runner`, role default, global `default`;
+  only apply also reads a `runner:` bullet. `boss plan start` creates a
+  `plan-<scope>` tab in the Explorer workspace and `boss review start <change>`
+  creates or reuses `review-<change>` in the apply workspace; neither starts
+  `opencode run`.
   A plan tab is not an executer, so it never blocks a dispatch.
 - Configure the job roles under `[jobs]`; `plan` and `review` may share a
   selector, but the review vendor must differ from the apply vendor for an

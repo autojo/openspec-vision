@@ -615,60 +615,60 @@ await_runner_ready() {
   fi
 }
 
-# prompt_marker <text> <marker> -- the text the pane check looks for.
+# prompt_marker <text> -- a short marker from the prompt's first line.
 prompt_marker() {
-  local text="$1" marker="${2:-}" first
-  if [ -n "$marker" ]; then
-    printf '%s\n' "$marker"
-    return 0
-  fi
-  first="${text%%$'\n'*}"
+  local first
+  first="${1%%$'\n'*}"
   [ "${#first}" -le 48 ] || first="$(printf '%s' "$first" | cut -c1-48)"
   printf '%s\n' "$first"
 }
 
-# pane_marker_count <target> <marker> -- occurrences of the marker in the pane's
-# visible output. A count is request-specific: a previous round's text is
-# already in the before-count and cannot satisfy a new submission.
-pane_marker_count() {
-  local target="$1" marker="$2" pane visible
-  [ -n "$marker" ] || { printf '0\n'; return 0; }
-  pane="$(herdr agent get "$target" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+# pane_snapshot <target> <marker> -- bounded probe returning "<count> <hash>":
+# the marker occurrences in the visible pane and a fingerprint of the visible
+# text. A hash change without the request's marker is ambiguous, not delivery.
+pane_snapshot() {
+  local target="$1" marker="$2" pane visible count hash
+  pane="$(run_with_deadline 2 herdr agent get "$target" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
   [ -n "$pane" ] || pane="$target"
-  visible="$(herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
-  [ -n "$visible" ] || { printf '0\n'; return 0; }
-  printf '%s' "$visible" | grep -Fo -- "$marker" 2>/dev/null | wc -l | tr -d ' '
+  visible="$(run_with_deadline 2 herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
+  count=0
+  if [ -n "$visible" ] && [ -n "$marker" ]; then
+    count="$(printf '%s' "$visible" | grep -Fo -- "$marker" 2>/dev/null | wc -l | tr -d ' ')"
+  fi
+  hash="$(sha1_hex "${visible:-empty}")"
+  printf '%s %s\n' "${count:-0}" "$hash"
 }
 
-# prompt_delivery_check <target> <marker> <before-count> -- 0 when the pane now
-# contains the marker more often than before this submission. A sequence change
-# or an earlier round's text alone is not evidence.
-prompt_delivery_check() {
-  local target="$1" marker="$2" before="${3:-0}" after
-  after="$(pane_marker_count "$target" "$marker")"
-  [ "$after" -gt "$before" ] 2>/dev/null
-}
-
-# send_prompt <agent> <text> [<delivery-marker>] -- deliver a prompt and verify
-# it took effect: herdr reports agent_prompt_stalled when the input did not lead
-# to a working agent (e.g. the TUI was still booting); retry with backoff until
-# the budget BOSS_AGENT_PROMPT_TIMEOUT_MS is used up. Delivered evidence is a
-# new occurrence of the prompt marker in the pane, so a stale previous round or
-# an unrelated state change cannot hide a dropped prompt.
+# send_prompt <agent> <text> -- deliver a prompt and verify it took effect.
+# Every submission carries a unique delivery tag; the pane must show a new
+# occurrence of that tag. An unchanged idle pane is retried, but a changed pane
+# without the tag (a wrapped/scrolled echo or unrelated output) is ambiguous and
+# fails instead of blindly sending the prompt twice. All probes are bounded and
+# the RPC timeout is recomputed immediately before sending.
 send_prompt() {
-  local agent="$1" text="$2" marker="${3:-}" out rc code deadline wait_s now remaining rpc_timeout before
+  local agent="$1" text="$2" out rc code deadline wait_s now remaining rpc_timeout
+  local before after before_count before_hash after_count after_hash state nonce send_text
   local probe
-  probe="$(prompt_marker "$text" "$marker")"
+  nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
+  send_text="$text
+
+Delivery tag (ignore): $nonce"
+  probe="$nonce"
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
   wait_s="$BOSS_AGENT_PROMPT_RETRY_S"
   while :; do
     now="$(now_ms)"
     remaining=$(( deadline - now ))
     [ "$remaining" -gt 0 ] || break
+    before="$(pane_snapshot "$agent" "$probe")"
+    before_count="${before%% *}"
+    before_hash="${before#* }"
+    now="$(now_ms)"
+    remaining=$(( deadline - now ))
+    [ "$remaining" -gt 0 ] || break
     rpc_timeout=$remaining
     [ "$rpc_timeout" -le 30000 ] || rpc_timeout=30000
-    before="$(pane_marker_count "$agent" "$probe")"
-    out="$(herdr agent prompt "$agent" "$text" --wait --until working --timeout "$rpc_timeout" 2>&1)"
+    out="$(herdr agent prompt "$agent" "$send_text" --wait --until working --timeout "$rpc_timeout" 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
       return 0
@@ -676,9 +676,24 @@ send_prompt() {
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     case "$code" in
       agent_prompt_stalled|timeout)
-        if prompt_delivery_check "$agent" "$probe" "$before"; then
+        after="$(pane_snapshot "$agent" "$probe")"
+        after_count="${after%% *}"
+        after_hash="${after#* }"
+        if [ "$after_count" -gt "$before_count" ] 2>/dev/null; then
           log "prompt reported $code but this submission was delivered; not resending"
           return 0
+        fi
+        state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+        case "$state" in
+          ""|idle|no_agent) ;;
+          *)
+            log "prompt reported $code but the agent is $state; treating it as accepted"
+            return 0
+            ;;
+        esac
+        if [ "$after_hash" != "$before_hash" ]; then
+          die_json "prompt_delivery_unknown" "prompt delivery for $agent is ambiguous: the pane changed without the submission tag; not resending" \
+            "$(jq -nc --arg a "$agent" --arg c "$code" '{agent: $a, prompt_error: $c}')"
         fi
         now="$(now_ms)"
         remaining=$(( deadline - now ))

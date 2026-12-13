@@ -5,8 +5,9 @@
 ### Requirement: Shared run names the provider triangle
 
 The shared run procedure SHALL name the provider triangle: plan on GPT-6.2 Sol
-at xhigh in the plan tab, apply on DeepSeek, review on a third vendor (Claude
-Opus 5 at xhigh). A review and the apply by the same vendor SHALL be reported as
+at xhigh in the plan tab, apply on DeepSeek, review on another vendor than the
+apply (for example Claude Opus 5 at xhigh). A review and the apply by the same
+vendor SHALL be reported as
 a gap, not as an independent review. The additive job API keeps its own
 `[jobs]` selectors.
 

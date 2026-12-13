@@ -258,5 +258,5 @@ which model, what for, and what it found - and not only in the review file.
 
 #### Scenario: Same vendor is not independent
 
-- **WHEN** no `second_review` runner of another vendor exists
+- **WHEN** no `[roles.review]` runner of another vendor exists
 - **THEN** the Explorer reports the gap and does not call the review independent

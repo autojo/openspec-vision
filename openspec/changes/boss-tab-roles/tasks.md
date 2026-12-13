@@ -44,10 +44,9 @@
       `review-<change>` agent or creates the tab in the apply/worktree
       workspace; verify create and reuse with a fake Herdr log and no
       `boss job` start
-- [x] 4.2 Keep the OpenCode `boss-review` read-only profile and add the Claude
-      review settings file (`defaultMode: dontAsk`, read-only tools, project
-      test command, `Edit(reviews/**)`/`Write(reviews/**)`); verify the runner
-      passes `--settings` and the file denies code edits
+- [x] 4.2 Keep the OpenCode `boss-review` profile; the review prompt asks the
+      reviewer not to edit code. (Superseded by 10.1: the runtime keeps no
+      write policy or settings file.)
 - [x] 4.3 Close the `review-<change>` tab from `boss finish` (in addition to the
       apply tab) and verify the tab is gone after a worktree and a project
       finish
@@ -76,7 +75,7 @@
 
 - [x] 7.1 Run `./tests/run.sh` and `openspec validate --all --strict`, set the
       version and changelog, run `./install.sh`, and verify the installed skills,
-      agents and review settings match the source
+      agents and review profile match the source (no review settings file)
 - [x] 7.2 Verify the README, the boss/vision skill and the design agree on the
       role defaults, the workspace placement and the Opus quota caveat
 
@@ -175,6 +174,42 @@
 - [x] 9.11 P2: the suite still reads the active `opencode-job-substrate` and
       `plan-model-triangle` directories unconditionally. Resolve active or
       archived paths, simulate both archives, and keep the assertions stable.
+
+## 10. Operator scope change
+
+- [x] 10.1 Remove the read-only review requirement: delete the Claude review
+      settings file, the installer step and the enforcement tests from the
+      change and the runtime. The review prompt may still ask the agent not to
+      edit code, but the runtime does not enforce it. Update the proposal,
+      design and `boss-agent-tabs` delta so no read-only requirement remains.
+- [x] 10.2 Drop macOS support: remove `macos-latest` from the CI matrix and
+      the macOS comments, do not fix the BSD `sed -i` finding, and verify the
+      workflow still runs the suite on Linux.
+- [x] 10.3 Fix the remaining round-3 identity findings: reuse requires a
+      positive live session match, a missing or changed session is a visible
+      gap and sends no prompt; vendor certification uses confirmed or
+      authoritative model identity and a real vendor map, never an unpinned
+      declaration or a provider string. Verify a replaced pane, a missing
+      session, an unpinned apply and the same vendor behind two providers.
+- [x] 10.4 Fix the cleanup ownership finding: close only tabs recorded for this
+      apply's checkout, exclude the whole caller tab, prefer the verified
+      caller over the inherited pane, and keep the ownership record when a
+      close fails. Verify a nested checkout, two same-label projects and a
+      caller in a non-first pane.
+- [x] 10.5 Fix the delivery and budget findings: correlate delivery with this
+      submission, bound every probe and recompute the RPC timeout immediately
+      before sending, and test a wrapped/absent echo, an old marker with
+      unrelated output and a controlled remaining budget.
+- [x] 10.6 Reject an explicit `start = "acp"` transport for a plan or review
+      tab instead of silently starting native `mini`; verify the error and that
+      no tab is created.
+- [x] 10.7 Fix the surviving wording and recipe findings: one bullet/vendor
+      rule per seat, supersede the old triangle scenario, and have the README
+      add the `plan` key to the existing `[roles]` table plus a separate runner
+      table instead of appending a second `[roles]`. Verify the published TOML
+      through the tab command.
+- [x] 10.8 Run `./tests/run.sh` synchronously and `openspec validate --all
+      --strict`, mark 10.1-10.8, and report. Do not run `./install.sh`.
 
 ## Workflow follow-up
 

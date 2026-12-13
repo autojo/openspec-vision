@@ -314,8 +314,9 @@ before a tab, worktree or state file is created.
 ### Role runners
 
 `[roles]` selects one runner per role. Resolution order is the explicit
-`--runner`, a `runner:` bullet in the change or mission, the role default from
-`[roles]`, then the global `default`.
+`--runner`, then the role default from `[roles]`, then the global `default`.
+The apply role additionally reads a `runner:` bullet in the change or mission
+before its role default; plan, review and boss ignore it.
 
 ```toml
 [roles]
@@ -334,9 +335,8 @@ tabs keep their current workspace. A plan tab next to the boss is not an
 executer, so it never blocks a dispatch and `max_parallel = 4` still works.
 
 A Claude Code runner can host either tab: set `kind = "claude"` with `model`,
-`effort`, `permission_mode = "dontAsk"` and `settings =
-"~/.config/openspec-boss/claude-review.settings.json"` for the review. Claude
-Opus runs on the Claude subscription. If its weekly quota is exhausted the tab
+`effort` and an optional `permission_mode`/`settings`. Claude Opus runs on the
+Claude subscription. If its weekly quota is exhausted the tab
 start fails with `agent_not_ready` and the pane tail, or the quota message stays
 visible in the tab; the runtime does not detect quota itself and no plan or
 review turn runs. Switch `[roles.plan]` or `[roles.review]` to the GPT runner
@@ -348,12 +348,6 @@ The tab adapters read the runner fields directly: an OpenCode tab uses
 path and are ignored by the tab adapters. A fresh generated config includes
 `[roles] apply = "opencode-deepseek"` and that ACP runner when `opencode` is on
 `PATH`.
-
-The Claude review settings are a write boundary, not a suggestion: the
-allowlist contains read-only tools and read-only git/openspec commands plus
-`Edit(reviews/**)` and `Write(reviews/**)`. Project test scripts are excluded
-because they can write; `boss review` still runs the project's test command on
-the Explorer side.
 
 The assignment rule used by the vision skill:
 
@@ -460,7 +454,7 @@ effort = "high"
 code = "opencode-deepseek"
 ui_hard = "claude-opus"
 formula_check = "claude-opus"
-second_review = "openai-review"
+review = "openai-review"
 
 [model_providers]
 shop = ["deepseek", "anthropic", "openai"]
@@ -704,19 +698,16 @@ The variant must be pinned here or on the session/agent; the root `model`
 default in `opencode.jsonc` does not retain it. An unknown variant fails the
 start instead of falling back to another effort. `./install.sh` installs the
 three OpenCode agent profiles: `boss-apply`, `boss-review` and `boss-plan`. The
-review agent denies code edits and allows only `reviews/**` writes. Add a role
-per reviewer (`review`, `review-gpt`) when two independent models should review
-the same commit; each role has its own state and result.
+`boss-review` profile is the OpenCode review agent; the prompt asks it not to
+edit code. Add a role per reviewer (`review`, `review-gpt`) when two
+independent models should review the same commit; each role has its own state
+and result.
 
-The repository ships no `boss.toml` template; add this snippet to
-`~/.config/openspec-boss/boss.toml`. Plan on GPT-6.2 Sol at xhigh, apply on
-DeepSeek, review on a third vendor (Claude Opus 5 at xhigh); a review and the
-apply by the same vendor are a gap, not an independent review.
+The repository ships no `boss.toml` template. In a generated
+`~/.config/openspec-boss/boss.toml`, add `plan = "plan-gpt"` to the existing
+`[roles]` table, then add these tables:
 
 ```toml
-[roles]
-plan = "plan-gpt"
-
 [runners.plan-gpt]
 kind = "opencode"
 model = "openai/gpt-6.2-sol"
@@ -730,9 +721,11 @@ selector = "openai/gpt-6.2-sol#xhigh"
 agent = "boss-plan"
 ```
 
-`plan-gpt` is a native OpenCode tab runner here; do not give it
-`start = "acp"` or the tab adapter refuses it. The job API selects its model
-through `[jobs.plan]` independently.
+Plan on GPT-6.2 Sol at xhigh, apply on DeepSeek, review on another vendor than
+the apply (for example Claude Opus 5 at xhigh); a review and the apply by the
+same vendor are a gap, not an independent review. `plan-gpt` is a native
+OpenCode tab runner here; do not give it `start = "acp"` or the tab adapter
+refuses it. The job API selects its model through `[jobs.plan]` independently.
 
 A job creates (or reuses) the change's `boss/<change>` worktree, starts
 `opencode run` there and stores the job in
@@ -1035,9 +1028,11 @@ only `--standalone` honours it. The tab adapters therefore pin the model and
 effort in the start argv instead of a per-tab environment, and a per-tab
 `--standalone` server would lose the shared session store.
 
-`send_prompt` verifies a stalled prompt before retrying: it reads the pane
-output for the prompt's first line and checks the agent state. A delivered prompt is never sent twice; only an unchanged pane with an idle agent is
-retried within the prompt budget.
+`send_prompt` verifies a stalled prompt before retrying: every submission
+carries a one-off delivery tag, and it reads the pane for that tag and checks
+the agent state. A delivered prompt is never sent twice; a changed pane without
+the tag is ambiguous and fails instead of resending, and only an unchanged pane
+with an idle agent is retried within the prompt budget.
 
 - **OpenCode V2** uses one shared background server. Boss adds the native
   `--auto` flag when the runner has no explicit `args` (or `args = []`) and does

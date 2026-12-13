@@ -21,7 +21,6 @@ review is still an OpenCode job. The spike for this change showed that
 - Plan and independent review as interactive Herdr tabs, never in the Explorer
   seat and never as a headless job.
 - The same review tab and session serves the fix round.
-- A read-only boundary for the review on both engines.
 - No duplicate prompt when a fast model answers before Herdr sees `working`.
 
 **Non-Goals:**
@@ -103,17 +102,12 @@ a model per session on V2 (the shared daemon ignores `OPENCODE_CONFIG*`; only
 *Alternative rejected:* per-tab `OPENCODE_CONFIG` with `--standalone` starts a
 private server per tab and loses the shared session store.
 
-### 5. Read-only review per engine
+### 5. Review runs with the review runner, not a write policy
 
-The OpenCode review uses the existing `boss-review` agent profile, which denies
-code edits and allows `reviews/**`. Claude Code has no OpenCode agent profile,
-so a review runner installs a settings file with `defaultMode: "dontAsk"` and an
-allowlist: read-only tools, read-only git/openspec commands, `Edit(reviews/**)`
-and `Write(reviews/**)`. Project test scripts are not allowed because they can
-write; everything else is denied. The runner passes it with `--settings`.
-
-*Alternative rejected:* `--disallowedTools Edit,Write` blocks the review file as
-well and cannot allow a path.
+The OpenCode review uses the `boss-review` profile; Claude uses the runner's
+`permission_mode`/`settings` when configured. The review prompt still asks the
+reviewer not to edit code, but the runtime does not enforce a write boundary on
+either engine. Project tests stay on the Explorer side.
 
 ### 6. Prompt delivery is confirmed from the pane
 
@@ -152,9 +146,6 @@ not an edit to the live file.
 - **`opencode mini` UI differs from the full TUI** → Herdr detection is the
   dependency verified by the spike; a failed `agent start` closes the tab and
   reports the engine instead of falling back silently.
-- **Claude settings syntax varies by version** → the review start verifies the
-  settings file is accepted; a rejected settings file fails the start, it does
-  not run an unrestricted review.
 - **Fast-model double prompt** → the pane check above; a review of the change
   must include a test with a fake fast turn.
 - **Plan tab in a different project workspace** → the tab is created in the
@@ -167,7 +158,6 @@ not an edit to the live file.
 1. Add `[roles]` resolution and the engine/spelling helpers.
 2. Convert `boss plan start` to the tab path; update its usage and tests.
 3. Add `boss review start`; update the skill's independent-review step.
-4. Install the Claude review settings file.
 5. Update skill text, README and tests; run the suite and `install.sh`.
 6. Operator optionally adds `[roles]` to the live `boss.toml`; the code works
    with the existing `default` runner until then.

@@ -10,12 +10,10 @@ delivery checks.
 
 ### Requirement: Role runners select the engine per role
 
-The runtime SHALL resolve a runner for each role in this order: an explicit
-`--runner`, a `runner:` bullet in the change or mission, then the role default
-from `[roles]`. The apply default SHALL be the cheap DeepSeek runner. The review
-runner SHALL use a different model vendor than the resolved apply runner; a
-same-vendor review SHALL be reported as a gap and SHALL NOT be called
-independent.
+The runtime SHALL resolve an explicit `--runner`, then `[roles.<role>]`, then
+the global default. The apply role additionally reads a `runner:` bullet in the
+change or mission; plan, review and boss ignore that apply bullet. The apply
+default SHALL be the cheap DeepSeek runner.
 
 #### Scenario: Default apply runner
 
@@ -32,6 +30,12 @@ independent.
 
 - **WHEN** the operator passes `--runner gpt`
 - **THEN** the dispatch uses `gpt` even if the change declares another runner
+
+### Requirement: Review independence
+
+The review runner SHALL use a different model vendor than the resolved apply
+runner. A same-vendor review SHALL be reported as a gap and SHALL NOT be called
+independent.
 
 #### Scenario: Same-vendor review is a gap
 
@@ -101,22 +105,6 @@ re-review. It SHALL NOT create a headless job or a subagent.
 
 - **WHEN** a review starts
 - **THEN** no `boss job --role review` and no OpenCode subagent is created
-
-### Requirement: Review tab is read-only for code
-
-The review agent SHALL be read-only for code and may write only under
-`reviews/`. An OpenCode review SHALL use the `boss-review` profile; a Claude
-review SHALL use a tool policy that denies edits outside `reviews/`.
-
-#### Scenario: Code edit is denied
-
-- **WHEN** the review agent tries to edit or write a code file
-- **THEN** the tool call is denied
-
-#### Scenario: Review file is allowed
-
-- **WHEN** the review agent writes `reviews/<sha>-independent.md`
-- **THEN** the write is allowed
 
 ### Requirement: Engine command spelling
 
