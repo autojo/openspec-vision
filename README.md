@@ -624,8 +624,10 @@ fields keeps the base-checkout behaviour.
 (`--ff-only` when the base is still at `base_head`, otherwise a `--no-ff`
 merge), runs the configured or detected test command on the merged base, then
 closes every tab of the worktree workspace except the verified caller tab,
-removes the worktree, deletes the branch and the state. A finish that would
-remove a workspace hosting the caller tab refuses with `caller_in_workspace`:
+removes the worktree, deletes the branch and the state. Finish resolves the
+caller tab once before any close and refuses with `caller_tab_unverified` when
+it cannot. A finish that would remove a workspace hosting the caller tab
+refuses with `caller_in_workspace`:
 
 ```bash
 boss finish <change> --project <name|path>
@@ -1036,7 +1038,9 @@ the agent state. Only a documented rejection before input (`agent_blocked`) is
 retried. A stall or timeout without the tag is ambiguous: it reports
 `prompt_delivery_unknown`, keeps the tab open and never resends.
 A delivered prompt is never sent twice; a new tag, or a working state that did
-not predate the submission, counts as delivered.
+not predate the submission, counts as delivered. An unknown delivery also
+keeps a native worktree apply's checkout, branch and state instead of rolling
+the dispatch back.
 
 - **OpenCode V2** uses one shared background server. Boss adds the native
   `--auto` flag when the runner has no explicit `args` (or `args = []`) and does

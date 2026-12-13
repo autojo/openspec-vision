@@ -170,6 +170,18 @@ case "${1:-} ${2:-}" in
     printf '{"result":{"agents":%s}}\n' "${HERDR_AGENTS_JSON:-[]}"
     ;;
   "pane list")
+    if [ -n "${HERDR_PANE_LIST_FAIL_AT:-}" ]; then
+      count_file="${HERDR_PANE_LIST_COUNT_FILE:-$HOME/herdr-pane-list-count}"
+      pc=0
+      [ -f "$count_file" ] && pc="$(cat "$count_file" 2>/dev/null || printf 0)"
+      case "$pc" in ''|*[!0-9]*) pc=0 ;; esac
+      pc=$((pc + 1))
+      printf '%s\n' "$pc" >"$count_file"
+      if [ "$pc" -eq "$HERDR_PANE_LIST_FAIL_AT" ]; then
+        printf '%s\n' '{"error":{"code":"pane_list_failed","message":"stub transient pane list failure"}}'
+        exit 1
+      fi
+    fi
     if [ "${HERDR_PANE_LIST_FAIL:-0}" = "1" ]; then
       printf '%s\n' '{"error":{"code":"pane_list_failed","message":"stub pane list failure"}}'
       exit 1
@@ -6996,13 +7008,13 @@ CLEAN_STATE="$STATE/reviews"; mkdir -p "$CLEAN_STATE"
 CLEAN_SIDE="$CLEAN_STATE/$(run_lib sha1_hex "$P_ROLE")-cleanup-slug.json"
 jq -n --arg p "$P_ROLE" '{change:"cleanup-slug",project:$p,workspace_id:"ws-a",pane_id:"p-a",tab_id:"tab-a",agent:"review-cleanup-slug"}' >"$CLEAN_SIDE"
 CLOSE_DIRECT="$TMP/review-direct-close.log"; : >"$CLOSE_DIRECT"
-closed="$(HERDR_PANE_ID= HERDR_TAB_CLOSE_LOG="$CLOSE_DIRECT" run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
+closed="$(HERDR_PANE_ID='' HERDR_TAB_CLOSE_LOG="$CLOSE_DIRECT" run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_eq "review cleanup: recorded tab" "tab-a" "$closed"
 check_contains "review cleanup: recorded close logged" "tab-a" "$(cat "$CLOSE_DIRECT")"
 # A same-label tab from a nested checkout is not recorded and stays open.
 NESTED_TABS="[{\"tab_id\":\"tab-a\",\"label\":\"review-cleanup-slug\",\"workspace_id\":\"ws-a\"},{\"tab_id\":\"tab-nested\",\"label\":\"review-cleanup-slug\",\"workspace_id\":\"ws-a\"}]"
 CLOSE_NESTED="$TMP/review-nested-close.log"; : >"$CLOSE_NESTED"
-closed="$(HERDR_PANE_ID= HERDR_TABS_JSON="$NESTED_TABS" HERDR_TAB_CLOSE_LOG="$CLOSE_NESTED" \
+closed="$(HERDR_PANE_ID='' HERDR_TABS_JSON="$NESTED_TABS" HERDR_TAB_CLOSE_LOG="$CLOSE_NESTED" \
   run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_not_contains "review cleanup: nested checkout untouched" "tab-nested" "$(cat "$CLOSE_NESTED")"
 # The whole caller tab is excluded, even when the caller is in a later pane.
@@ -7014,7 +7026,7 @@ check_eq "review cleanup: caller tab excluded" "" "$closed"
 check_eq "review cleanup: caller tab not closed" "" "$(cat "$CLOSE_CALLER")"
 # A failed close is not reported and the caller keeps the sidecar.
 DEAD_CLOSE="$TMP/review-dead-close.log"; : >"$DEAD_CLOSE"
-closed="$(HERDR_PANE_ID= HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
+closed="$(HERDR_PANE_ID='' HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
   run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_eq "review cleanup: failed close not reported" "" "$closed"
 check_eq "review cleanup: failed close keeps sidecar" "1" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
@@ -7059,6 +7071,93 @@ err="$(HERDR_WORKTREE_REMOVE_LOG="$CW_REMOVE" \
 check_contains "finish caller workspace: refused" "caller_in_workspace" "$err"
 check_eq "finish caller workspace: no removal" "" "$(cat "$CW_REMOVE")"
 check_eq "finish caller workspace: state kept" "1" "$([ -f "$CWST/applies/$(run_lib sha1_hex "$P_CW")-caller-ws.json" ] && printf 1 || printf 0)"
+# 12.2: the caller tab is resolved once and used for the recorded fallback.
+# The caller may be the recorded apply tab itself; --no-merge and
+# --keep-worktree must preserve it.
+P_CT="$TMP/project-caller-tab"; make_git_project "$P_CT"
+make_change "$P_CT" caller-nomerge '- [ ] 1.1 Code.'
+make_change "$P_CT" caller-keep '- [ ] 1.1 Code.'
+plan_commit "$P_CT" caller-nomerge >/dev/null
+plan_commit "$P_CT" caller-keep >/dev/null
+CTST="$TMP/caller-tab-state"; mkdir -p "$CTST/applies"
+WT_NM="$TMP/caller-tab-nomerge"; WT_KEEP="$TMP/caller-tab-keep"
+git -C "$P_CT" worktree add -q -b boss/caller-nomerge "$WT_NM" HEAD
+git -C "$P_CT" worktree add -q -b boss/caller-keep "$WT_KEEP" HEAD
+jq -n --arg p "$P_CT" --arg wt "$WT_NM" \
+  '{change:"caller-nomerge",project:$p,worktree:$wt,branch:"boss/caller-nomerge",
+    worktree_workspace:"ws-wt",pane_id:"p-boss",tab_id:"tab-boss",
+    waiter_pid:null,commit_policy:"explorer",merge_state:"none",merged:false,
+    merge_test:"not_run"}' \
+  >"$CTST/applies/$(run_lib sha1_hex "$P_CT")-caller-nomerge.json"
+jq -n --arg p "$P_CT" --arg wt "$WT_KEEP" \
+  '{change:"caller-keep",project:$p,worktree:$wt,branch:"boss/caller-keep",
+    worktree_workspace:"ws-wt",pane_id:"p-boss",tab_id:"tab-boss",
+    waiter_pid:null,commit_policy:"explorer",merge_state:"none",merged:false,
+    merge_test:"not_run"}' \
+  >"$CTST/applies/$(run_lib sha1_hex "$P_CT")-caller-keep.json"
+CT_CLOSE="$TMP/caller-tab-close.log"; : >"$CT_CLOSE"
+out="$(HERDR_LIVE_PANES=p-boss HERDR_AGENT_STATUS=idle HERDR_TAB_CLOSE_LOG="$CT_CLOSE" \
+  run_boss_state "$CTST" finish caller-nomerge --project "$P_CT" --no-merge)"
+check_eq "caller tab no-merge: status" "kept" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "caller tab no-merge: not closed" "" "$(cat "$CT_CLOSE")"
+check_eq "caller tab no-merge: state kept" "1" \
+  "$([ -f "$CTST/applies/$(run_lib sha1_hex "$P_CT")-caller-nomerge.json" ] && printf 1 || printf 0)"
+check_eq "caller tab no-merge: tab cleared" "null" \
+  "$(jq -r '.tab_id' "$CTST/applies/$(run_lib sha1_hex "$P_CT")-caller-nomerge.json")"
+: >"$CT_CLOSE"
+out="$(HERDR_LIVE_PANES=p-boss HERDR_AGENT_STATUS=idle HERDR_TAB_CLOSE_LOG="$CT_CLOSE" \
+  run_boss_state "$CTST" finish caller-keep --project "$P_CT" --keep-worktree)"
+check_eq "caller tab keep: status" "kept" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "caller tab keep: not closed" "" "$(cat "$CT_CLOSE")"
+check_eq "caller tab keep: worktree kept" "1" "$([ -d "$WT_KEEP" ] && printf 1 || printf 0)"
+check_eq "caller tab keep: state kept" "1" \
+  "$([ -f "$CTST/applies/$(run_lib sha1_hex "$P_CT")-caller-keep.json" ] && printf 1 || printf 0)"
+# A transient failure of the first caller-tab lookup refuses before any close;
+# the outer fallback must not use a later successful list to close the tab.
+P_CTF="$TMP/project-caller-tab-fail"; make_git_project "$P_CTF"
+make_change "$P_CTF" caller-fail '- [ ] 1.1 Code.'
+plan_commit "$P_CTF" caller-fail >/dev/null
+CTFST="$TMP/caller-tab-fail-state"; mkdir -p "$CTFST/applies"
+jq -n --arg p "$P_CTF" \
+  '{change:"caller-fail",project:$p,pane_id:"p-boss",tab_id:"tab-boss",
+    waiter_pid:null,commit_policy:"explorer",merge_state:"none",merged:false,
+    merge_test:"not_run"}' \
+  >"$CTFST/applies/$(run_lib sha1_hex "$P_CTF")-caller-fail.json"
+CTF_CLOSE="$TMP/caller-tab-fail-close.log"; : >"$CTF_CLOSE"
+CTF_COUNT="$TMP/caller-tab-pane-list-count"; rm -f "$CTF_COUNT"
+err="$(HERDR_PANE_LIST_FAIL_AT=2 HERDR_PANE_LIST_COUNT_FILE="$CTF_COUNT" \
+  HERDR_TAB_CLOSE_LOG="$CTF_CLOSE" run_boss_fail_state "$CTFST" finish caller-fail --project "$P_CTF" 2>&1)"
+check_contains "caller tab transient lookup: refused" "caller_tab_unverified" "$err"
+check_eq "caller tab transient lookup: not closed" "" "$(cat "$CTF_CLOSE")"
+check_eq "caller tab transient lookup: state kept" "1" \
+  "$([ -f "$CTFST/applies/$(run_lib sha1_hex "$P_CTF")-caller-fail.json" ] && printf 1 || printf 0)"
+# 12.1: an ambiguous native worktree dispatch keeps its tab, worktree, branch
+# and state; no rollback and no state deletion may run.
+P_WK="$TMP/project-keep-wt"; make_git_project "$P_WK"
+make_change "$P_WK" keep-wt '- [ ] 1.1 Code.'
+plan_commit "$P_WK" keep-wt >/dev/null
+WKCONF="$TMP/keep-wt.toml"; base_config "$WKCONF"
+WKST="$TMP/keep-wt-state"; mkdir -p "$WKST"
+WK_TAB="$TMP/keep-wt-tab.log"; WK_CLOSE="$TMP/keep-wt-close.log"
+WK_REMOVE="$TMP/keep-wt-remove.log"; WK_PROMPT="$TMP/keep-wt-prompt.log"
+WK_PANE="$TMP/keep-wt-pane"; : >"$WK_TAB"; : >"$WK_CLOSE"; : >"$WK_REMOVE"; : >"$WK_PROMPT"; : >"$WK_PANE"
+rm -f "$TMP/keep-wt-stalls"
+err="$(HERDR_LIVE_PANES=pane-keep-wt HERDR_AGENT_STATUS=idle \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$TMP/keep-wt-stalls" \
+  HERDR_PROMPT_LOG="$WK_PROMPT" HERDR_PANE_READ_FILE="$WK_PANE" \
+  HERDR_TAB_CREATE_LOG="$WK_TAB" HERDR_TAB_CLOSE_LOG="$WK_CLOSE" \
+  HERDR_WORKTREE_REMOVE_LOG="$WK_REMOVE" BOSS_CONFIG="$WKCONF" \
+  run_boss_fail_state "$WKST" dispatch keep-wt --project "$P_WK" --worktree 2>&1)"
+check_contains "keep ambiguous: error" "prompt_delivery_unknown" "$err"
+check_eq "keep ambiguous: one submission" "1" "$(grep -c '^agent prompt ' "$WK_PROMPT" || true)"
+check_eq "keep ambiguous: tab kept" "" "$(cat "$WK_CLOSE")"
+check_eq "keep ambiguous: no worktree remove" "" "$(cat "$WK_REMOVE")"
+WKSTATE="$WKST/applies/$(run_lib sha1_hex "$P_WK")-keep-wt.json"
+check_eq "keep ambiguous: state kept" "1" "$([ -f "$WKSTATE" ] && printf 1 || printf 0)"
+WKWT="$(jq -r '.worktree // empty' "$WKSTATE" 2>/dev/null || true)"
+check_eq "keep ambiguous: worktree kept" "1" "$([ -n "$WKWT" ] && [ -d "$WKWT" ] && printf 1 || printf 0)"
+check_eq "keep ambiguous: branch kept" "1" \
+  "$([ -n "$WKWT" ] && [ -n "$(git -C "$P_WK" branch --list 'boss/keep-wt' 2>/dev/null)" ] && printf 1 || printf 0)"
 # A failed close keeps the ownership record for a later retry.
 FINST2="$TMP/finish-review-state2"; mkdir -p "$FINST2/applies"
 jq -n --arg p "$P_ROLE" '{change:"finish-review2",project:$p,workspace_id:"ws-1",

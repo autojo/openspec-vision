@@ -287,13 +287,48 @@ log() {
 # die_json <code> <message> -- error JSON on stderr, exit 1.
 # When BOSS_FAILED_TAB/BOSS_FAILED_PANE are set (dispatch after tab create),
 # the tab is closed again and the pane's last visible lines are attached as
-# pane_tail, unless BOSS_KEEP_FAILED_TAB=1.
+# pane_tail, unless BOSS_KEEP_FAILED_TAB=1. The keep flag also suppresses the
+# worktree rollback, supervisor stop and state deletion for an ambiguous
+# prompt delivery, so a possibly live apply survives.
 die_json() {
-  local code="$1" msg="$2" extra="${3:-}" tail_json="null"
-  # A worktree dispatch that fails after creating its worktree must not leave a
-  # half-created apply behind. Cleanup never masks the original error.
-  if [ -n "${BOSS_FAILED_WORKTREE:-}" ]; then
-    worktree_cleanup_failed || true
+  local code="$1" msg="$2" extra="${3:-}" tail_json="null" keep_failed="${BOSS_KEEP_FAILED_TAB:-0}"
+  # An ambiguous prompt delivery is not a failed launch: the agent may already
+  # be working. Keep the tab, worktree, branch, supervisor and state for the
+  # operator instead of rolling any of them back.
+  if [ "$keep_failed" = "1" ]; then
+    if [ -n "${BOSS_FAILED_WORKTREE:-}" ] || [ -n "${BOSS_FAILED_STATE:-}" ] || [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
+      log "keeping the dispatched tab, worktree and state after $code (delivery unknown)"
+    fi
+  else
+    # A worktree dispatch that fails after creating its worktree must not leave
+    # a half-created apply behind. Cleanup never masks the original error.
+    if [ -n "${BOSS_FAILED_WORKTREE:-}" ]; then
+      worktree_cleanup_failed || true
+    fi
+    # A dispatch that wrote its state before starting the runner must not leave
+    # a half-created apply behind when the start fails.
+    if [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
+      # Wait for the failed supervisor to leave before its state file is
+      # removed or a retry reuses the same path: a supervisor still in cleanup
+      # could otherwise write into the next attempt's state.
+      local failed_pid="$BOSS_FAILED_ACP_PID" failed_wait=0
+      BOSS_FAILED_ACP_PID=""
+      if acp_pid_alive "$failed_pid"; then
+        kill "$failed_pid" 2>/dev/null || true
+        while [ "$failed_wait" -lt 60 ] && acp_pid_alive "$failed_pid"; do
+          sleep 0.05
+          failed_wait=$((failed_wait + 1))
+        done
+        acp_pid_alive "$failed_pid" && kill -9 "$failed_pid" 2>/dev/null || true
+      fi
+    fi
+    if [ -n "${BOSS_FAILED_STATE:-}" ]; then
+      local failed_socket
+      failed_socket="$(jq -r '.acp.control_socket // empty' "$BOSS_FAILED_STATE" 2>/dev/null || true)"
+      [ -n "$failed_socket" ] && rm -f "$failed_socket" 2>/dev/null || true
+      rm -f "$BOSS_FAILED_STATE" 2>/dev/null || true
+      BOSS_FAILED_STATE=""
+    fi
   fi
   # A dispatch that dies must not keep the dispatch lock (the next attempt in
   # another session would see 'dispatch_busy' for the rest of the stale window).
@@ -301,36 +336,12 @@ die_json() {
     lock_release "$BOSS_DISPATCH_LOCK"
     BOSS_DISPATCH_LOCK=""
   fi
-  # A dispatch that wrote its state before starting the runner must not leave a
-  # half-created apply behind when the start fails.
-  if [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
-    # Wait for the failed supervisor to leave before its state file is
-    # removed or a retry reuses the same path: a supervisor still in cleanup
-    # could otherwise write into the next attempt's state.
-    local failed_pid="$BOSS_FAILED_ACP_PID" failed_wait=0
-    BOSS_FAILED_ACP_PID=""
-    if acp_pid_alive "$failed_pid"; then
-      kill "$failed_pid" 2>/dev/null || true
-      while [ "$failed_wait" -lt 60 ] && acp_pid_alive "$failed_pid"; do
-        sleep 0.05
-        failed_wait=$((failed_wait + 1))
-      done
-      acp_pid_alive "$failed_pid" && kill -9 "$failed_pid" 2>/dev/null || true
-    fi
-  fi
-  if [ -n "${BOSS_FAILED_STATE:-}" ]; then
-    local failed_socket
-    failed_socket="$(jq -r '.acp.control_socket // empty' "$BOSS_FAILED_STATE" 2>/dev/null || true)"
-    [ -n "$failed_socket" ] && rm -f "$failed_socket" 2>/dev/null || true
-    rm -f "$BOSS_FAILED_STATE" 2>/dev/null || true
-    BOSS_FAILED_STATE=""
-  fi
   if [ -n "${BOSS_FAILED_TAB:-}" ]; then
     local tail
     tail="$(herdr pane read "${BOSS_FAILED_PANE:-}" --source visible --lines 15 2>/dev/null \
       | grep -v '^[[:space:]]*$' | tail -n 15 || true)"
     tail_json="$(printf '%s' "$tail" | jq -Rs . 2>/dev/null || printf 'null')"
-    if [ "${BOSS_KEEP_FAILED_TAB:-0}" != "1" ]; then
+    if [ "$keep_failed" != "1" ]; then
       herdr tab close "$BOSS_FAILED_TAB" >/dev/null 2>&1 || true
       log "closed tab $BOSS_FAILED_TAB after failed dispatch ($code)"
     fi

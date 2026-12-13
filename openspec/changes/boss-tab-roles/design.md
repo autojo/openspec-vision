@@ -122,7 +122,9 @@ and the agent state before deciding. Only Herdr's documented `agent_blocked`
 rejection, which happens before any input, is retried. A stall or timeout with
 no tag is ambiguous: a fast DeepSeek turn answers in under a second and can be
 idle again without an echo, so the runtime reports `prompt_delivery_unknown`,
-keeps the tab open and sends nothing again. A new tag, or a working state that
+keeps the tab open and sends nothing again. `die_json` honours the keep flag
+before any worktree rollback or state deletion, so a native worktree dispatch
+also keeps its checkout, branch and state. A new tag, or a working state that
 did not predate the submission, counts as delivered.
 
 *Alternative rejected:* dropping `--wait` loses the blocked/working signal the
@@ -149,13 +151,15 @@ not an edit to the live file.
 
 ### 9. Finish never removes the caller's workspace
 
-`boss finish` resolves the whole tab that hosts the verified caller and carries
-it through the review close and the worktree sweep. A tab is excluded by its
-tab id, not by a first-pane or inherited-pane match. If the caller's tab lives
-in the worktree workspace that a removing finish would delete, finish refuses
-with `caller_in_workspace` and keeps the state and worktree. A failed pane
-listing is not treated as an empty tab list: the sweep stops before a removal
-that cannot prove the caller is safe.
+`boss finish` resolves the whole tab that hosts the verified caller once,
+before any close, and carries that id through the review close, the worktree
+sweep and the recorded-tab fallback. A tab is excluded by its tab id, not by a
+first-pane or inherited-pane match. If the lookup fails, finish refuses with
+`caller_tab_unverified` instead of letting a later list close the recorded
+apply tab. If the caller's tab lives in the worktree workspace that a removing
+finish would delete, finish refuses with `caller_in_workspace` and keeps the
+state and worktree. A failed pane listing is not treated as an empty tab list:
+the sweep stops before a removal that cannot prove the caller is safe.
 
 ## Risks / Trade-offs
 

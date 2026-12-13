@@ -53,12 +53,15 @@
 - Review cleanup closes only the tab recorded for the project/change, excludes
   the whole caller tab, and keeps the ownership record when a close fails.
 - Prompt delivery is tied to the current submission by a one-off tag; a stall
-  or timeout without the tag is ambiguous and is not resent.
+  or timeout without the tag is ambiguous and is not resent. An unknown
+  delivery keeps a native dispatch's tab, worktree, branch and state.
 - Review independence uses the apply's confirmed model, the ACP actual model on
   a mismatch, and the reviewer model stored at start; stale or missing model
   identity is an unknown gap.
 - A worktree finish excludes the whole verified caller tab and refuses to
   remove a workspace that hosts it; a failed pane listing closes nothing.
+- Finish resolves the caller tab once before any close and refuses with
+  `caller_tab_unverified`; the recorded-tab fallback never guesses an empty id.
 - Manual dispatch reads a `runner:` mission bullet; a fresh generated config
   sets the DeepSeek apply role; the tab fields (`variant`/`model#variant`,
   `agent`, `permission_mode`, `settings`) are documented.

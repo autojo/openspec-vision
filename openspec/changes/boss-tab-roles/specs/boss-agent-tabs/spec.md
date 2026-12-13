@@ -149,7 +149,8 @@ The plan tab SHALL be created in the boss workspace. Apply and review tabs SHALL
 use the apply workspace, the project checkout or the worktree workspace, and a
 worktree apply SHALL keep its own workspace so `max_parallel` remains available.
 A removing finish SHALL exclude the whole verified caller tab and SHALL refuse
-to remove a workspace that hosts it.
+to remove a workspace that hosts it. Finish SHALL resolve the caller tab once
+before any close and SHALL refuse when that tab cannot be resolved.
 
 #### Scenario: Plan stays with the boss
 
@@ -176,11 +177,9 @@ to remove a workspace that hosts it.
 ### Requirement: Prompt delivery is confirmed before any retry
 
 When a Herdr prompt returns `agent_prompt_stalled` or a timeout, the runtime
-SHALL treat an unchanged pane and an idle agent as unverified: it SHALL report
-`prompt_delivery_unknown`, keep the tab open and send nothing again. It SHALL
-retry only a documented rejection before input (`agent_blocked`) within the
-budget. A new occurrence of the submission tag, or a working state that did not
-predate the submission, SHALL count as delivery.
+SHALL report `prompt_delivery_unknown`, keep the tab open and send nothing
+again unless this submission is positively identified. It SHALL retry only a
+documented rejection before input (`agent_blocked`) within the budget.
 
 #### Scenario: Fast turn without an echo
 
@@ -200,3 +199,13 @@ predate the submission, SHALL count as delivery.
   submission tag
 - **THEN** the runtime reports ambiguity and does not treat that state as
   delivery
+
+#### Scenario: Delivered submission
+
+- **WHEN** the pane shows a new occurrence of the submission tag
+- **THEN** the runtime treats the prompt as delivered and does not resend it
+
+#### Scenario: Native worktree keeps its state
+
+- **WHEN** a native worktree dispatch has an unknown delivery
+- **THEN** its tab, worktree, branch and state are kept

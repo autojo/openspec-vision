@@ -453,7 +453,7 @@ finish_refuse_caller_workspace() {
   [ -n "$caller_ws" ] || return 0
   [ -n "$ws" ] || return 0
   [ "$ws" != "$caller_ws" ] || die_json "caller_in_workspace" \
-    "the verified caller is in workspace $ws, which finish would remove for $worktree; close or retarget the caller first" \
+    "the verified caller is in workspace $ws, which finish would remove for $worktree; close the caller tab or run finish from another workspace" \
     "$(jq -nc --arg w "$ws" --arg c "$caller_ws" '{workspace: $w, caller_workspace: $c}')"
 }
 
@@ -465,7 +465,12 @@ finish_refuse_caller_workspace() {
 # be verified, so a removing finish can refuse before the workspace disappears.
 finish_close_apply_tabs() {
   local project="$1" state_file="$2" worktree="$3" change="$4" ws="$5" tab="$6" caller_tab="${7:-}"
-  local base_ws closed review_closed
+  local base_ws closed review_closed caller_pane
+  caller_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  if [ -z "$caller_tab" ] && [ -n "$caller_pane" ]; then
+    log "warning: caller tab is unresolved for $change; no tabs were closed"
+    return 1
+  fi
   base_ws="$(herdr_workspace_for_path "$project")"
   [ -n "$base_ws" ] || base_ws="$(jq -r '.boss_workspace // empty' "$state_file" 2>/dev/null || true)"
   if review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")"; then
@@ -481,7 +486,7 @@ finish_close_apply_tabs() {
     return 1
   fi
   if [ -n "$tab" ] && [ "$tab" != "null" ] \
-     && { [ -z "$caller_tab" ] || [ "$tab" != "$caller_tab" ]; } \
+     && [ -n "$caller_tab" ] && [ "$tab" != "$caller_tab" ] \
      && ! printf '%s\n' "$closed" | grep -Fxq "$tab"; then
     herdr tab close "$tab" >/dev/null 2>&1 || true
   fi
@@ -792,7 +797,12 @@ cmd_finish() {
     usage_error "--discard cannot be combined with --keep-worktree or --no-merge"
   fi
   boss_use_caller "$as_target"
-  caller_tab="$(herdr_caller_tab_id "${BOSS_CALLER_PANE:-}" 2>/dev/null || true)"
+  # Resolve the caller tab once, before any close. A later lookup must never
+  # supply a different answer for the recorded-tab fallback.
+  if ! caller_tab="$(herdr_caller_tab_id "${BOSS_CALLER_PANE:-}")"; then
+    die_json "caller_tab_unverified" "cannot verify the caller tab from pane ${BOSS_CALLER_PANE:-unknown}; run finish from another workspace before closing any tab" \
+      "$(jq -nc --arg p "${BOSS_CALLER_PANE:-}" '{caller_pane: (if $p == "" then null else $p end)}')"
+  fi
   ensure_boss_claim finish
   ensure_config
   case "$lesson_scope" in

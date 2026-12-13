@@ -249,6 +249,34 @@ The remaining round-4 P2 findings are accepted and not fixed in this change:
 - The scope assertions read the active `boss-agent-tabs` delta; archiving this
   change moves the file and needs a follow-up test update.
 
+## 12. Final data-safety and CI fixes
+
+- [x] 12.1 P1: an ambiguous native dispatch can delete a live worktree. Make
+      `die_json` honour `BOSS_KEEP_FAILED_TAB` before any worktree rollback or
+      state deletion, and test a native worktree dispatch whose prompt delivery
+      is unknown: one submission, no tab close, no worktree remove, no state
+      delete.
+- [x] 12.2 P1: finish can still close the caller's tab through the
+      recorded-tab fallback when the first pane lookup fails. Resolve one
+      caller-tab ID before any close and use it for the fallback; refuse when it
+      is unknown. Test a transient lookup failure followed by a successful list
+      with the caller on the recorded apply tab, including `--no-merge` and
+      `--keep-worktree`.
+- [x] 12.3 P2: three test invocations use `HERDR_PANE_ID= ` and fail ShellCheck
+      SC1007. Quote the empty assignments and run `shellcheck -S warning
+      runtime/bin/* install.sh tests/run.sh` besides the suite.
+
+## Accepted gaps (operator scope)
+
+The remaining round-5 P1s are accepted and not fixed in this change: a reused
+review is certified from its launch request rather than a live model readback;
+an older ACP `actual` model can survive a reconfirmation and certify the wrong
+apply round; and a zero-exit `agent prompt` can count a prior turn as delivery.
+These need model/session readback that Herdr does not expose today; the operator
+closes and restarts a review tab after changing its model, and an ambiguous
+prompt is retriggered manually. The earlier accepted P2 gaps stay as listed
+above.
+
 ## Workflow follow-up
 
 - Archive the change after the review passes and the branch is merged.
