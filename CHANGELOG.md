@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.7.0
+
+### Added
+
+- `[roles]` selects a runner per `plan`, `apply`, `review` and `boss` role.
+  Resolution order is the explicit `--runner`, a `runner:` bullet in the change
+  or mission, the role default from `[roles]`, then the global `default`. The
+  apply role defaults to the cheap DeepSeek runner in the documented config.
+- Plan and independent review run as interactive Herdr tabs. `boss plan start`
+  creates `plan-<scope>` in the Explorer's workspace with the plan runner,
+  waits for readiness and sends the explore-then-propose prompt; it starts no
+  `opencode run` session, no `--agent` subagent and no waiter. `boss review
+  start <change>` creates or reuses `review-<change>` in the apply or worktree
+  workspace, keeps the session for the fix round and records no job state.
+- Engine adapters for OpenCode (`opencode mini --model <model>#<variant> --agent
+  <agent> --prompt <text>`) and Claude Code (`claude --model --effort
+  --permission-mode --settings <text>`), with the per-engine OpenSpec command
+  spelling (`/opsx-*` versus `/opsx:*`). An unknown engine fails instead of
+  guessing a spelling.
+- A Claude review settings file (`defaultMode: "dontAsk"`, read-only tools, the
+  project test command, `Edit(reviews/**)` and `Write(reviews/**)`) installed
+  next to `boss.toml`; the review runner passes it with `--settings`.
+- A same-vendor review is reported as a gap (`gap: "same_vendor"`), never as an
+  independent review.
+
+### Changed
+
+- The Explorer stays on the cheap `[roles.boss]` runner and plans and reviews in
+  their own tabs. `boss session` uses `[roles.boss]` by default and still
+  refuses an ACP runner with `acp_session_unsupported`.
+- `boss finish` closes the `review-<change>` tab in addition to the apply tab,
+  for a base checkout and a worktree finish.
+- A stalled prompt is verified against the pane output and the agent state
+  before a retry, so a fast turn is not sent twice; an undelivered prompt is
+  still retried within the budget.
+- `boss plan start` drops `--selector` and `--agent`; `--runner` replaces them.
+  `[jobs]` and `boss job` remain for compatibility and are no longer used by the
+  skill for plan or review. The live `boss.toml` stays operator-owned.
+
 ## 1.6.2
 
 ### Fixed

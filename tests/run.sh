@@ -58,6 +58,19 @@ check_not_contains() {
   esac
 }
 
+# check_order <name> <first> <second> <haystack> -- first must appear before
+# second in the text (byte offset), also when the prompt is one line.
+check_order() {
+  local name="$1" first="$2" second="$3" haystack="$4" fo so
+  fo="$(printf '%s' "$haystack" | grep -Fbo -- "$first" | head -n 1 | cut -d: -f1)"
+  so="$(printf '%s' "$haystack" | grep -Fbo -- "$second" | head -n 1 | cut -d: -f1)"
+  if [ -n "$fo" ] && [ -n "$so" ] && [ "$fo" -lt "$so" ]; then
+    ok
+  else
+    bad "$name: '$first' (offset ${fo:-none}) does not precede '$second' (offset ${so:-none})"
+  fi
+}
+
 # file_mode <path> -- permission bits as an octal string, on Linux and BSD/macOS.
 file_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || printf 'unknown'
@@ -218,7 +231,27 @@ case "${1:-} ${2:-}" in
     if [ -n "${HERDR_PROMPT_LOG:-}" ]; then
       printf '%s\n' "$*" >>"$HERDR_PROMPT_LOG"
     fi
+    if [ -n "${HERDR_PROMPT_STALL_COUNT:-}" ]; then
+      stall_file="${HERDR_PROMPT_STALL_FILE:-$HOME/herdr-prompt-stalls}"
+      n=0
+      [ -f "$stall_file" ] && n="$(wc -l <"$stall_file" | tr -d ' ')"
+      n=$((n + 1))
+      printf '%s\n' "$n" >>"$stall_file"
+      if [ "$n" -le "$HERDR_PROMPT_STALL_COUNT" ]; then
+        printf '%s\n' '{"error":{"code":"agent_prompt_stalled","message":"stub stall"}}'
+        exit 1
+      fi
+    fi
     printf '%s\n' '{"result":{}}'
+    ;;
+  "pane read")
+    if [ -n "${HERDR_PANE_READ_TEXT:-}" ]; then
+      read_text="$HERDR_PANE_READ_TEXT"
+      [ -f "$read_text" ] && read_text="$(cat "$read_text")"
+      printf '%s\n' "$read_text"
+    else
+      printf '%s\n' '{"result":{}}'
+    fi
     ;;
   "agent send-keys")
     if [ -n "${HERDR_SEND_KEYS_LOG:-}" ]; then
@@ -235,7 +268,7 @@ case "${1:-} ${2:-}" in
   "agent get")
     id="${3:-}"
     case " ${HERDR_LIVE_PANES:-} " in
-      *" $id "*) printf '{"result":{"agent":{"pane_id":"%s","agent_status":"idle","state_change_seq":1}}}\n' "$id" ;;
+      *" $id "*) printf '{"result":{"agent":{"pane_id":"%s","agent_status":"%s","state_change_seq":1}}}\n' "$id" "${HERDR_AGENT_STATUS:-idle}" ;;
       *) exit 1 ;;
     esac
     ;;
@@ -780,6 +813,13 @@ run_boss() {
     HERDR_TAB_CLOSE_LOG="${HERDR_TAB_CLOSE_LOG:-}" \
     HERDR_WORKSPACES_JSON="${HERDR_WORKSPACES_JSON:-}" \
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
+    HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
+    HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
+    HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
+    HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
+    OPENCODE_RUN_LOG="${OPENCODE_RUN_LOG:-}" \
+    BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-}" \
     HERDR_WORKTREE_CREATE_FAIL="${HERDR_WORKTREE_CREATE_FAIL:-}" \
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
@@ -809,6 +849,13 @@ run_boss_fail() {
     HERDR_TAB_CLOSE_LOG="${HERDR_TAB_CLOSE_LOG:-}" \
     HERDR_WORKSPACES_JSON="${HERDR_WORKSPACES_JSON:-}" \
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
+    HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
+    HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
+    HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
+    HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
+    OPENCODE_RUN_LOG="${OPENCODE_RUN_LOG:-}" \
+    BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-}" \
     HERDR_WORKTREE_CREATE_FAIL="${HERDR_WORKTREE_CREATE_FAIL:-}" \
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
@@ -839,6 +886,13 @@ run_boss_state() {
     HERDR_TAB_CLOSE_LOG="${HERDR_TAB_CLOSE_LOG:-}" \
     HERDR_WORKSPACES_JSON="${HERDR_WORKSPACES_JSON:-}" \
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
+    HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
+    HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
+    HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
+    HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
+    OPENCODE_RUN_LOG="${OPENCODE_RUN_LOG:-}" \
+    BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-}" \
     HERDR_WORKTREE_CREATE_FAIL="${HERDR_WORKTREE_CREATE_FAIL:-}" \
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
@@ -869,6 +923,13 @@ run_boss_fail_state() {
     HERDR_TAB_CLOSE_LOG="${HERDR_TAB_CLOSE_LOG:-}" \
     HERDR_WORKSPACES_JSON="${HERDR_WORKSPACES_JSON:-}" \
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
+    HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
+    HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
+    HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
+    HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
+    OPENCODE_RUN_LOG="${OPENCODE_RUN_LOG:-}" \
+    BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-}" \
     HERDR_WORKTREE_CREATE_FAIL="${HERDR_WORKTREE_CREATE_FAIL:-}" \
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
@@ -900,6 +961,15 @@ run_lib() {
     bash -c '. "$1/runtime/bin/boss-lib.sh"; shift; "$@"' _ "$ROOT" "$@"
 }
 
+# run_boss_noherdr -- run the CLI without a Herdr pane, for the not_in_herdr
+# paths. Every other helper sets HERDR_ENV=1.
+run_boss_noherdr() {
+  env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
+  BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=0 \
+    HERDR_TAB_CREATE_LOG="${HERDR_TAB_CREATE_LOG:-}" \
+    bash "$ROOT/runtime/bin/boss" "$@"
+}
+
 # run_lib_state <state-dir> <function...> -- the same library call against a
 # dedicated state root, so tests can control open_apply_count and lock_holders.
 run_lib_state() {
@@ -917,6 +987,13 @@ run_lib_state() {
 run_apply_lib() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+    HERDR_LIVE_PANES="${HERDR_LIVE_PANES:-}" \
+    HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
+    HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
+    HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
+    HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
+    BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-}" \
     bash -c '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-apply.sh"; shift; "$@"' \
     _ "$ROOT" "$@"
 }
@@ -3200,9 +3277,13 @@ check_eq "worktree review: base untouched" "$base_status_before" "$(git -C "$P_W
 git -C "$WT" add -A
 git -C "$WT" commit -qm "apply wt-change"
 REMOVE_FIN="$TMP/worktree-finish-remove.log"
+FIN_CLOSE="$TMP/worktree-finish-close.log"; : >"$FIN_CLOSE"
 out="$(HERDR_LIVE_PANES=pane-wt-change HERDR_WORKTREE_REMOVE_LOG="$REMOVE_FIN" \
+  HERDR_TAB_CLOSE_LOG="$FIN_CLOSE" \
+  HERDR_AGENTS_JSON="[{\"name\":\"review-wt-change\",\"pane_id\":\"p-rev-wt\",\"tab_id\":\"tab-rev-wt\",\"workspace_id\":\"ws-wt-wt-change\",\"cwd\":\"$WT\"}]" \
   run_boss_state "$WTST" finish wt-change --project "$P_WT")"
 check_eq "worktree finish: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "worktree finish: closes review tab" "tab-rev-wt" "$(cat "$FIN_CLOSE")"
 check_contains "worktree finish: herdr removes by workspace" \
   "--workspace ws-wt-wt-change" "$(cat "$REMOVE_FIN" 2>/dev/null)"
 check_not_contains "worktree finish: no --cwd" "--cwd" "$(cat "$REMOVE_FIN" 2>/dev/null)"
@@ -4293,6 +4374,16 @@ done
 check_regular_file "installer boss: apply agent" "$IB/.config/opencode/agents/boss-apply.md"
 check_regular_file "installer boss: review agent" "$IB/.config/opencode/agents/boss-review.md"
 check_regular_file "installer boss: plan agent" "$IB/.config/opencode/agents/boss-plan.md"
+check_regular_file "installer boss: claude review settings" \
+  "$IB/.config/openspec-boss/claude-review.settings.json"
+check_contains "installer boss: review settings defaultMode" "dontAsk" \
+  "$(cat "$IB/.config/openspec-boss/claude-review.settings.json" 2>/dev/null)"
+check_contains "installer boss: review settings allow reviews" "Edit(reviews/**)" \
+  "$(cat "$IB/.config/openspec-boss/claude-review.settings.json" 2>/dev/null)"
+check_eq "installer boss: review settings mode" "dontAsk" \
+  "$(jq -r '.permissions.defaultMode' "$IB/.config/openspec-boss/claude-review.settings.json" 2>/dev/null)"
+check_eq "installer boss: review settings no broad edit" "0" \
+  "$(jq -r '[.permissions.allow[] | select(. == "Edit" or . == "Write")] | length' "$IB/.config/openspec-boss/claude-review.settings.json" 2>/dev/null)"
 check_contains "installer boss: review is read-only" "resource: \"reviews/**\"" \
   "$(cat "$IB/.config/opencode/agents/boss-review.md" 2>/dev/null)"
 check_contains "installer boss: model triangle" "Model triangle" \
@@ -4306,6 +4397,8 @@ check_contains "installer boss: promise rule" "Promise only what the code can de
 check_contains "installer vision: review questions" "For every new assertion, name the mutation" \
   "$(cat "$IB/.config/opencode/skills/vision/SKILL.md" 2>/dev/null)"
 check_contains "installer boss: plan rule" "## Planning a change" \
+  "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
+check_contains "installer boss: plan runner flag" "--runner <name>" \
   "$(cat "$IB/.config/opencode/skills/boss/SKILL.md" 2>/dev/null)"
 check_contains "installer boss: plan agent explore" "/opsx-explore" \
   "$(cat "$IB/.config/opencode/agents/boss-plan.md" 2>/dev/null)"
@@ -5634,7 +5727,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.6.2" "1.6.2" "$out"
+check_contains "runtime: --version names 1.7.0" "1.7.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -6138,15 +6231,288 @@ check_eq "job cancel: phase" "cancelled" "$(jq -r '.phase' "$JSF")"
 check_eq "job cancel: state kept" "1" "$([ -f "$JSF" ] && printf 1 || printf 0)"
 check_eq "job cancel: worktree kept" "1" "$([ -d "$JWT" ] && printf 1 || printf 0)"
 
-# Plan start: interactive, no worktree, plan selector and agent.
-out="$(OPENCODE_STUB_JOB_SLEEP=1 job_boss "$JSTATE" plan start "vision job" --project "$P_JOB" --json)"
-check_eq "job plan: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
-check_eq "job plan: selector" "openai/gpt-6.2-sol#max" "$(printf '%s' "$out" | jq -r '.selector')"
-check_eq "job plan: session" "ses_job_1" "$(printf '%s' "$out" | jq -r '.session_id')"
-check_contains "job plan: agent" "--agent boss-plan" "$(cat "$JLOG")"
-check_contains "job plan: explore command" "/opsx-explore" "$(cat "$JLOG")"
-check_contains "job plan: propose command" "/opsx-propose" "$(cat "$JLOG")"
-check_not_contains "job plan: no worktree" "--worktree" "$(cat "$JLOG")"
+# Role runners select a plan tab. No headless 'opencode run' and no subagent.
+P_ROLE="$TMP/project-role"
+make_git_project "$P_ROLE"
+for rc in role-a role-b role-c role-d; do
+  make_change "$P_ROLE" "$rc" '- [ ] 1.1 Code.'
+  plan_commit "$P_ROLE" "$rc" >/dev/null
+done
+TCONF="$TMP/tab-roles.toml"
+cat >"$TCONF" <<EOF
+default = "opencode"
+
+[projects]
+tab-test = "$P_ROLE"
+
+[roles]
+plan = "plan-gpt"
+apply = "apply-deepseek"
+review = "review-gpt"
+boss = "native-boss"
+
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+
+[runners.plan-gpt]
+kind = "opencode"
+model = "openai/gpt-6.2-sol"
+variant = "xhigh"
+agent = "boss-plan"
+
+[runners.plan-claude]
+kind = "claude"
+model = "opus"
+effort = "xhigh"
+permission_mode = "bypassPermissions"
+
+[runners.apply-deepseek]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-apply"
+
+[runners.review-gpt]
+kind = "opencode"
+model = "openai/gpt-6.2-sol"
+variant = "xhigh"
+agent = "boss-review"
+
+[runners.review-claude]
+kind = "claude"
+model = "claude-opus-5"
+effort = "xhigh"
+permission_mode = "dontAsk"
+
+[runners.native-boss]
+kind = "opencode"
+args = []
+EOF
+TCONF_NOROLE="$TMP/tab-roles-norole.toml"
+# A copy without [roles].apply, keeping the other role defaults.
+python3 - "$TCONF" "$TCONF_NOROLE" <<'PY'
+import sys
+src, dest = sys.argv[1:3]
+lines = open(src).read().splitlines(True)
+out, in_roles = [], False
+for line in lines:
+    if line.strip() == "[roles]":
+        in_roles = True
+        out.append(line)
+        continue
+    if in_roles and line.startswith("[") and line.strip() != "[roles]":
+        in_roles = False
+    if in_roles and line.startswith("apply = "):
+        continue
+    out.append(line)
+open(dest, "w").writelines(out)
+PY
+RSTATE_A="$TMP/role-state-a"; mkdir -p "$RSTATE_A"
+# Explicit --runner wins over the apply role default.
+out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_A" dispatch role-a --project "$P_ROLE" --runner opencode --worktree)"
+check_eq "roles: explicit --runner wins" "opencode" "$(printf '%s' "$out" | jq -r '.runner')"
+# The [roles.apply] default wins over the global default.
+RSTATE_B="$TMP/role-state-b"; mkdir -p "$RSTATE_B"
+out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_B" dispatch role-b --project "$P_ROLE" --worktree)"
+check_eq "roles: role default wins" "apply-deepseek" "$(printf '%s' "$out" | jq -r '.runner')"
+# Without [roles.apply] the global default is used.
+RSTATE_C="$TMP/role-state-c"; mkdir -p "$RSTATE_C"
+out="$(BOSS_CONFIG="$TCONF_NOROLE" run_boss_state "$RSTATE_C" dispatch role-c --project "$P_ROLE" --worktree)"
+check_eq "roles: global default fallback" "opencode" "$(printf '%s' "$out" | jq -r '.runner')"
+# A mission bullet wins over the role default.
+make_mission "$P_ROLE" role-mission '- role-d (runner: opencode)'
+RSTATE_M="$TMP/role-state-m"; mkdir -p "$RSTATE_M"
+out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_M" mission next role-mission --project "$P_ROLE" --skip-reconcile 2>&1)"
+check_contains "roles: mission bullet wins" '"runner": "opencode"' "$out"
+# An unknown role runner fails config validation before anything starts.
+TCONF_BAD="$TMP/tab-roles-bad.toml"
+sed 's/^apply = "apply-deepseek"/apply = "missing-runner"/' "$TCONF" >"$TCONF_BAD"
+err="$(BOSS_CONFIG="$TCONF_BAD" run_boss_fail_state "$RSTATE_A" dispatch role-a --project "$P_ROLE" 2>&1)"
+check_contains "roles: unknown runner rejected" "invalid_role_runner" "$err"
+
+# Engine adapters: argv shape and the per-engine command spelling.
+OPEN_RUNNER='{"name":"plan-gpt","kind":"opencode","model":"openai/gpt-6.2-sol","variant":"xhigh","agent":"boss-plan"}'
+CLAUDE_RUNNER='{"name":"plan-claude","kind":"claude","model":"opus","effort":"xhigh","permission_mode":"bypassPermissions","settings":"/tmp/settings.json"}'
+argv="$(run_lib engine_start_args plan "$OPEN_RUNNER")"
+check_eq "engine: opencode argv" "mini
+--model
+openai/gpt-6.2-sol#xhigh
+--agent
+boss-plan
+--prompt" "$argv"
+argv="$(run_lib engine_start_args plan "$CLAUDE_RUNNER")"
+check_eq "engine: claude argv" "--model
+opus
+--effort
+xhigh
+--permission-mode
+bypassPermissions
+--settings
+/tmp/settings.json" "$argv"
+check_eq "engine: opencode spelling" "/opsx-explore" "$(run_lib engine_command opencode explore)"
+check_eq "engine: claude spelling" "/opsx:explore" "$(run_lib engine_command claude explore)"
+err="$(run_lib engine_command codex explore 2>&1)"
+check_contains "engine: unknown spelling fails" "unknown_engine" "$err"
+err="$(run_lib engine_start_args plan '{"kind":"codex"}' 2>&1)"
+check_contains "engine: unknown adapter fails" "unknown_engine" "$err"
+err="$(run_lib engine_start_args review '{"kind":"claude","model":"opus","permission_mode":"bypassPermissions"}' 2>&1)"
+check_contains "engine: review refuses bypass" "review_permission_mode" "$err"
+long_name="$(run_lib review_agent_name "this-is-a-very-long-change-name-that-exceeds-herdr")"
+check_eq "roles: long review name fits Herdr" "1" \
+  "$([ "${#long_name}" -le 32 ] && printf 1 || printf 0)"
+long_name="$(run_lib plan_agent_name "this-is-a-very-long-plan-scope-that-exceeds-herdr")"
+check_eq "roles: long plan name fits Herdr" "1" \
+  "$([ "${#long_name}" -le 32 ] && printf 1 || printf 0)"
+
+# Plan start: own tab in the Explorer workspace, plan runner, no headless run.
+PTAB="$TMP/plan-tab.log"; PSTART="$TMP/plan-start.log"; PRUN="$TMP/plan-run.log"
+: >"$PTAB"; : >"$PSTART"; : >"$PRUN"
+out="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
+  HERDR_AGENT_START_LOG="$PSTART" OPENCODE_RUN_LOG="$PRUN" \
+  run_boss_state "$RSTATE_A" plan start "vision job" --project "$P_ROLE" --json)"
+check_eq "plan tab: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "plan tab: runner" "plan-gpt" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "plan tab: agent" "plan-vision-job" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "plan tab: workspace" "ws-1" "$(printf '%s' "$out" | jq -r '.workspace_id')"
+check_contains "plan tab: cwd is project" "--cwd $P_ROLE" "$(cat "$PTAB")"
+check_contains "plan tab: Explorer workspace" "--workspace ws-1" "$(cat "$PTAB")"
+check_contains "plan tab: opencode mini" "mini --model openai/gpt-6.2-sol#xhigh --agent boss-plan --prompt" "$(cat "$PSTART")"
+check_contains "plan tab: explore first" "/opsx-explore vision job" "$(cat "$PSTART")"
+check_contains "plan tab: propose after" "/opsx-propose vision job" "$(cat "$PSTART")"
+check_order "plan tab: explore before propose" "/opsx-explore" "/opsx-propose" "$(cat "$PSTART")"
+check_eq "plan tab: no opencode run" "" "$(cat "$PRUN")"
+check_not_contains "plan tab: no headless run" "run --format" "$(cat "$PSTART")"
+
+# A Claude planner uses the colon spelling and its adapter argv.
+: >"$PTAB"; : >"$PSTART"
+out="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" HERDR_AGENT_START_LOG="$PSTART" \
+  run_boss_state "$RSTATE_A" plan start "claude plan" --project "$P_ROLE" --runner plan-claude --json)"
+check_eq "plan claude: runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "plan claude: model" "--model opus --effort xhigh --permission-mode bypassPermissions" "$(cat "$PSTART")"
+check_contains "plan claude: explore" "/opsx:explore claude plan" "$(cat "$PSTART")"
+check_contains "plan claude: propose" "/opsx:propose claude plan" "$(cat "$PSTART")"
+check_order "plan claude: explore before propose" "/opsx:explore" "/opsx:propose" "$(cat "$PSTART")"
+
+# Outside Herdr nothing is created.
+: >"$PTAB"
+err="$(BOSS_CONFIG="$TCONF" HERDR_ENV=0 HERDR_TAB_CREATE_LOG="$PTAB" \
+  run_boss_noherdr plan start "no herdr" --project "$P_ROLE" --json 2>&1)"
+check_contains "plan tab: outside Herdr fails" "not_in_herdr" "$err"
+check_eq "plan tab: outside Herdr creates nothing" "" "$(cat "$PTAB")"
+help="$(BOSS_CONFIG="$TCONF" run_boss_fail_state "$RSTATE_A" plan start --help 2>&1)"
+check_contains "plan help: --runner" "--runner" "$help"
+plan_help_line="$(printf '%s\n' "$help" | grep 'boss plan start')"
+check_not_contains "plan help: no --selector" "--selector" "$plan_help_line"
+check_not_contains "plan help: no --agent" "--agent" "$plan_help_line"
+
+# Review start: own tab in the apply workspace, create and reuse, no job.
+RSTATE_R="$TMP/review-tab-state"; mkdir -p "$RSTATE_R"
+make_review_state "$RSTATE_R" "$P_ROLE" job-apply
+RTAB="$TMP/review-tab-create.log"; RSTART="$TMP/review-tab-start.log"
+RPROMPT="$TMP/review-tab-prompt.log"; RRUN="$TMP/review-tab-run.log"
+: >"$RTAB"; : >"$RSTART"; : >"$RPROMPT"; : >"$RRUN"
+out="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" HERDR_AGENT_START_LOG="$RSTART" \
+  HERDR_PROMPT_LOG="$RPROMPT" OPENCODE_RUN_LOG="$RRUN" \
+  run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --json)"
+check_eq "review tab: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review tab: runner" "review-gpt" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "review tab: agent" "review-job-apply" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "review tab: independent" "true" "$(printf '%s' "$out" | jq -r '.independent')"
+check_eq "review tab: review vendor" "openai" "$(printf '%s' "$out" | jq -r '.review_vendor')"
+check_eq "review tab: apply vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
+check_contains "review tab: workspace" "--workspace ws-1" "$(cat "$RTAB")"
+check_contains "review tab: cwd is apply root" "--cwd $P_ROLE" "$(cat "$RTAB")"
+check_contains "review tab: opencode mini review agent" \
+  "mini --model openai/gpt-6.2-sol#xhigh --agent boss-review --prompt" "$(cat "$RSTART")"
+check_contains "review tab: prompt names review file" "reviews/" "$(cat "$RSTART")"
+check_eq "review tab: no headless run" "" "$(cat "$RRUN")"
+check_eq "review tab: no job state" "0" \
+  "$( [ -d "$RSTATE_R/jobs" ] && find "$RSTATE_R/jobs" -type f | wc -l | tr -d ' ' || printf 0)"
+
+# A living review agent is prompted again instead of a second tab.
+: >"$RTAB"; : >"$RSTART"; : >"$RPROMPT"
+REV_AGENTS="[{\"name\":\"review-job-apply\",\"pane_id\":\"p-rev\",\"tab_id\":\"tab-rev\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\"}]"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=p-rev \
+  HERDR_TAB_CREATE_LOG="$RTAB" HERDR_AGENT_START_LOG="$RSTART" HERDR_PROMPT_LOG="$RPROMPT" \
+  run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --json)"
+check_eq "review reuse: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review reuse: pane" "p-rev" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_eq "review reuse: no new tab" "" "$(cat "$RTAB")"
+check_eq "review reuse: no new agent" "" "$(cat "$RSTART")"
+check_contains "review reuse: same session prompted" "review-job-apply" "$(cat "$RPROMPT")"
+
+# A same-vendor review is a gap, not an independent review.
+RSTATE_S="$TMP/review-same-state"; mkdir -p "$RSTATE_S"
+make_review_state "$RSTATE_S" "$P_ROLE" same-review
+TCONF_S="$TMP/tab-roles-same.toml"
+sed 's/^apply = "apply-deepseek"/apply = "review-gpt"/' "$TCONF" >"$TCONF_S"
+out="$(BOSS_CONFIG="$TCONF_S" run_boss_state "$RSTATE_S" review start same-review --project "$P_ROLE" --json)"
+check_eq "review same vendor: not independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
+check_eq "review same vendor: gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+
+# A Claude review passes the read-only settings file and the dontAsk mode.
+: >"$RSTART"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENT_START_LOG="$RSTART" \
+  run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json)"
+check_eq "review claude: runner" "review-claude" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "review claude: permission mode" "--permission-mode dontAsk" "$(cat "$RSTART")"
+check_contains "review claude: settings file" "--settings $TMP/claude-review.settings.json" "$(cat "$RSTART")"
+
+# Send prompt: a fast delivered turn is not sent twice; an undelivered one is
+# retried. The pane and the agent state decide, not the stall alone.
+SP_LOG="$TMP/send-prompt.log"; SP_STALL="$TMP/send-prompt.stalls"
+: >"$SP_LOG"; rm -f "$SP_STALL"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_PANE_READ_TEXT="Apply add-auth now" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "Apply add-auth now"
+check_eq "send prompt fast: delivered once" "1" "$(wc -l <"$SP_LOG" | tr -d ' ')"
+: >"$SP_LOG"; rm -f "$SP_STALL"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=working HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "Apply add-auth now"
+check_eq "send prompt working: delivered once" "1" "$(wc -l <"$SP_LOG" | tr -d ' ')"
+: >"$SP_LOG"; rm -f "$SP_STALL"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "Apply add-auth now"
+check_eq "send prompt undelivered: retried" "2" "$(wc -l <"$SP_LOG" | tr -d ' ')"
+
+# Finish closes the review tab beside the apply tab in a base-checkout run.
+FINST="$TMP/finish-review-state"; mkdir -p "$FINST/applies"
+jq -n --arg p "$P_ROLE" \
+  '{change:"finish-review",project:$p,workspace_id:"ws-1",
+    agent:"apply-finish-review",pane_id:"p-gone",tab_id:"t-apply-fin",
+    waiter_pid:null,commit_policy:"explorer",merge_state:"none",merged:false,
+    merge_test:"not_run"}' \
+  >"$FINST/applies/$(run_lib sha1_hex "$P_ROLE")-finish-review.json"
+FCLOSE="$TMP/finish-review-close.log"; : >"$FCLOSE"
+FIN_AGENTS="[{\"name\":\"review-finish-review\",\"pane_id\":\"p-rev-fin\",\"tab_id\":\"tab-rev-fin\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\"}]"
+out="$(HERDR_AGENTS_JSON="$FIN_AGENTS" HERDR_TAB_CLOSE_LOG="$FCLOSE" \
+  run_boss_state "$FINST" finish finish-review --project "$P_ROLE")"
+check_eq "finish review tab: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "finish review tab: apply tab closed" "t-apply-fin" "$(cat "$FCLOSE")"
+check_contains "finish review tab: review tab closed" "tab-rev-fin" "$(cat "$FCLOSE")"
+
+# boss session uses [roles.boss] by default and still refuses an ACP runner.
+SSTATE="$TMP/session-role-state"; mkdir -p "$SSTATE"
+out="$(BOSS_CONFIG="$TCONF" run_boss_state "$SSTATE" session --project "$P_ROLE")"
+check_eq "session roles: boss runner" "native-boss" "$(printf '%s' "$out" | jq -r '.runner')"
+TCONF_ACP="$TMP/tab-roles-acp-boss.toml"
+sed -e 's/^boss = "native-boss"/boss = "acp-boss"/' "$TCONF" >"$TCONF_ACP"
+cat >>"$TCONF_ACP" <<'EOF'
+
+[runners.acp-boss]
+start = "acp"
+command = "opencode"
+model = "openai/gpt-6.2-sol"
+mode = ""
+EOF
+err="$(BOSS_CONFIG="$TCONF_ACP" run_boss_fail_state "$SSTATE" session --project "$P_ROLE" 2>&1)"
+check_contains "session roles: ACP refused" "acp_session_unsupported" "$err"
 
 # An unavailable variant fails closed and leaves no running job.
 err="$(job_fail "$JSTATE" job start job-apply --role apply --project "$P_JOB" --selector openai/gpt-6.2-sol#nope 2>&1)"
@@ -6167,6 +6533,55 @@ JOB_P2=$!
 wait "$JOB_P1" "$JOB_P2"
 check_eq "job state: concurrent count" "2" "$(jq -r '.n' "$JCONC")"
 check_eq "job state: concurrent valid" "0" "$(jq -e . "$JCONC" >/dev/null 2>&1; echo $?)"
+
+# 80. The role runners, tab adapters and quota caveat are documented with the
+# exact snippet and the resolution order.
+readme="$(cat "$ROOT/README.md")"
+roles_snippet='[roles]
+plan = "plan-gpt"           # opencode mini, GPT-6.2 Sol #xhigh
+apply = "opencode-deepseek" # ACP, DeepSeek #max
+review = "review-gpt"       # opencode mini, boss-review
+boss = "opencode"           # native, cheap model for `boss session`'
+check_contains "roles doc: exact snippet" "$roles_snippet" "$readme"
+check_contains "roles doc: resolution order" \
+  "Resolution order is the explicit" "$readme"
+check_contains "roles doc: bullet before role" \
+  "\`--runner\`, a \`runner:\` bullet in the change or mission, the role default from" "$readme"
+check_contains "roles doc: global default last" \
+  "then the global \`default\`" "$readme"
+check_contains "roles doc: plan tab workspace" "plan-<scope>\` tab in the Explorer's workspace" "$readme"
+check_contains "roles doc: review workspace" "review-<change>\` in the apply or worktree workspace" "$readme"
+check_contains "roles doc: V2 ignores config" "shared daemon ignores \`OPENCODE_CONFIG*\`" "$readme"
+check_contains "roles doc: standalone" "only \`--standalone\` honours it" "$readme"
+check_contains "roles doc: spike mini" "\`opencode mini\` is an interactive Herdr agent" "$readme"
+check_contains "roles doc: opus quota" "weekly quota is exhausted" "$readme"
+check_contains "roles doc: quota no start" "starts nothing" "$readme"
+check_contains "roles doc: delivery check" "A delivered prompt is never sent twice" "$readme"
+# The snippet order is the documented resolution order: plan, apply, review, boss.
+roles_block="$(printf '%s' "$readme" | sed -n '/^\[roles\]$/,/^$/p')"
+check_order "roles doc: plan first" 'plan = "plan-gpt"' 'apply = "opencode-deepseek"' "$roles_block"
+check_order "roles doc: apply before review" 'apply = "opencode-deepseek"' 'review = "review-gpt"' "$roles_block"
+check_order "roles doc: review before boss" 'review = "review-gpt"' 'boss = "opencode"' "$roles_block"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "roles skill ($name): review tab" "boss review start <change>" "$doc"
+  check_contains "roles skill ($name): review role" "[roles.review]" "$doc"
+done
+boss_doc="$(cat "$ROOT/boss/SKILL.md")"
+check_contains "roles skill (boss): cheap explorer" 'cheap `[roles.boss]` runner' "$boss_doc"
+check_contains "roles skill (boss): plan tab" "plan tab" "$boss_doc"
+check_contains "roles skill (boss): own review tab" "independent review each get their own Herdr" "$boss_doc"
+check_contains "roles skill (boss): quota caveat" "weekly quota is exhausted" "$boss_doc"
+check_contains "roles skill (boss): plan tab workspace" "plan-<change>\` tab in the" "$boss_doc"
+check_contains "roles skill (boss): plan runner flag" "--runner <name>" "$boss_doc"
+design="$(cat "$ROOT/openspec/changes/boss-tab-roles/design.md")"
+check_contains "roles design: plan runner" 'plan = "plan-gpt"' "$design"
+check_contains "roles design: apply runner" 'apply = "opencode-deepseek"' "$design"
+check_contains "roles design: review runner" 'review = "review-gpt"' "$design"
+check_contains "roles design: boss runner" 'boss = "opencode"' "$design"
+check_contains "roles design: plan workspace" "Plan tabs go to the Explorer's workspace" "$design"
+check_contains "roles design: quota" "Claude weekly quota" "$design"
 
 # --------------------------------------------------------------- result ---
 

@@ -40,13 +40,14 @@ boss -- control session for OpenSpec apply cycles (see README.md)
 Usage:
   boss dispatch <change> [--project <name|path>] [--runner <name>] [--note <text>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]
   boss plan commit <change> [--project <name|path>]
-  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--selector <provider/model[#variant]>] [--agent <name>] [--json]
+  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
   boss job start <change> --role apply|review [--project <name|path>] [--prompt <text>] [--prompt-file <path>] [--selector <provider/model[#variant]>] [--agent <name>] [--boss-session <id>] [--review-file <path>]
   boss job status <change> [--role apply|review] [--project <name|path>] [--json]
   boss job collect <change> --role apply|review [--project <name|path>]
   boss job cancel <change> --role apply|review [--project <name|path>]
   boss status [<change>] [--project <name|path>] [--json]
   boss review <change> [--project <name|path>] [--json]
+  boss review start <change> [--project <name|path>] [--runner <name>] [--json]
   boss model list [--project <name|path>] [--json]
   boss model check <runner> [--project <name|path>] [--json]
   boss model trial <runner> [--project <name|path>] [--confirm-spend <amount>] [--json]
@@ -267,6 +268,34 @@ resolve_runner() {
   printf '%s\n' "$runner" | jq -c --arg n "$name" --arg c "$commit" --arg s "$start" \
     '. + {name: $n, commit: $c, start: $s}
      | (if $s == "acp" and ((.kind // "") == "") then .kind = "acp" else . end)'
+}
+
+# role_runner_name <role> [<explicit-name>] -- the runner name of a role:
+# explicit --runner first, then the role default from [roles], then the global
+# default. Prints an empty line when neither a role entry nor a default exists;
+# resolve_role_runner turns that into the error.
+role_runner_name() {
+  local role="$1" explicit="${2:-}" cfg name
+  cfg="$(config_json)" || exit 1
+  name="$explicit"
+  if [ -z "$name" ]; then
+    name="$(printf '%s' "$cfg" | jq -r --arg r "$role" '.roles[$r] // empty')"
+  fi
+  if [ -z "$name" ]; then
+    name="$(printf '%s' "$cfg" | jq -r '.default // empty')"
+  fi
+  printf '%s\n' "$name"
+}
+
+# resolve_role_runner <role> [<explicit-name>] -- resolve the runner JSON for a
+# role with the order explicit --runner, caller-provided bullet, [roles]
+# default, global default. The caller passes a change/mission bullet as the
+# second argument.
+resolve_role_runner() {
+  local role="$1" explicit="${2:-}" name
+  name="$(role_runner_name "$role" "$explicit")"
+  [ -n "$name" ] || die_json "no_default_runner" "no runner for role '$role' and no default runner configured in $BOSS_CONFIG"
+  resolve_runner "$name"
 }
 
 # runner_yield_of <runner-json> -- the yield instruction sent to the apply

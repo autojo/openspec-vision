@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # boss-review -- part of the boss runtime, sourced by bin/boss after boss-lib.sh.
 # Contains only function definitions; nothing runs when this file is sourced.
+# shellcheck disable=SC2034  # this file defines globals the other runtime files read.
 
 review_locate() {
   local change="$1" project_name="${2:-}" norm files f count want names
@@ -227,7 +228,170 @@ changed_files_of() {
   return 0
 }
 
+# find_review_agent <change> <review-root> <workspace> -- compact JSON
+# {pane_id,tab_id,workspace_id} of a living review-<change> agent in the apply's
+# workspace or tree, or empty. The calling pane is never reused.
+find_review_agent() {
+  local change="$1" root="$2" ws="$3" name agents
+  name="$(review_agent_name "$change")"
+  agents="$(herdr_json agent list)" || exit 1
+  printf '%s' "$agents" | jq -c \
+    --arg n "$name" --arg p "$root" --arg ps "$root/" --arg w "$ws" \
+    --arg self "${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}" '
+    [.agents[] | select(.name == $n)
+      | select(((.cwd // "") == $p) or (((.cwd // "") | startswith($ps)))
+               or ($w != "" and (.workspace_id // "") == $w))
+      | .pane_id as $pid
+      | select(($pid // "") != $self)
+      | {pane_id, tab_id, workspace_id}] | .[0] // empty'
+}
+
+# review_start_usage -- the 'boss review start' usage line.
+review_start_usage() {
+  cat >&2 <<'EOF'
+usage:
+  boss review start <change> [--project <name|path>] [--runner <name>] [--json]
+EOF
+}
+
+# cmd_review_start <change> [--project <name|path>] [--runner <name>] [--json]
+# -- open (or re-prompt) the independent review tab in the apply's workspace.
+# The tab is the review session: no job state and no boss job is created.
+cmd_review_start() {
+  local change="" project_name="" runner_name="" json_only=0 arg
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --project) project_name="${1:-}"; shift ;;
+      --runner) runner_name="${1:-}"; shift ;;
+      --json) json_only=1 ;;
+      -h|--help) review_start_usage; exit 2 ;;
+      --*) usage_error "unknown option: $arg" ;;
+      *) if [ -z "$change" ]; then change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
+    esac
+  done
+  [ -n "$change" ] || { review_start_usage; exit 2; }
+
+  if [ "${HERDR_ENV:-}" != "1" ]; then
+    die_json "not_in_herdr" "boss review start requires a Herdr pane (HERDR_ENV is not set); run it from the Explorer session"
+  fi
+  boss_use_caller ""
+  ensure_config
+
+  local line state_file project located_worktree
+  line="$(review_locate "$change" "$project_name")" || exit 1
+  IFS=$'\t' read -r project _ state_file located_worktree <<<"$line"
+
+  local review_root="$project" worktree="$located_worktree" workspace_id=""
+  if [ -n "$state_file" ] && [ -f "$state_file" ]; then
+    workspace_id="$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)"
+    [ -n "$worktree" ] || worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
+    if [ -n "$worktree" ]; then
+      review_root="$worktree"
+      workspace_id="$(jq -r '.worktree_workspace // empty' "$state_file" 2>/dev/null || true)"
+      [ -n "$workspace_id" ] || workspace_id="$(find_workspace_for_repo "$review_root")"
+    fi
+  fi
+  [ -d "$review_root" ] || die_json "worktree_missing" "the review root $review_root for '$change' is missing"
+  [ -n "$workspace_id" ] || workspace_id="$(ensure_workspace "$review_root" "$(basename "$review_root")")"
+
+  local apply_runner review_runner kind apply_name
+  apply_name=""
+  if [ -n "$state_file" ] && [ -f "$state_file" ]; then
+    apply_name="$(jq -r '.runner // empty' "$state_file" 2>/dev/null || true)"
+  fi
+  apply_runner="$(resolve_role_runner apply "$apply_name")" || exit 1
+  review_runner="$(resolve_role_runner review "$runner_name")" || exit 1
+  kind="$(printf '%s' "$review_runner" | jq -r '.kind // empty')"
+
+  local independence independent gap
+  independence="$(review_independence "$review_runner" "$apply_runner" "$(config_json)")"
+  independent="$(printf '%s' "$independence" | jq -c '.independent')"
+  gap="$(printf '%s' "$independence" | jq -c '.gap')"
+  if [ "$independent" = "false" ] && [ "$gap" = '"same_vendor"' ]; then
+    log "warning: review runner $(printf '%s' "$review_runner" | jq -r '.name') uses the same vendor as the apply; reporting a gap, not an independent review"
+  fi
+
+  local reviewed_sha review_json review_md
+  reviewed_sha="$(git -C "$review_root" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$reviewed_sha" ] || reviewed_sha="unknown"
+  review_json="reviews/${reviewed_sha}-independent.json"
+  review_md="reviews/${reviewed_sha}-independent.md"
+  local prompt
+  prompt="$(review_prompt_for "$change" "$review_root" "$review_root/$review_json" "$review_root/$review_md")"
+
+  local agent_name existing pane_id tab_id status
+  agent_name="$(review_agent_name "$change")"
+  existing="$(find_review_agent "$change" "$review_root" "$workspace_id")"
+  if [ -n "$existing" ] && [ "$existing" != "null" ]; then
+    pane_id="$(printf '%s' "$existing" | jq -r '.pane_id // empty')"
+    tab_id="$(printf '%s' "$existing" | jq -r '.tab_id // empty')"
+    workspace_id="$(printf '%s' "$existing" | jq -r '.workspace_id // empty')"
+    send_prompt "$agent_name" "$prompt"
+    status="reused"
+    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=reused"
+  else
+    local -a agent_args=()
+    while IFS= read -r a; do agent_args+=("$a"); done < <(engine_start_args review "$review_runner")
+    agent_args+=("$prompt")
+    [ "${#agent_args[@]}" -gt 0 ] || die_json "unknown_engine" "the review runner '$(printf '%s' "$review_runner" | jq -r '.name')' produced no start command"
+
+    local -a env_args=()
+    while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$review_runner")
+
+    local created
+    if [ "${#env_args[@]}" -gt 0 ]; then
+      created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$review_root" --label "review-$(normalize_name "$change")" --no-focus "${env_args[@]}")" || exit 1
+    else
+      created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$review_root" --label "review-$(normalize_name "$change")" --no-focus)" || exit 1
+    fi
+    pane_id="$(printf '%s' "$created" | jq -r '.root_pane.pane_id // empty')"
+    tab_id="$(printf '%s' "$created" | jq -r '.tab.tab_id // .root_pane.tab_id // empty')"
+    [ -n "$pane_id" ] && [ -n "$tab_id" ] || die_json "tab_create_failed" "herdr tab create returned no pane/tab for the review in $review_root"
+    BOSS_FAILED_TAB="$tab_id"
+    BOSS_FAILED_PANE="$pane_id"
+
+    start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
+    await_runner_ready "$agent_name" "$pane_id" "$review_runner"
+    BOSS_FAILED_TAB=""
+    status="started"
+    log "review: change=$change project=$project runner=$(printf '%s' "$review_runner" | jq -r '.name') agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
+  fi
+
+  if [ "$json_only" -eq 1 ]; then
+    printf '%s\n' "$(jq -n --arg change "$change" --arg project "$project" \
+      --arg worktree "$worktree" --arg review_root "$review_root" \
+      --arg runner "$(printf '%s' "$review_runner" | jq -r '.name')" \
+      --arg engine "$kind" --arg agent "$agent_name" \
+      --arg pane_id "$pane_id" --arg tab_id "$tab_id" --arg workspace_id "$workspace_id" \
+      --arg status "$status" --arg reviewed "$reviewed_sha" \
+      --arg review_json "$review_json" --arg review_md "$review_md" \
+      --argjson independent "$independent" --argjson gap "$gap" \
+      --argjson vendors "$independence" \
+      '{change: $change, project: $project, status: $status,
+        runner: $runner, engine: (if $engine == "" then null else $engine end),
+        agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id,
+        worktree: (if $worktree == "" then null else $worktree end),
+        review_root: $review_root, reviewed_sha: $reviewed,
+        review_file: $review_json, review_md: $review_md,
+        independent: $independent, gap: $gap,
+        review_vendor: $vendors.review_vendor, apply_vendor: $vendors.apply_vendor}')"
+  else
+    printf 'review tab for %s: agent %s (runner %s, tab %s, status %s)\n' \
+      "$change" "$agent_name" "$(printf '%s' "$review_runner" | jq -r '.name')" "$tab_id" "$status"
+    [ "$independent" = "false" ] && printf 'warning: %s review (review vendor %s, apply vendor %s)\n' \
+      "$(printf '%s' "$independence" | jq -r '.gap // "unknown"')" \
+      "$(printf '%s' "$independence" | jq -r '.review_vendor // "unknown"')" \
+      "$(printf '%s' "$independence" | jq -r '.apply_vendor // "unknown"')"
+  fi
+}
+
 cmd_review() {
+  if [ "${1:-}" = "start" ]; then
+    shift
+    cmd_review_start "$@"
+    return 0
+  fi
   # Read-only and herd-free: review must work in the boss session and outside
   # Herdr alike, so it does not claim the boss agent identity.
   ensure_config

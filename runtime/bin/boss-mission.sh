@@ -450,7 +450,7 @@ cmd_mission_status() {
   ensure_config
   local project file default_runner max_parallel running slots_free
   project="$(resolve_project "$project_name")" || exit 1
-  default_runner="$(config_json | jq -r '.default // empty')"
+  default_runner="$(role_runner_name apply)"
   max_parallel="$(mission_max_parallel)" || exit 1
   running="$(open_apply_count)"
   slots_free=$(( max_parallel - running ))
@@ -715,7 +715,7 @@ cmd_mission_next() {
   target_spec="$(printf '%s' "$specs_json" | jq -c --arg n "$target" \
     'map(select(.name == $n))[0] // {name: $n, runner: "", touches: [], declared: false}')"
   target_runner="$(printf '%s' "$target_spec" | jq -r '.runner // empty')"
-  runner="$(resolve_runner "$target_runner")" || exit 1
+  runner="$(resolve_role_runner apply "$target_runner")" || exit 1
 
   # Reconcile gate: after a mission boundary (finish/park), the target change
   # needs a fresh reconcile_done marker. A dry run reports the same state but

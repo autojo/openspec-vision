@@ -303,7 +303,7 @@ cmd_retrigger() {
     runner_yield="$(jq -r '.yield' "$state_file")"
   else
     # State files from before the yield field: derive it from the runner config.
-    runner_yield="$(runner_yield_of "$(resolve_runner "$(jq -r '.runner // empty' "$state_file")")")"
+    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$(jq -r '.runner // empty' "$state_file")")")"
   fi
   if jq -e 'has("lessons")' "$state_file" >/dev/null 2>&1; then
     # The dispatch froze the block in the state; resend exactly that.
@@ -371,7 +371,7 @@ cmd_retrigger() {
     # No supervisor: an explicit retrigger starts a new session (never a silent
     # fallback). A recorded worktree is reused so the work stays isolated.
     retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-    retrigger_runner="$(resolve_runner "$retrigger_runner")" || exit 1
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_runner")" || exit 1
     log "retrigger: ACP supervisor for $change is gone; starting a new session"
     if [ -n "$retrigger_worktree" ]; then
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
@@ -388,7 +388,7 @@ cmd_retrigger() {
       [ -d "$retrigger_worktree" ] \
         || die_json "worktree_missing" "the recorded worktree $retrigger_worktree for '$change' is missing; do not fall back to the base checkout"
       retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-      retrigger_runner="$(resolve_runner "$retrigger_runner")" || exit 1
+      retrigger_runner="$(resolve_role_runner apply "$retrigger_runner")" || exit 1
       log "retrigger: agent $agent is gone; starting a new agent in $retrigger_worktree"
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
       return 0
@@ -451,9 +451,13 @@ finish_record_test() {
 # as the fallback for a workspace that cannot be resolved.
 finish_close_apply_tabs() {
   local project="$1" state_file="$2" worktree="$3" change="$4" ws="$5" tab="$6"
-  local base_ws closed
+  local base_ws closed review_closed
   base_ws="$(herdr_workspace_for_path "$project")"
   [ -n "$base_ws" ] || base_ws="$(jq -r '.boss_workspace // empty' "$state_file" 2>/dev/null || true)"
+  review_closed="$(herdr_close_review_tab "$change" "$ws")"
+  if [ -n "$review_closed" ]; then
+    log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
+  fi
   closed="$(herdr_close_apply_tabs "$worktree" "$change" "$ws" "$base_ws" "$tab")"
   if [ -n "$tab" ] && [ "$tab" != "null" ] \
      && ! printf '%s\n' "$closed" | grep -Fxq "$tab"; then
@@ -801,6 +805,11 @@ cmd_finish() {
       log "finish: tab $tab_id already gone"
     fi
   fi
+  local review_closed
+  review_closed="$(herdr_close_review_tab "$change" "$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)")"
+  if [ -n "$review_closed" ]; then
+    log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
+  fi
   kill_waiter "$waiter_pid"
 
   # The base-checkout path has no merge step, but it runs the same test gate so
@@ -1096,7 +1105,7 @@ cmd_resume() {
       # resume is the same explicit fresh start as a resume without an apply.
       local runner want_worktree=0
       [ -n "$resume_worktree" ] && want_worktree=1
-      runner="$(resolve_runner "$state_runner")" || exit 1
+      runner="$(resolve_role_runner apply "$state_runner")" || exit 1
       dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
       return 0
     fi
@@ -1144,7 +1153,7 @@ cmd_resume() {
   # the configured default. A removed/renamed runner is an explicit error.
   local runner want_worktree=0
   [ -n "$resume_worktree" ] && want_worktree=1
-  runner="$(resolve_runner "$state_runner")" || exit 1
+  runner="$(resolve_role_runner apply "$state_runner")" || exit 1
   dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
 }
 

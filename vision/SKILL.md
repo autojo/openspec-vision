@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.6.2"
+  version: "1.7.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -820,10 +820,11 @@ gates and validation. All boss command spellings, gates and rules are unchanged.
 
 > **Step 2 (Clarify) is for execution details.** Design questions and the
 > assumptions the plan rests on belong to the planning step that produced the
-> change: the vision plan phase, or for the boss skill the `boss-plan` subagent.
-> They are never thought through in the Explorer's own seat. In a planned run
-> the charter settles them before the run; in a run-only run the plan subagent
-> settles them before the artifacts are written. Step 2 asks only the remaining
+> change: the vision plan phase, or for the boss skill the plan tab running the
+> `boss-plan` profile. They are never thought through in the Explorer's own
+> seat. In a planned run the charter settles them before the run; in a run-only
+> run the plan tab settles them, each with a recommendation, before the
+> artifacts are written. Step 2 asks only the remaining
 > execution questions once before the dispatch. During a run the autonomy
 > policy below applies and the skill never waits for the human.
 
@@ -853,21 +854,22 @@ apply in the same workspace with `executer_busy`.
    server, so never "fix" permissions by setting `OPENCODE_CONFIG_CONTENT` in
    a tab. Require `herdr integration status` to report `opencode: current`
    (integration v13 or newer).
-   A larger change is explored before it is proposed. In the boss skill, the
-   plan dispatch prompt MUST BEGIN with the slash command:
+   A larger change is explored before it is proposed. In the boss skill,
    `boss plan start <change> --project <p> --prompt "/opsx-explore <the
-   question> ... then write the artifacts"`. A prose instruction to "run the
-   openspec-explore skill first" is not enough; hand the question over instead
-   of thinking it through here. The vision plan phase explores in P2 itself and
-   does not dispatch this prompt.
+   question> ... then write the artifacts"` opens a `plan-<change>` tab in the
+   Explorer's workspace with the plan runner; the prompt MUST BEGIN with the
+   engine's explore command. A prose instruction to "run the openspec-explore
+   skill first" is not enough; hand the question over instead of thinking it
+   through here. The vision plan phase explores in P2 itself and does not
+   dispatch this prompt.
 2. **Clarify** – before the first `boss dispatch` of a new change, or of one
    whose plan is already complete and whose execution details changed: ask the
    human the open execution questions – permissions, environment, data, which
    real case to use – and wait for the answers. Design questions and the
    assumptions the plan rests on (thresholds, markups, scope, which data
    counts, alternatives discarded) belong to the planning step that produced
-   the change: the vision plan phase, or for the boss skill the `boss-plan`
-   subagent, never the Explorer's own seat. Ask with the tool's question
+   the change: the vision plan phase, or for the boss skill the plan tab
+   running the `boss-plan` profile, never the Explorer's own seat. Ask with the tool's question
    mechanism and dispatch only after an explicit approval in a separate message
    from the human. A pure error fix with no open choice (an off-by-one with one
    obvious solution) needs no question – say in one sentence why nothing is
@@ -1042,9 +1044,10 @@ plan and a review by the same vendor are a gap, not an independent review.
 #### Independent review before deploy
 
 After the Explorer's review passes and the work is committed, and before
-`boss finish` or any deploy to dev or production, run one independent review as
-a subagent on a model of another vendor - the `[model_roles] second_review`
-runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply. It reads the
+`boss finish` or any deploy to dev or production, run one independent review in
+its own Herdr tab with `boss review start <change>` on a model of another
+vendor - the `[roles.review]` runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply.
+The tab reuses a living `review-<change>` agent for the fix round. It reads the
 committed diff, the change's proposal/specs/design/tasks, the tests and the
 project's `AGENTS.md`, judges arithmetic, spec coverage, user-visible wording
 and whether each test could fail, and writes `reviews/<sha>-independent.md`,

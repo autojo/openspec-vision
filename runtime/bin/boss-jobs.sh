@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # this file defines globals the other runtime files read.
 # boss-jobs.sh -- independent OpenCode jobs for the boss.
 #
 # A job is a real OpenCode session started with `opencode run`, pinned to a
@@ -18,7 +19,14 @@ usage:
   boss job status <change> [--role apply|review] [--project <name|path>] [--json]
   boss job collect <change> --role apply|review [--project <name|path>]
   boss job cancel <change> --role apply|review [--project <name|path>]
-  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--selector <provider/model[#variant]>] [--agent <name>] [--json]
+  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
+EOF
+}
+
+plan_usage() {
+  cat >&2 <<'EOF'
+usage:
+  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
 EOF
 }
 
@@ -551,82 +559,78 @@ cmd_job_cancel() {
 # -------------------------------------------------------------------- plan ---
 
 cmd_plan_start() {
-  local scope="" project_name="" prompt="" selector="" agent="" json_only=0 arg
+  local scope="" project_name="" prompt="" runner_name="" json_only=0 arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --prompt) prompt="${1:-}"; shift ;;
-      --selector) selector="${1:-}"; shift ;;
-      --agent) agent="${1:-}"; shift ;;
+      --runner) runner_name="${1:-}"; shift ;;
       --json) json_only=1 ;;
-      -h|--help) job_usage; exit 2 ;;
+      -h|--help) plan_usage; exit 2 ;;
       --*) usage_error "unknown option: $arg" ;;
       *) if [ -z "$scope" ]; then scope="$arg"; else scope="$scope $arg"; fi ;;
     esac
   done
-  [ -n "$scope" ] || { job_usage; exit 2; }
-  local project role_cfg role_selector role_agent
-  project="$(resolve_project "$project_name")" || exit 1
-  role_cfg="$(job_role_config plan)"
-  role_selector="$(printf '%s' "$role_cfg" | cut -f1)"
-  role_agent="$(printf '%s' "$role_cfg" | cut -f2)"
-  [ -n "$selector" ] || selector="$role_selector"
-  [ -n "$agent" ] || agent="$role_agent"
-  job_selector_valid "$selector" \
-    || die_json "job_selector_invalid" "invalid model selector '$selector'; expected provider/model[#variant]"
-  command -v opencode >/dev/null 2>&1 || die_json "opencode_missing" "the opencode command is not on PATH"
-  if [ -z "$prompt" ]; then
-    prompt="/opsx-explore $scope
-Explore the change and settle the open questions with the operator, each with a recommendation.
-Then run /opsx-propose $scope and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete."
-  else
-    case "$prompt" in
-      /opsx-explore*) ;;
-      *) prompt="/opsx-explore $scope
-$prompt" ;;
-    esac
-    case "$prompt" in
-      *"/opsx-propose"*) ;;
-      *) prompt="$prompt
-Then run /opsx-propose $scope and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete." ;;
-    esac
-  fi
+  [ -n "$scope" ] || { plan_usage; exit 2; }
 
-  mkdir -p "$BOSS_LOGS_DIR" || die_json "state_write" "cannot create $BOSS_LOGS_DIR"
-  local log err rcfile title
-  log="$BOSS_LOGS_DIR/plan-$(sha1_hex "$project:$scope")-$(date +%s).jsonl"
-  err="$log.err"; rcfile="$log.rc"
-  title="boss plan $scope"
-  : >"$log"; : >"$err"; rm -f "$rcfile"
-  local -a oargs=(run --format json --title "$title" --model "$selector")
-  [ -n "$agent" ] && oargs+=(--agent "$agent")
-  oargs+=("$prompt")
-  if command -v nohup >/dev/null 2>&1; then
-    ( cd "$project" && nohup opencode "${oargs[@]}" >"$log" 2>"$err"; printf '%s\n' "$?" >"$rcfile" ) &
-  else
-    ( cd "$project" && opencode "${oargs[@]}" >"$log" 2>"$err"; printf '%s\n' "$?" >"$rcfile" ) &
+  # A plan tab must sit in the calling Explorer's workspace. Resolve the
+  # verified caller before anything is created, so a stale environment never
+  # starts a plan in the wrong workspace.
+  if [ "${HERDR_ENV:-}" != "1" ]; then
+    die_json "not_in_herdr" "boss plan start requires a Herdr pane (HERDR_ENV is not set); run it from the Explorer session"
   fi
-  local pid=$!
-  local deadline session
-  deadline=$(( $(now_ms) + BOSS_JOB_START_TIMEOUT_S * 1000 ))
-  while :; do
-    session="$(sed -n 's/.*"sessionID":"\([^"]*\)".*/\1/p' "$log" 2>/dev/null | head -n 1)"
-    [ -n "$session" ] && break
-    if ! kill -0 "$pid" 2>/dev/null; then
-      die_json "plan_start_failed" "opencode did not report a planning session id; see $log"
-    fi
-    [ "$(now_ms)" -lt "$deadline" ] || die_json "plan_start_timeout" "opencode did not report a planning session id within ${BOSS_JOB_START_TIMEOUT_S}s"
-    sleep 0.2
-  done
+  boss_use_caller ""
+  ensure_config
+
+  local project runner kind workspace_id agent_name tab_label
+  project="$(resolve_project "$project_name")" || exit 1
+  runner="$(resolve_role_runner plan "$runner_name")" || exit 1
+  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  workspace_id="${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
+  [ -n "$workspace_id" ] || die_json "not_in_herdr" "cannot determine the Explorer workspace for the plan tab"
+  agent_name="$(plan_agent_name "$scope")"
+  tab_label="plan-$(normalize_name "$scope")"
+
+  prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")"
+
+  local -a agent_args=()
+  while IFS= read -r a; do agent_args+=("$a"); done < <(engine_start_args plan "$runner")
+  agent_args+=("$prompt")
+  [ "${#agent_args[@]}" -gt 0 ] || die_json "unknown_engine" "the plan runner '$(printf '%s' "$runner" | jq -r '.name')' produced no start command"
+
+  local -a env_args=()
+  while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$runner")
+
+  local created pane_id tab_id
+  if [ "${#env_args[@]}" -gt 0 ]; then
+    created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$project" --label "$tab_label" --no-focus "${env_args[@]}")" || exit 1
+  else
+    created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$project" --label "$tab_label" --no-focus)" || exit 1
+  fi
+  pane_id="$(printf '%s' "$created" | jq -r '.root_pane.pane_id // empty')"
+  tab_id="$(printf '%s' "$created" | jq -r '.tab.tab_id // .root_pane.tab_id // empty')"
+  [ -n "$pane_id" ] && [ -n "$tab_id" ] || die_json "tab_create_failed" "herdr tab create returned no pane/tab for the plan in $project"
+  BOSS_FAILED_TAB="$tab_id"
+  BOSS_FAILED_PANE="$pane_id"
+
+  start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
+  await_runner_ready "$agent_name" "$pane_id" "$runner"
+  BOSS_FAILED_TAB=""
+
+  log "plan: scope=$scope project=$project runner=$(printf '%s' "$runner" | jq -r '.name') agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
+
   if [ "$json_only" -eq 1 ]; then
     printf '%s\n' "$(jq -n --arg scope "$scope" --arg project "$project" \
-      --arg selector "$selector" --arg session "$session" \
-      '{scope:$scope, project:$project, status:"started", selector:$selector,
-        session_id:$session, attach:("opencode --session " + $session),
-        log:null}')"
+      --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
+      --arg agent "$agent_name" --arg pane_id "$pane_id" --arg tab_id "$tab_id" \
+      --arg workspace_id "$workspace_id" --arg status "started" \
+      '{scope: $scope, project: $project, status: $status, runner: $runner,
+        engine: (if $kind == "" then null else $kind end), agent: $agent,
+        pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id}')"
   else
-    printf 'plan session for %s started: %s\nattach: opencode --session %s\n' "$scope" "$session" "$session"
+    printf 'plan tab for %s started: agent %s (runner %s, tab %s)\n' \
+      "$scope" "$agent_name" "$(printf '%s' "$runner" | jq -r '.name')" "$tab_id"
   fi
 }
 

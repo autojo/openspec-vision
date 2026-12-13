@@ -4,22 +4,24 @@ description: Runs one existing OpenSpec change or a small ad-hoc batch from a ce
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.6.2"
+  version: "1.7.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
 # Boss – run one change or a small batch
 
 This skill is the run-only entry point: it drives one existing OpenSpec change,
-or a small ad-hoc batch of changes, from a central Explorer session. It has no
-PLAN phase of its own: a larger change is explored and proposed in the plan
-subagent (see Planning a change); a small, fully specified change goes straight
-to the artifacts.
+or a small ad-hoc batch of changes, from a central Explorer session. The
+Explorer runs on the cheap `[roles.boss]` runner and neither plans nor reviews
+in its own seat: planning and the independent review each get their own Herdr
+tab. It has no PLAN phase of its own: a larger change is explored and proposed
+in the plan tab (see Planning a change); a small, fully specified change goes
+straight to the artifacts.
 
 - A small, fully specified change's missing artifacts are created directly with
   `openspec instructions` and checked with `openspec validate --strict`; no
   planning interview, vision or feature map is involved. A larger change is
-  handed to the plan subagent first.
+  handed to the plan tab first.
 - A change inside a mission is selected with `boss mission next`, with the same
   gates and reconcile rule described below.
 - A large project – roughly 20-50 changes, a vision, feature map, milestone
@@ -30,13 +32,15 @@ to the artifacts.
 ## Planning a change
 
 A larger change is explored before it is proposed, and both happen in the plan
-subagent, not in the Explorer seat. Start it with
+tab, not in the Explorer seat. Start it with
 `boss plan start <change> --project <p> --prompt "/opsx-explore <the question>
-... then write the artifacts"`. The prompt MUST BEGIN with the `/opsx-explore`
-slash command; a prose instruction to "run the openspec-explore skill first" is
-not enough. The `boss-plan` agent runs that slash command first, settles the
-questions with the operator (each with a recommendation), and only then writes
-the change with `/opsx-propose <change>` (proposal, design, specs and tasks).
+... then write the artifacts"`, which creates a `plan-<change>` tab in the
+Explorer's workspace with the `[roles.plan]` runner and sends the prompt. The
+prompt MUST BEGIN with the `/opsx-explore` slash command; a prose instruction to
+"run the openspec-explore skill first" is not enough. The `boss-plan` profile
+runs that slash command first, settles the questions with the operator, each with a recommendation, and only then writes the change with `/opsx-propose
+<change>` (proposal, design, specs and tasks). Add `--runner <name>` to
+override `[roles.plan]` for one plan.
 
 Exploration never happens in the Explorer's own seat: hand the questions over
 instead of thinking them through here and then asking for a proposal.
@@ -486,10 +490,11 @@ gates and validation. All boss command spellings, gates and rules are unchanged.
 
 > **Step 2 (Clarify) is for execution details.** Design questions and the
 > assumptions the plan rests on belong to the planning step that produced the
-> change: the vision plan phase, or for the boss skill the `boss-plan` subagent.
-> They are never thought through in the Explorer's own seat. In a planned run
-> the charter settles them before the run; in a run-only run the plan subagent
-> settles them before the artifacts are written. Step 2 asks only the remaining
+> change: the vision plan phase, or for the boss skill the plan tab running the
+> `boss-plan` profile. They are never thought through in the Explorer's own
+> seat. In a planned run the charter settles them before the run; in a run-only
+> run the plan tab settles them, each with a recommendation, before the
+> artifacts are written. Step 2 asks only the remaining
 > execution questions once before the dispatch. During a run the autonomy
 > policy below applies and the skill never waits for the human.
 
@@ -519,21 +524,22 @@ apply in the same workspace with `executer_busy`.
    server, so never "fix" permissions by setting `OPENCODE_CONFIG_CONTENT` in
    a tab. Require `herdr integration status` to report `opencode: current`
    (integration v13 or newer).
-   A larger change is explored before it is proposed. In the boss skill, the
-   plan dispatch prompt MUST BEGIN with the slash command:
+   A larger change is explored before it is proposed. In the boss skill,
    `boss plan start <change> --project <p> --prompt "/opsx-explore <the
-   question> ... then write the artifacts"`. A prose instruction to "run the
-   openspec-explore skill first" is not enough; hand the question over instead
-   of thinking it through here. The vision plan phase explores in P2 itself and
-   does not dispatch this prompt.
+   question> ... then write the artifacts"` opens a `plan-<change>` tab in the
+   Explorer's workspace with the plan runner; the prompt MUST BEGIN with the
+   engine's explore command. A prose instruction to "run the openspec-explore
+   skill first" is not enough; hand the question over instead of thinking it
+   through here. The vision plan phase explores in P2 itself and does not
+   dispatch this prompt.
 2. **Clarify** – before the first `boss dispatch` of a new change, or of one
    whose plan is already complete and whose execution details changed: ask the
    human the open execution questions – permissions, environment, data, which
    real case to use – and wait for the answers. Design questions and the
    assumptions the plan rests on (thresholds, markups, scope, which data
    counts, alternatives discarded) belong to the planning step that produced
-   the change: the vision plan phase, or for the boss skill the `boss-plan`
-   subagent, never the Explorer's own seat. Ask with the tool's question
+   the change: the vision plan phase, or for the boss skill the plan tab
+   running the `boss-plan` profile, never the Explorer's own seat. Ask with the tool's question
    mechanism and dispatch only after an explicit approval in a separate message
    from the human. A pure error fix with no open choice (an off-by-one with one
    obvious solution) needs no question – say in one sentence why nothing is
@@ -708,9 +714,10 @@ plan and a review by the same vendor are a gap, not an independent review.
 #### Independent review before deploy
 
 After the Explorer's review passes and the work is committed, and before
-`boss finish` or any deploy to dev or production, run one independent review as
-a subagent on a model of another vendor - the `[model_roles] second_review`
-runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply. It reads the
+`boss finish` or any deploy to dev or production, run one independent review in
+its own Herdr tab with `boss review start <change>` on a model of another
+vendor - the `[roles.review]` runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply.
+The tab reuses a living `review-<change>` agent for the fix round. It reads the
 committed diff, the change's proposal/specs/design/tasks, the tests and the
 project's `AGENTS.md`, judges arithmetic, spec coverage, user-visible wording
 and whether each test could fail, and writes `reviews/<sha>-independent.md`,
@@ -996,8 +1003,7 @@ During a run: **conservative, reversible, journaled, reported, no stop**.
 ## OpenCode jobs (additive)
 
 The runtime also exposes an OpenCode-only job path that does not use Herdr, ACP
-or a tab. It is additive; the Herdr path above remains in force until the
-OpenCode-only cutover.
+or a tab. It is additive and no longer used by this skill for plan or review.
 
 - `boss job start <change> --role apply|review` creates or reuses the change's
   `boss/<change>` worktree, starts an `opencode run` session with the role's
@@ -1010,15 +1016,22 @@ OpenCode-only cutover.
 - A review job must carry `verdict` (`clean`/`findings`) and `review_file`; a
   review without a verdict is rejected. The `boss-review` agent denies code
   edits and allows `reviews/**`; `boss-apply` applies and `boss-plan` plans.
-- One role per reviewer (`review`, `review-gpt`) keeps separate states, so
+- One job role per reviewer (`review`, `review-gpt`) keeps separate states, so
   Claude Opus 5 at xhigh and GPT-6.2 Sol at xhigh can review the same commit.
-- `boss plan start <scope>` starts an interactive planning session on the plan
-  selector without a worktree and prints its session id. Planning may write
-  `openspec/`, not code.
-- Configure the roles under `[jobs]`; `plan` and `review` may share a selector,
-  but the review vendor must differ from the apply vendor for an independent
-  review. The root `opencode.jsonc` model does not retain a `#variant`, so pin
-  it here or on the agent/session.
+- The tab roles use `[roles]`, not `[jobs]`: `plan`, `apply`, `review` and
+  `boss`, with the order explicit `--runner`, `runner:` bullet, role default,
+  global `default`. `boss plan start` creates a `plan-<scope>` tab in the
+  Explorer workspace and `boss review start <change>` creates or reuses
+  `review-<change>` in the apply workspace; neither starts `opencode run`.
+  A plan tab is not an executer, so it never blocks a dispatch.
+- Configure the job roles under `[jobs]`; `plan` and `review` may share a
+  selector, but the review vendor must differ from the apply vendor for an
+  independent review. The root `opencode.jsonc` model does not retain a
+  `#variant`, so pin it here or on the agent/session.
+
+Claude Opus runs on the Claude subscription. When its weekly quota is exhausted
+the runtime reports the failure and starts nothing; switch `[roles.plan]` or
+`[roles.review]` to the GPT runner instead of retrying the same quota.
 
 ## Guardrails
 

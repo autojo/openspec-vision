@@ -34,6 +34,9 @@ BOSS_AGENT_START_TIMEOUT_MS="${BOSS_AGENT_START_TIMEOUT_MS:-120000}"
 BOSS_AGENT_BUSY_RETRY_MS="${BOSS_AGENT_BUSY_RETRY_MS:-30000}"
 BOSS_AGENT_TUI_TIMEOUT_MS="${BOSS_AGENT_TUI_TIMEOUT_MS:-60000}"
 BOSS_AGENT_PROMPT_TIMEOUT_MS="${BOSS_AGENT_PROMPT_TIMEOUT_MS:-90000}"
+# Backoff between prompt retries, capped at 15 s. A test sets it to 0 so a
+# rejected prompt can be retried without waiting.
+BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-2}"
 BOSS_RUNNER_READY_TIMEOUT_MS="${BOSS_RUNNER_READY_TIMEOUT_MS:-90000}"
 # Whether BOSS_REVIEW_TEST_TIMEOUT_S was set explicitly. The default below must
 # not outrank a project's [tests.<project>].timeout_s; only a real environment
@@ -117,7 +120,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.6.2"
+BOSS_VERSION="1.7.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -422,6 +425,30 @@ apply_agent_name() {
   printf 'apply-%s-%s\n' "$head" "$hash"
 }
 
+# role_agent_name <role> <scope> -- herdr agent name for a role tab. The plain
+# "<role>-<scope>" is used when it fits; an over-long scope keeps the first
+# 19 characters and a short hash so two long names stay distinct.
+role_agent_name() {
+  local role="$1" norm full head hash max_head
+  norm="$(normalize_name "$2")"
+  full="$role-$norm"
+  if [ "${#full}" -le 32 ]; then
+    printf '%s\n' "$full"
+    return 0
+  fi
+  # role + '-' + head + '-' + 6 hash characters must fit Herdr's 32.
+  max_head=$((24 - ${#role}))
+  [ "$max_head" -gt 19 ] && max_head=19
+  head="$(printf '%s' "$norm" | cut -c1-"$max_head" | sed -e 's/[-_]*$//')"
+  hash="$(sha1_hex "$norm" | cut -c1-6)"
+  printf '%s-%s-%s\n' "$role" "$head" "$hash"
+}
+
+# plan_agent_name <scope> / review_agent_name <change> -- the tab agent names
+# the plan and review starts create. Both follow the same Herdr length rule.
+plan_agent_name() { role_agent_name plan "$1"; }
+review_agent_name() { role_agent_name review "$1"; }
+
 # worktree_path_for <base-project> <change> -- state-owned worktree path. Kept
 # outside the project tree on purpose: an in-tree path would match
 # find_workspace_for_repo and share the base workspace.
@@ -593,6 +620,40 @@ herdr_close_apply_tabs() {
   done <<<"$ids"
 }
 
+# herdr_close_review_tab <change> [<workspace-id>] -- close every tab that
+# belongs to the change's review agent: a living agent named review-<change>,
+# and tabs labelled that way in the given workspace. Prints each closed tab id,
+# one per line; never fails.
+herdr_close_review_tab() {
+  local change="$1" ws="${2:-}" name norm agents tabs ids id
+  name="$(review_agent_name "$change")"
+  norm="$(normalize_name "$change")"
+  agents="$(herdr agent list 2>/dev/null || true)"
+  [ -n "$agents" ] || agents='{}'
+  tabs="$(herdr tab list 2>/dev/null || true)"
+  [ -n "$tabs" ] || tabs='{}'
+  ids="$(jq -rn --argjson a "$agents" --argjson t "$tabs" \
+    --arg name "$name" --arg label "review-$norm" --arg ws "$ws" --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
+    (($a.result.agents // .agents // []) | map(select(type == "object"))) as $agents
+    | (($t.result.tabs // .tabs // []) | map(select(type == "object"))) as $tabs
+    | ( $agents
+        | map(select(.name == $name)
+              | select(.pane_id != $self)
+              | (.tab_id // ""))
+      ) + ( $tabs
+        | map(select(.label == $label)
+              | select($ws == "" or (.workspace_id // "") == $ws)
+              | (.tab_id // ""))
+      )
+    | map(select(length > 0)) | unique | .[]' 2>/dev/null || true)"
+  [ -n "$ids" ] || return 0
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    herdr tab close "$id" >/dev/null 2>&1 || true
+    printf '%s\n' "$id"
+  done <<<"$ids"
+}
+
 # worktree_cleanup_failed -- undo a half-created worktree dispatch. Removes the
 # tab when one was created, the worktree and the branch. Intentionally quiet and
 # idempotent; die_json calls it before printing the original error.
@@ -735,6 +796,190 @@ runner_mode_of() {
     *) jq -nc '{opencode_version: null, permission_mode: "inline"}' ;;
   esac
 }
+
+# --- Engine adapters for role tabs ---------------------------------------
+# A plan or review tab runs a full interactive agent, not a headless
+# 'opencode run'. The runner's engine selects both the start command and the
+# OpenSpec command spelling, so a new engine cannot silently inherit the wrong
+# spelling.
+
+# engine_command <kind> <command> -- the engine's real OpenSpec command, e.g.
+# '/opsx-explore' on OpenCode and '/opsx:explore' on Claude Code. An engine
+# without a mapping is an explicit error; guessing a spelling would send a
+# command the agent cannot resolve.
+engine_command() {
+  local kind="${1:-}" name="${2:-}"
+  [ -n "$name" ] || die_json "engine_command_missing" "engine_command needs a command name"
+  case "$kind" in
+    opencode) printf '/opsx-%s\n' "$name" ;;
+    claude|gemini) printf '/opsx:%s\n' "$name" ;;
+    *)
+      die_json "unknown_engine" "runner engine '${kind:-none}' has no OpenSpec command spelling; use opencode or claude" \
+        "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
+      ;;
+  esac
+}
+
+# claude_review_settings_path -- the installed read-only settings file a Claude
+# review runner passes with --settings. It sits next to boss.toml, so it is
+# installed once per machine and operator-owned configuration can still point
+# at another file.
+claude_review_settings_path() {
+  printf '%s/claude-review.settings.json\n' "$(dirname "$BOSS_CONFIG")"
+}
+
+# engine_start_args <role> <runner-json> -- the start argv of a role tab, one
+# argument per line, WITHOUT the prompt. The caller appends the prompt as one
+# final array element: an OpenCode runner then receives it after '--prompt',
+# a Claude runner as its positional argument. Keeping the prompt out of the
+# line protocol preserves its newlines as one argument.
+engine_start_args() {
+  local role="$1" runner="$2" kind model variant agent mode settings
+  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  variant="$(printf '%s' "$runner" | jq -r '.variant // empty')"
+  agent="$(printf '%s' "$runner" | jq -r '.agent // empty')"
+  case "$kind" in
+    opencode)
+      printf 'mini\n'
+      if [ -n "$model" ]; then
+        case "$model" in
+          *'#'*) ;;
+          *) [ -n "$variant" ] && model="$model#$variant" ;;
+        esac
+        printf -- '--model\n%s\n' "$model"
+      fi
+      # A plan or review without its role profile would start a full-access
+      # agent. Default to the installed profile; an explicit agent wins.
+      if [ -z "$agent" ]; then
+        case "$role" in
+          plan) agent="boss-plan" ;;
+          review) agent="boss-review" ;;
+        esac
+      fi
+      [ -n "$agent" ] && printf -- '--agent\n%s\n' "$agent"
+      printf -- '--prompt\n'
+      ;;
+    claude)
+      if [ -n "$model" ]; then
+        printf -- '--model\n%s\n' "$model"
+      fi
+      local effort
+      effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
+      [ -n "$effort" ] && printf -- '--effort\n%s\n' "$effort"
+      mode="$(printf '%s' "$runner" | jq -r '.permission_mode // empty')"
+      if [ "$role" = "review" ]; then
+        # A Claude review must stay read-only. An explicit non-dontAsk mode is
+        # refused rather than silently overriding the review policy.
+        if [ -z "$mode" ]; then
+          mode="dontAsk"
+        elif [ "$mode" != "dontAsk" ]; then
+          die_json "review_permission_mode" "a Claude review runner must use permission_mode = \"dontAsk\", got '$mode'" \
+            "$(jq -nc --arg m "$mode" '{permission_mode: $m}')"
+        fi
+      elif [ -z "$mode" ]; then
+        mode="bypassPermissions"
+      fi
+      printf -- '--permission-mode\n%s\n' "$mode"
+      settings="$(printf '%s' "$runner" | jq -r '.settings // empty')"
+      if [ -z "$settings" ] && [ "$role" = "review" ]; then
+        # Fail closed: a missing settings file makes the start fail instead of
+        # running an unrestricted review.
+        settings="$(claude_review_settings_path)"
+      fi
+      [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
+      ;;
+    *)
+      die_json "unknown_engine" "runner engine '${kind:-none}' has no tab adapter; use opencode or claude" \
+        "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
+      ;;
+  esac
+}
+
+# plan_prompt_for <kind> <scope> [<operator-prompt>] -- the planning prompt.
+# It always begins with the engine's explore command and names the propose
+# command only for the step after the exploration is complete.
+plan_prompt_for() {
+  local kind="$1" scope="$2" prompt="${3:-}" explore propose
+  explore="$(engine_command "$kind" explore)"
+  propose="$(engine_command "$kind" propose)"
+  if [ -z "$prompt" ]; then
+    printf '%s %s\n' "$explore" "$scope"
+    printf 'Explore the change and settle the open questions with the operator, each with a recommendation.\n'
+    printf 'Then run %s %s and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete.\n' "$propose" "$scope"
+    return 0
+  fi
+  case "$prompt" in
+    "$explore"*) ;;
+    *) prompt="$explore $scope
+$prompt" ;;
+  esac
+  case "$prompt" in
+    *"$propose"*) ;;
+    *) prompt="$prompt
+Then run $propose $scope and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete." ;;
+  esac
+  printf '%s\n' "$prompt"
+}
+
+# review_prompt_for <change> <review-root> <review-json> <review-md> -- the
+# independent-review prompt. It asks for the same two files on every round, so
+# a fix round writes next to the earlier review instead of replacing a finding
+# with prose.
+review_prompt_for() {
+  local change="$1" root="$2" review_json="$3" review_md="$4"
+  printf 'Independently review the committed OpenSpec change %s in %s.\n' "$change" "$root"
+  printf 'Read the proposal, specs, design, tasks, the committed diff, the tests and AGENTS.md. Do not edit code.\n'
+  printf 'Write %s as JSON {"verdict":"clean"|"findings","findings":[],"reviewed_sha":"<sha>"} and %s as Markdown starting with "# Independent review by <model> - not a verdict".\n' "$review_json" "$review_md"
+  printf 'End your turn after writing both files.\n'
+}
+
+# runner_vendor_of <runner-json> [<config-json>] -- the model vendor a review
+# independence check compares. The [models] entry's vendor/provider wins (an
+# alias such as 'opus' does not carry one in its name), then a provider/model
+# prefix, then the engine's vendor for a Claude runner. Unknown stays empty
+# and is reported as a gap instead of being called independent.
+runner_vendor_of() {
+  local runner="$1" cfg="${2:-}" model entry vendor kind
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  if [ -n "$model" ] && [ -n "$cfg" ]; then
+    entry="$(printf '%s' "$cfg" | jq -c --arg m "$model" '.models[$m] // null' 2>/dev/null || printf null)"
+    if [ -n "$entry" ] && [ "$entry" != "null" ]; then
+      vendor="$(printf '%s' "$entry" | jq -r '.vendor // .provider // empty')"
+      [ -n "$vendor" ] && { printf '%s\n' "$vendor"; return 0; }
+    fi
+  fi
+  case "$model" in
+    */*) printf '%s\n' "${model%%/*}"; return 0 ;;
+  esac
+  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  [ "$kind" = "claude" ] && { printf 'anthropic\n'; return 0; }
+  printf '\n'
+}
+
+# review_independence <review-runner-json> <apply-runner-json> <config-json> --
+# compact JSON {independent, gap, review_vendor, apply_vendor}. A same-vendor
+# pair is a gap, never an independent review.
+review_independence() {
+  local review="$1" apply="$2" cfg="$3" rv av independent="null" gap="null"
+  rv="$(runner_vendor_of "$review" "$cfg")"
+  av="$(runner_vendor_of "$apply" "$cfg")"
+  if [ -n "$rv" ] && [ -n "$av" ]; then
+    if [ "$rv" = "$av" ]; then
+      independent=false
+      gap='"same_vendor"'
+    else
+      independent=true
+    fi
+  else
+    gap='"unknown_vendor"'
+  fi
+  jq -nc --arg rv "$rv" --arg av "$av" --argjson i "$independent" --argjson g "$gap" \
+    '{independent: $i, gap: $g,
+      review_vendor: (if $rv == "" then null else $rv end),
+      apply_vendor: (if $av == "" then null else $av end)}'
+}
+
 
 # _opencode_in_dir <dir> <command...> -- run an opencode query in the target
 # project directory, or in the current directory when none is given. The
@@ -1985,6 +2230,11 @@ model_config_validate() {
       | .key as $role | .value as $n
       | if ($n | type) != "string" or (($c.runners // {}) | has($n) | not) then
           bad("invalid_model_role"; "model role \($role) names unknown runner \($n)")
+        else empty end )
+    , ( (.roles // {}) | to_entries[]
+      | .key as $role | .value as $n
+      | if ($n | type) != "string" or (($c.runners // {}) | has($n) | not) then
+          bad("invalid_role_runner"; "role \($role) names unknown runner \($n)")
         else empty end )
     , ( (.model_providers // {}) | to_entries[]
       | .key as $p | .value as $v

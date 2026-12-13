@@ -347,7 +347,7 @@ cmd_session() {
   done
 
   local runner project workspace_id agent_name kind start
-  runner="$(resolve_runner "$runner_name")" || exit 1
+  runner="$(resolve_role_runner boss "$runner_name")" || exit 1
   start="$(runner_start_of "$runner")"
   project="$(resolve_project "$project_name")" || exit 1
   workspace_id="$(ensure_workspace "$project" "$(basename "$project")")"
@@ -403,9 +403,10 @@ cmd_session() {
 
   printf '%s\n' "$(jq -n \
     --arg project "$project" --arg workspace_id "$workspace_id" --arg agent "$agent_name" \
+    --arg runner "$(printf '%s' "$runner" | jq -r '.name')" \
     --arg pane_id "$pane_id" --arg tab_id "$tab_id" --arg status "started" \
     --argjson mode "$mode_json" \
-    '{project: $project, workspace_id: $workspace_id, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, status: $status, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode}')"
+    '{project: $project, workspace_id: $workspace_id, agent: $agent, runner: $runner, pane_id: $pane_id, tab_id: $tab_id, status: $status, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode}')"
 }
 
 # ------------------------------------------------------ workspace mapping ---
@@ -614,14 +615,41 @@ await_runner_ready() {
   fi
 }
 
+# prompt_delivery_check <target> <text> -- 0 when a prompt that Herdr reported
+# as stalled was nevertheless delivered. The pane's visible output is checked
+# for the prompt's first line (or its first 48 characters), and a living agent
+# that left 'idle' counts as delivered even when the screen has already
+# scrolled past the input. A fast model may answer in under a second, so a
+# blind retry would send the same prompt twice.
+prompt_delivery_check() {
+  local target="$1" text="$2" first marker state pane visible
+  first="${text%%$'\n'*}"
+  marker="$first"
+  [ "${#marker}" -le 48 ] || marker="$(printf '%s' "$first" | cut -c1-48)"
+  local agent_json
+  agent_json="$(herdr agent get "$target" 2>/dev/null || true)"
+  state="$(printf '%s' "$agent_json" | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+  case "$state" in
+    ""|idle|no_agent) ;;
+    *) return 0 ;;
+  esac
+  pane="$(printf '%s' "$agent_json" | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+  [ -n "$pane" ] || pane="$target"
+  visible="$(herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
+  [ -n "$visible" ] || return 1
+  [ -n "$marker" ] && printf '%s' "$visible" | grep -Fq -- "$marker" && return 0
+  return 1
+}
+
 # send_prompt <agent> <text> -- deliver a prompt and verify it took effect:
 # herdr reports agent_prompt_stalled when the input did not lead to a working
 # agent (e.g. the TUI was still booting); retry with backoff until the budget
-# BOSS_AGENT_PROMPT_TIMEOUT_MS is used up.
+# BOSS_AGENT_PROMPT_TIMEOUT_MS is used up. A stalled response is checked
+# against the pane and the agent state first, so a fast turn is not sent twice.
 send_prompt() {
   local agent="$1" text="$2" out rc code deadline wait_s now
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
-  wait_s=2
+  wait_s="$BOSS_AGENT_PROMPT_RETRY_S"
   while :; do
     out="$(herdr agent prompt "$agent" "$text" --wait --until working --timeout 30000 2>&1)"
     rc=$?
@@ -631,10 +659,14 @@ send_prompt() {
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     case "$code" in
       agent_prompt_stalled|timeout)
+        if prompt_delivery_check "$agent" "$text"; then
+          log "prompt reported $code but the pane shows it was delivered; not resending"
+          return 0
+        fi
         now="$(now_ms)"
         [ "$now" -lt "$deadline" ] || break
         log "prompt did not take effect yet ($code); retrying in ${wait_s}s"
-        sleep "$wait_s"
+        [ "$wait_s" -gt 0 ] && sleep "$wait_s"
         wait_s=$(( wait_s * 2 ))
         [ "$wait_s" -gt 15 ] && wait_s=15
         ;;
@@ -846,7 +878,7 @@ cmd_dispatch() {
   ensure_config
 
   local runner project wt_mode want_worktree max_parallel touches_json='[]' declared=false
-  runner="$(resolve_runner "$runner_name")" || exit 1
+  runner="$(resolve_role_runner apply "$runner_name")" || exit 1
   project="$(resolve_project "$project_name")" || exit 1
   max_parallel="$(mission_max_parallel)" || exit 1
   wt_mode="$(mission_worktree_mode)" || exit 1
