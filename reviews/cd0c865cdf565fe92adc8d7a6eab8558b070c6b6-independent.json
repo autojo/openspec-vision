@@ -1,0 +1,76 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P1",
+      "file": "config/opencode/agents/boss-review.md",
+      "line": 11,
+      "title": "The reviewer is not confined to writes under reviews/",
+      "description": "The shipped OpenCode and Claude policies allow entire shell command families, including write-capable forms. The Claude validator checks a small denylist rather than the effective allowlist, and --settings loads additional settings rather than isolating the session from other sources. The text and argv assertions do not test the write boundary required by the spec."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 355,
+      "title": "An unverified or replaced reviewer still receives the review",
+      "description": "Reuse only rejects a session-ID mismatch when both values are present. Missing identity can preserve the old independence result. Even on an explicit mismatch or a missing sidecar, it sends the prompt to the candidate without re-establishing its review policy and says reused; the text result does not show these gaps."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 923,
+      "title": "A declared or routed model can falsely certify independence",
+      "description": "The apply vendor can come from the declared model even when dispatch recorded status unpinned and confirmed null. Both vendor helpers also treat a provider as a vendor without sufficient evidence. A same-vendor apply and reviewer can therefore be reported independent."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 643,
+      "title": "Review cleanup can close another checkout's tab or the caller's tab",
+      "description": "Cleanup ignores recorded review ownership. A nested Git checkout passes the outer checkout's cwd-prefix test, and the same workspace and label are enough to close that review. Caller exclusion checks one pane rather than the whole tab and prefers the inherited pane ID over the verified caller."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 633,
+      "title": "Visible marker counts do not establish delivery of this submission",
+      "description": "A delivered prompt can be reformatted, wrapped, or scroll out of view before sampling, leading to another send. A prior turn's new output can increase the count without accepting the new prompt. The runtime does not check session state on a stall as specified, and the fixture appends the exact request to the pane rather than modeling terminal rendering."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 665,
+      "title": "Prompt RPCs can start after the shared deadline",
+      "description": "The RPC timeout is derived before the pre-send probe and both pane probes lack a deadline. In an in-memory probe a 50 ms budget and an 80 ms preflight still gave the prompt RPC 45 ms after the deadline. The budget test checks neither the RPC timeout nor an upper bound."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 962,
+      "title": "Explicit ACP transport is silently ignored for role tabs",
+      "description": "With start = \"acp\" and kind = \"opencode\", runner resolution preserves kind and the tab adapter emits native mini arguments. Plan and review then hardcode Herdr startup, launching a different transport than configured rather than issuing the documented refusal."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 6505,
+      "title": "The custom mission fixture uses GNU-only sed -i syntax",
+      "description": "Stock macOS sed requires an in-place backup-extension argument. The fixture stays on role-d instead of creating the role-f runner bullet, so the configured-directory and conflicting-runner checks fail in the macOS CI job."
+    },
+    {
+      "severity": "P2",
+      "file": "openspec/changes/boss-tab-roles/specs/boss-agent-tabs/spec.md",
+      "line": 13,
+      "title": "The surviving runner and vendor requirements still disagree",
+      "description": "The role delta grants a runner bullet precedence for every role, but only apply reads mission bullets. The pending triangle still requires a third vendor while its scenario permits plan and review to share one. The main boss-skill scenario still names second_review in a requirement this delta does not replace."
+    },
+    {
+      "severity": "P2",
+      "file": "README.md",
+      "line": 711,
+      "title": "Appending the documented plan recipe breaks a fresh boss.toml",
+      "description": "The recipe instructs operators to add a block starting with [roles], but the generated config already defines [roles]. Appending it makes TOML parsing fail. Task 9.10 calls for testing the published recipe through the tab command; current tests only inspect strings and separately start a handwritten runner."
+    }
+  ],
+  "reviewed_sha": "cd0c865cdf565fe92adc8d7a6eab8558b070c6b6"
+}
