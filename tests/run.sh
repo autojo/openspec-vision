@@ -200,6 +200,9 @@ case "${1:-} ${2:-}" in
     fi
     ;;
   "workspace create")
+    if [ -n "${HERDR_WORKSPACE_CREATE_LOG:-}" ]; then
+      printf '%s\n' "$*" >>"$HERDR_WORKSPACE_CREATE_LOG"
+    fi
     printf '%s\n' '{"result":{"workspace":{"workspace_id":"ws-1"}}}'
     ;;
   "tab create")
@@ -230,6 +233,23 @@ case "${1:-} ${2:-}" in
   "agent prompt")
     if [ -n "${HERDR_PROMPT_LOG:-}" ]; then
       printf '%s\n' "$*" >>"$HERDR_PROMPT_LOG"
+    fi
+    if [ -n "${HERDR_AGENT_SEQ_FILE:-}" ] && [ "${HERDR_AGENT_SEQ_BUMP:-0}" = "1" ]; then
+      seq_now=0
+      [ -f "$HERDR_AGENT_SEQ_FILE" ] && seq_now="$(cat "$HERDR_AGENT_SEQ_FILE" 2>/dev/null || printf 0)"
+      case "$seq_now" in ''|*[!0-9]*) seq_now=0 ;; esac
+      printf '%s\n' "$((seq_now + 1))" >"$HERDR_AGENT_SEQ_FILE"
+    fi
+    if [ -n "${HERDR_PROMPT_TIMEOUT_COUNT:-}" ]; then
+      timeout_file="${HERDR_PROMPT_TIMEOUT_FILE:-$HOME/herdr-prompt-timeouts}"
+      tn=0
+      [ -f "$timeout_file" ] && tn="$(wc -l <"$timeout_file" | tr -d ' ')"
+      tn=$((tn + 1))
+      printf '%s\n' "$tn" >>"$timeout_file"
+      if [ "$tn" -le "$HERDR_PROMPT_TIMEOUT_COUNT" ]; then
+        printf '%s\n' '{"error":{"code":"timeout","message":"stub timeout"}}'
+        exit 1
+      fi
     fi
     if [ -n "${HERDR_PROMPT_STALL_COUNT:-}" ]; then
       stall_file="${HERDR_PROMPT_STALL_FILE:-$HOME/herdr-prompt-stalls}"
@@ -268,7 +288,13 @@ case "${1:-} ${2:-}" in
   "agent get")
     id="${3:-}"
     case " ${HERDR_LIVE_PANES:-} " in
-      *" $id "*) printf '{"result":{"agent":{"pane_id":"%s","agent_status":"%s","state_change_seq":1}}}\n' "$id" "${HERDR_AGENT_STATUS:-idle}" ;;
+      *" $id "*)
+        seq="${HERDR_AGENT_STATE_SEQ:-1}"
+        if [ -n "${HERDR_AGENT_SEQ_FILE:-}" ] && [ -f "$HERDR_AGENT_SEQ_FILE" ]; then
+          seq="$(cat "$HERDR_AGENT_SEQ_FILE" 2>/dev/null || printf '%s' "$seq")"
+        fi
+        printf '{"result":{"agent":{"pane_id":"%s","agent_status":"%s","state_change_seq":%s}}}\n' "$id" "${HERDR_AGENT_STATUS:-idle}" "${seq:-1}"
+        ;;
       *) exit 1 ;;
     esac
     ;;
@@ -815,6 +841,12 @@ run_boss() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
+    HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
+    HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
+    HERDR_AGENT_SEQ_FILE="${HERDR_AGENT_SEQ_FILE:-}" \
+    HERDR_AGENT_SEQ_BUMP="${HERDR_AGENT_SEQ_BUMP:-}" \
+    HERDR_WORKSPACE_CREATE_LOG="${HERDR_WORKSPACE_CREATE_LOG:-}" \
     HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
     HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
@@ -851,6 +883,12 @@ run_boss_fail() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
+    HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
+    HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
+    HERDR_AGENT_SEQ_FILE="${HERDR_AGENT_SEQ_FILE:-}" \
+    HERDR_AGENT_SEQ_BUMP="${HERDR_AGENT_SEQ_BUMP:-}" \
+    HERDR_WORKSPACE_CREATE_LOG="${HERDR_WORKSPACE_CREATE_LOG:-}" \
     HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
     HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
@@ -888,6 +926,12 @@ run_boss_state() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
+    HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
+    HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
+    HERDR_AGENT_SEQ_FILE="${HERDR_AGENT_SEQ_FILE:-}" \
+    HERDR_AGENT_SEQ_BUMP="${HERDR_AGENT_SEQ_BUMP:-}" \
+    HERDR_WORKSPACE_CREATE_LOG="${HERDR_WORKSPACE_CREATE_LOG:-}" \
     HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
     HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
@@ -925,6 +969,12 @@ run_boss_fail_state() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
+    HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
+    HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
+    HERDR_AGENT_SEQ_FILE="${HERDR_AGENT_SEQ_FILE:-}" \
+    HERDR_AGENT_SEQ_BUMP="${HERDR_AGENT_SEQ_BUMP:-}" \
+    HERDR_WORKSPACE_CREATE_LOG="${HERDR_WORKSPACE_CREATE_LOG:-}" \
     HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
     HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
@@ -948,6 +998,10 @@ run_boss_fail_state() {
 run_lib() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+    HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
+    HERDR_TABS_JSON="${HERDR_TABS_JSON:-}" \
+    HERDR_TAB_CLOSE_LOG="${HERDR_TAB_CLOSE_LOG:-}" \
+    HERDR_DEAD_TABS="${HERDR_DEAD_TABS:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
     HERDR_WORKTREE_REMOVE_LOG="${HERDR_WORKTREE_REMOVE_LOG:-}" \
@@ -992,10 +1046,31 @@ run_apply_lib() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
+    HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
+    HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
+    HERDR_AGENT_SEQ_FILE="${HERDR_AGENT_SEQ_FILE:-}" \
+    HERDR_AGENT_SEQ_BUMP="${HERDR_AGENT_SEQ_BUMP:-}" \
+    HERDR_WORKSPACE_CREATE_LOG="${HERDR_WORKSPACE_CREATE_LOG:-}" \
     HERDR_PANE_READ_TEXT="${HERDR_PANE_READ_TEXT:-}" \
     BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-}" \
     bash -c '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-apply.sh"; shift; "$@"' \
     _ "$ROOT" "$@"
+}
+
+# change_artifact_path <repo-root> <change> <file> -- active artifact path, or
+# the archived one after archiving moved it. Prints nothing when neither
+# exists.
+change_artifact_path() {
+  local root="$1" change="$2" file="$3" active archived
+  active="$root/openspec/changes/$change/$file"
+  if [ -f "$active" ]; then
+    printf '%s\n' "$active"
+    return 0
+  fi
+  archived="$(ls "$root"/openspec/changes/archive/*-"$change"/"$file" 2>/dev/null | sed -n '1p')"
+  [ -n "$archived" ] && printf '%s\n' "$archived"
+  return 0
 }
 
 make_project() {
@@ -2114,6 +2189,9 @@ rm -f "$GEN"
 BOSS_CONFIG="$GEN" run_boss_fail_state "$TMP/generated-state" doctor --help >/dev/null 2>&1 || true
 check_contains "generated config: --auto" "--auto" "$(cat "$GEN")"
 check_contains "generated config: V1 fallback" "OpenCode V1" "$(cat "$GEN")"
+check_contains "generated config: apply role" "[roles]" "$(cat "$GEN")"
+check_contains "generated config: deepseek apply" 'apply = "opencode-deepseek"' "$(cat "$GEN")"
+check_contains "generated config: deepseek runner" "[runners.opencode-deepseek]" "$(cat "$GEN")"
 
 # 32. V1 dispatch keeps the inline environment and gets no --auto.
 P="$TMP/project-opencode-v1"
@@ -6234,13 +6312,13 @@ check_eq "job cancel: worktree kept" "1" "$([ -d "$JWT" ] && printf 1 || printf 
 # Role runners select a plan tab. No headless 'opencode run' and no subagent.
 P_ROLE="$TMP/project-role"
 make_git_project "$P_ROLE"
-for rc in role-a role-b role-c role-d; do
+for rc in role-a role-b role-c role-d role-e; do
   make_change "$P_ROLE" "$rc" '- [ ] 1.1 Code.'
   plan_commit "$P_ROLE" "$rc" >/dev/null
 done
 TCONF="$TMP/tab-roles.toml"
 cat >"$TCONF" <<EOF
-default = "opencode"
+default = "legacy-default"
 
 [projects]
 tab-test = "$P_ROLE"
@@ -6255,6 +6333,15 @@ boss = "native-boss"
 kind = "opencode"
 args = []
 apply = "/opsx-apply {change}"
+
+[runners.legacy-default]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+
+[runners.plan-codex]
+kind = "codex"
+model = "gpt-6"
 
 [runners.plan-gpt]
 kind = "opencode"
@@ -6285,6 +6372,19 @@ kind = "claude"
 model = "claude-opus-5"
 effort = "xhigh"
 permission_mode = "dontAsk"
+
+[runners.review-claude-bad]
+kind = "claude"
+model = "claude-opus-5"
+effort = "xhigh"
+permission_mode = "bypassPermissions"
+
+[runners.review-claude-nosettings]
+kind = "claude"
+model = "claude-opus-5"
+effort = "xhigh"
+permission_mode = "dontAsk"
+settings = "/nonexistent/review-settings.json"
 
 [runners.native-boss]
 kind = "opencode"
@@ -6320,12 +6420,17 @@ check_eq "roles: role default wins" "apply-deepseek" "$(printf '%s' "$out" | jq 
 # Without [roles.apply] the global default is used.
 RSTATE_C="$TMP/role-state-c"; mkdir -p "$RSTATE_C"
 out="$(BOSS_CONFIG="$TCONF_NOROLE" run_boss_state "$RSTATE_C" dispatch role-c --project "$P_ROLE" --worktree)"
-check_eq "roles: global default fallback" "opencode" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "roles: global default fallback" "legacy-default" "$(printf '%s' "$out" | jq -r '.runner')"
 # A mission bullet wins over the role default.
 make_mission "$P_ROLE" role-mission '- role-d (runner: opencode)'
+plan_commit "$P_ROLE" role-d >/dev/null
 RSTATE_M="$TMP/role-state-m"; mkdir -p "$RSTATE_M"
 out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_M" mission next role-mission --project "$P_ROLE" --skip-reconcile 2>&1)"
 check_contains "roles: mission bullet wins" '"runner": "opencode"' "$out"
+# Manual dispatch reads the same mission bullet when no --runner is given.
+RSTATE_D="$TMP/role-state-d"; mkdir -p "$RSTATE_D"
+out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_D" dispatch role-d --project "$P_ROLE" --worktree)"
+check_eq "roles: manual dispatch reads bullet" "opencode" "$(printf '%s' "$out" | jq -r '.runner')"
 # An unknown role runner fails config validation before anything starts.
 TCONF_BAD="$TMP/tab-roles-bad.toml"
 sed 's/^apply = "apply-deepseek"/apply = "missing-runner"/' "$TCONF" >"$TCONF_BAD"
@@ -6388,7 +6493,7 @@ check_not_contains "plan tab: no headless run" "run --format" "$(cat "$PSTART")"
 # A Claude planner uses the colon spelling and its adapter argv.
 : >"$PTAB"; : >"$PSTART"
 out="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" HERDR_AGENT_START_LOG="$PSTART" \
-  run_boss_state "$RSTATE_A" plan start "claude plan" --project "$P_ROLE" --runner plan-claude --json)"
+  run_boss_state "$RSTATE_A" plan start "claude plan" --project "$P_ROLE" --runner plan-claude --json 2>&1)"
 check_eq "plan claude: runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.runner')"
 check_contains "plan claude: model" "--model opus --effort xhigh --permission-mode bypassPermissions" "$(cat "$PSTART")"
 check_contains "plan claude: explore" "/opsx:explore claude plan" "$(cat "$PSTART")"
@@ -6407,7 +6512,44 @@ plan_help_line="$(printf '%s\n' "$help" | grep 'boss plan start')"
 check_not_contains "plan help: no --selector" "--selector" "$plan_help_line"
 check_not_contains "plan help: no --agent" "--agent" "$plan_help_line"
 
+# 8.1/8.7: validation failures happen before a tab exists.
+: >"$PTAB"; : >"$PSTART"
+err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" HERDR_AGENT_START_LOG="$PSTART" \
+  run_boss_fail_state "$RSTATE_A" plan start "codex plan" --project "$P_ROLE" --runner plan-codex --json 2>&1)"
+check_contains "plan invalid engine: error" "unknown_engine" "$err"
+check_eq "plan invalid engine: no tab" "" "$(cat "$PTAB")"
+check_eq "plan invalid engine: no start" "" "$(cat "$PSTART")"
+: >"$PTAB"
+err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
+  run_boss_fail_state "$RSTATE_A" plan start "wrong prefix" --project "$P_ROLE" --runner plan-claude \
+  --prompt "/opsx-explore wrong engine" --json 2>&1)"
+check_contains "plan wrong engine prefix: error" "plan_prompt_engine" "$err"
+check_eq "plan wrong engine prefix: no tab" "" "$(cat "$PTAB")"
+: >"$PTAB"
+err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
+  run_boss_fail_state "$RSTATE_A" plan start "propose first" --project "$P_ROLE" \
+  --prompt "/opsx-propose propose first" --json 2>&1)"
+check_contains "plan propose first: error" "plan_prompt_propose" "$err"
+check_eq "plan propose first: no tab" "" "$(cat "$PTAB")"
+# A custom prompt gets the runtime-owned envelope on both engines.
+: >"$PSTART"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENT_START_LOG="$PSTART" \
+  run_boss_state "$RSTATE_A" plan start "custom opencode" --project "$P_ROLE" --prompt "Design the export flow" --json)"
+check_contains "plan custom opencode: explore first" "/opsx-explore custom opencode" "$(cat "$PSTART")"
+check_contains "plan custom opencode: settle instruction" "settle the open questions with the operator" "$(cat "$PSTART")"
+check_contains "plan custom opencode: gated propose" "Then run /opsx-propose custom opencode" "$(cat "$PSTART")"
+check_order "plan custom opencode: explore before propose" "/opsx-explore" "/opsx-propose" "$(cat "$PSTART")"
+: >"$PSTART"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENT_START_LOG="$PSTART" \
+  run_boss_state "$RSTATE_A" plan start "custom claude" --project "$P_ROLE" --runner plan-claude --prompt "Design the export flow" --json 2>&1)"
+check_contains "plan custom claude: explore first" "/opsx:explore custom claude" "$(cat "$PSTART")"
+check_contains "plan custom claude: gated propose" "Then run /opsx:propose custom claude" "$(cat "$PSTART")"
+check_not_contains "plan custom claude: no dash spelling" "/opsx-explore" "$(cat "$PSTART")"
+check_order "plan custom claude: explore before propose" "/opsx:explore" "/opsx:propose" "$(cat "$PSTART")"
+
 # Review start: own tab in the apply workspace, create and reuse, no job.
+mkdir -p "$TMP/.config/openspec-boss"
+cp "$ROOT/config/claude/review-settings.json" "$TMP/.config/openspec-boss/claude-review.settings.json"
 RSTATE_R="$TMP/review-tab-state"; mkdir -p "$RSTATE_R"
 make_review_state "$RSTATE_R" "$P_ROLE" job-apply
 RTAB="$TMP/review-tab-create.log"; RSTART="$TMP/review-tab-start.log"
@@ -6430,6 +6572,10 @@ check_contains "review tab: prompt names review file" "reviews/" "$(cat "$RSTART
 check_eq "review tab: no headless run" "" "$(cat "$RRUN")"
 check_eq "review tab: no job state" "0" \
   "$( [ -d "$RSTATE_R/jobs" ] && find "$RSTATE_R/jobs" -type f | wc -l | tr -d ' ' || printf 0)"
+RSIDE="$RSTATE_R/reviews/$(run_lib sha1_hex "$P_ROLE")-job-apply.json"
+check_eq "review state: runner recorded" "review-gpt" "$(jq -r '.runner' "$RSIDE")"
+check_eq "review state: engine recorded" "opencode" "$(jq -r '.engine' "$RSIDE")"
+check_eq "review state: apply vendor recorded" "deepseek" "$(jq -r '.apply_vendor' "$RSIDE")"
 
 # A living review agent is prompted again instead of a second tab.
 : >"$RTAB"; : >"$RSTART"; : >"$RPROMPT"
@@ -6439,18 +6585,34 @@ out="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=p-r
   run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --json)"
 check_eq "review reuse: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "review reuse: pane" "p-rev" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_eq "review reuse: live runner" "review-gpt" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "review reuse: live vendor" "openai" "$(printf '%s' "$out" | jq -r '.review_vendor')"
 check_eq "review reuse: no new tab" "" "$(cat "$RTAB")"
 check_eq "review reuse: no new agent" "" "$(cat "$RSTART")"
-check_contains "review reuse: same session prompted" "review-job-apply" "$(cat "$RPROMPT")"
+check_contains "review reuse: matched pane prompted" "p-rev" "$(cat "$RPROMPT")"
+# A conflicting --runner is refused instead of mislabelling the live session.
+err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=p-rev \
+  run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json 2>&1)"
+check_contains "review reuse: conflicting runner refused" "review_runner_conflict" "$err"
+# Without a sidecar the live session cannot be labelled independent.
+rm -f "$RSIDE"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=p-rev \
+  run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --json)"
+check_eq "review reuse unverified: runner" "null" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "review reuse unverified: independent" "null" "$(printf '%s' "$out" | jq -r '.independent')"
+check_eq "review reuse unverified: gap" "unverified_reused_session" "$(printf '%s' "$out" | jq -r '.gap')"
 
 # A same-vendor review is a gap, not an independent review.
 RSTATE_S="$TMP/review-same-state"; mkdir -p "$RSTATE_S"
 make_review_state "$RSTATE_S" "$P_ROLE" same-review
+SSIDE="$RSTATE_S/applies/$(run_lib sha1_hex "$P_ROLE")-same-review.json"
+jq '. + {model:{declared:"openai/gpt-6.2-sol",provider:"openai"}}' "$SSIDE" >"$SSIDE.tmp" && mv "$SSIDE.tmp" "$SSIDE"
 TCONF_S="$TMP/tab-roles-same.toml"
 sed 's/^apply = "apply-deepseek"/apply = "review-gpt"/' "$TCONF" >"$TCONF_S"
 out="$(BOSS_CONFIG="$TCONF_S" run_boss_state "$RSTATE_S" review start same-review --project "$P_ROLE" --json)"
 check_eq "review same vendor: not independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
 check_eq "review same vendor: gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+check_eq "review same vendor: recorded apply vendor" "openai" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
 
 # A Claude review passes the read-only settings file and the dontAsk mode.
 : >"$RSTART"
@@ -6458,7 +6620,40 @@ out="$(BOSS_CONFIG="$TCONF" HERDR_AGENT_START_LOG="$RSTART" \
   run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json)"
 check_eq "review claude: runner" "review-claude" "$(printf '%s' "$out" | jq -r '.runner')"
 check_contains "review claude: permission mode" "--permission-mode dontAsk" "$(cat "$RSTART")"
-check_contains "review claude: settings file" "--settings $TMP/claude-review.settings.json" "$(cat "$RSTART")"
+check_contains "review claude: settings file" "--settings $TMP/.config/openspec-boss/claude-review.settings.json" "$(cat "$RSTART")"
+
+# 8.1/8.2: invalid engine or policy fails before a tab/workspace exists.
+: >"$RTAB"; : >"$RSTART"
+WVLOG="$TMP/review-workspace-create.log"; : >"$WVLOG"
+err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" HERDR_AGENT_START_LOG="$RSTART" \
+  HERDR_WORKSPACE_CREATE_LOG="$WVLOG" \
+  run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude-bad --json 2>&1)"
+check_contains "review bad permission mode: error" "review_permission_mode" "$err"
+check_eq "review bad permission mode: no tab" "" "$(cat "$RTAB")"
+check_eq "review bad permission mode: no start" "" "$(cat "$RSTART")"
+: >"$RTAB"
+err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" \
+  run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude-nosettings --json 2>&1)"
+check_contains "review missing settings: error" "review_settings_missing" "$err"
+check_eq "review missing settings: no tab" "" "$(cat "$RTAB")"
+err="$(run_lib engine_start_args review '{"kind":"opencode","model":"openai/gpt-6.2-sol","agent":"boss-apply"}' 2>&1)"
+check_contains "review custom opencode agent refused" "review_agent_invalid" "$err"
+# The settings validator rejects a broad openspec/test allowance.
+BAD_SETTINGS="$TMP/review-bad.settings.json"
+jq -n '{permissions:{defaultMode:"dontAsk",allow:["Edit(reviews/**)","Write(reviews/**)","Bash(openspec:*)","Bash(./tests/run.sh)"]}}' >"$BAD_SETTINGS"
+err="$(run_lib review_settings_validate "$BAD_SETTINGS" 2>&1)"
+check_contains "review settings: broad allow rejected" "review_settings_invalid" "$err"
+BAD_TEST_SETTINGS="$TMP/review-bad-test.settings.json"
+jq -n '{permissions:{defaultMode:"dontAsk",allow:["Edit(reviews/**)","Write(reviews/**)","Bash(./tests/run.sh)"]}}' >"$BAD_TEST_SETTINGS"
+err="$(run_lib review_settings_validate "$BAD_TEST_SETTINGS" 2>&1)"
+check_contains "review settings: test script rejected" "test command" "$err"
+run_lib review_settings_validate "$ROOT/config/claude/review-settings.json"
+check_eq "review settings: source accepted" "0" "$?"
+# The OpenCode review profile keeps edit denied and denies tree-changing openspec.
+review_profile="$(cat "$ROOT/config/opencode/agents/boss-review.md")"
+check_contains "review profile: edit denied" 'resource: "*"' "$review_profile"
+check_contains "review profile: reviews allowed" 'resource: "reviews/**"' "$review_profile"
+check_contains "review profile: openspec archive denied" 'resource: "openspec archive*"' "$review_profile"
 
 # Send prompt: a fast delivered turn is not sent twice; an undelivered one is
 # retried. The pane and the agent state decide, not the stall alone.
@@ -6470,16 +6665,33 @@ HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   run_apply_lib send_prompt p-send "Apply add-auth now"
 check_eq "send prompt fast: delivered once" "1" "$(wc -l <"$SP_LOG" | tr -d ' ')"
 : >"$SP_LOG"; rm -f "$SP_STALL"
-HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=working HERDR_PROMPT_LOG="$SP_LOG" \
+SEQ_FILE="$TMP/send-prompt.seq"; printf '1\n' >"$SEQ_FILE"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_AGENT_STATE_SEQ=1 HERDR_AGENT_SEQ_FILE="$SEQ_FILE" HERDR_AGENT_SEQ_BUMP=1 \
   BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "Apply add-auth now"
-check_eq "send prompt working: delivered once" "1" "$(wc -l <"$SP_LOG" | tr -d ' ')"
+check_eq "send prompt sequence: delivered once" "1" "$(wc -l <"$SP_LOG" | tr -d ' ')"
 : >"$SP_LOG"; rm -f "$SP_STALL"
 HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
   BOSS_AGENT_PROMPT_RETRY_S=0 \
   run_apply_lib send_prompt p-send "Apply add-auth now"
 check_eq "send prompt undelivered: retried" "2" "$(wc -l <"$SP_LOG" | tr -d ' ')"
+# A previous round's pane text cannot satisfy a new review round.
+: >"$SP_LOG"; rm -f "$SP_STALL"; printf '1\n' >"$SEQ_FILE"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_AGENT_STATE_SEQ=1 HERDR_AGENT_SEQ_FILE="$SEQ_FILE" \
+  HERDR_PANE_READ_TEXT="round-1 review" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "round-2 review" "round-2"
+check_eq "send prompt stale round: retried" "2" "$(wc -l <"$SP_LOG" | tr -d ' ')"
+# A timeout uses the same delivery check and does not resend a delivered prompt.
+: >"$SP_LOG"; rm -f "$SP_STALL"; : >"$TMP/send-prompt.timeouts"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_TIMEOUT_COUNT=1 HERDR_PROMPT_TIMEOUT_FILE="$TMP/send-prompt.timeouts" \
+  HERDR_PANE_READ_TEXT="round-2 review" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "round-2 review" "round-2"
+check_eq "send prompt timeout: delivered once" "1" "$(wc -l <"$SP_LOG" | tr -d ' ')"
 
 # Finish closes the review tab beside the apply tab in a base-checkout run.
 FINST="$TMP/finish-review-state"; mkdir -p "$FINST/applies"
@@ -6490,12 +6702,36 @@ jq -n --arg p "$P_ROLE" \
     merge_test:"not_run"}' \
   >"$FINST/applies/$(run_lib sha1_hex "$P_ROLE")-finish-review.json"
 FCLOSE="$TMP/finish-review-close.log"; : >"$FCLOSE"
-FIN_AGENTS="[{\"name\":\"review-finish-review\",\"pane_id\":\"p-rev-fin\",\"tab_id\":\"tab-rev-fin\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\"}]"
+P_OTHER="$TMP/project-other"; make_git_project "$P_OTHER"
+FIN_AGENTS="[{\"name\":\"review-finish-review\",\"pane_id\":\"p-rev-fin\",\"tab_id\":\"tab-rev-fin\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\"},{\"name\":\"review-finish-review\",\"pane_id\":\"p-rev-other\",\"tab_id\":\"tab-rev-other\",\"workspace_id\":\"ws-b\",\"cwd\":\"$P_OTHER\"}]"
 out="$(HERDR_AGENTS_JSON="$FIN_AGENTS" HERDR_TAB_CLOSE_LOG="$FCLOSE" \
   run_boss_state "$FINST" finish finish-review --project "$P_ROLE")"
 check_eq "finish review tab: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
 check_contains "finish review tab: apply tab closed" "t-apply-fin" "$(cat "$FCLOSE")"
 check_contains "finish review tab: review tab closed" "tab-rev-fin" "$(cat "$FCLOSE")"
+check_not_contains "finish review tab: other project stays open" "tab-rev-other" "$(cat "$FCLOSE")"
+
+# 8.4: the cleanup helper matches checkout and workspace, not just the name.
+CLOSE_DIRECT="$TMP/review-direct-close.log"; : >"$CLOSE_DIRECT"
+DIRECT_AGENTS="[{\"name\":\"review-same-slug\",\"pane_id\":\"p-a\",\"tab_id\":\"tab-a\",\"workspace_id\":\"ws-a\",\"cwd\":\"$P_ROLE\"},{\"name\":\"review-same-slug\",\"pane_id\":\"p-b\",\"tab_id\":\"tab-b\",\"workspace_id\":\"ws-b\",\"cwd\":\"$P_OTHER\"}]"
+closed="$(HERDR_AGENTS_JSON="$DIRECT_AGENTS" HERDR_TAB_CLOSE_LOG="$CLOSE_DIRECT" \
+  run_lib herdr_close_review_tab same-slug ws-a "$P_ROLE")"
+check_eq "review cleanup: matched tab" "tab-a" "$closed"
+check_contains "review cleanup: matched close logged" "tab-a" "$(cat "$CLOSE_DIRECT")"
+check_not_contains "review cleanup: other project untouched" "tab-b" "$(cat "$CLOSE_DIRECT")"
+# A failed close is not reported as closed.
+DEAD_CLOSE="$TMP/review-dead-close.log"; : >"$DEAD_CLOSE"
+closed="$(HERDR_AGENTS_JSON="$DIRECT_AGENTS" HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
+  run_lib herdr_close_review_tab same-slug ws-a "$P_ROLE")"
+check_eq "review cleanup: failed close not reported" "" "$closed"
+# review_locate honors an explicit --project even for a single state.
+err="$(BOSS_CONFIG="$TCONF" run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_OTHER" --json 2>&1)"
+check_contains "review locate: project mismatch rejected" "no_apply" "$err"
+EVONLY="$(run_lib events_file_for "$P_ROLE" event-only)"
+mkdir -p "$(dirname "$EVONLY")"
+printf '{"event":"dispatch","project":"%s"}\n' "$P_ROLE" >"$EVONLY"
+err="$(BOSS_CONFIG="$TCONF" run_boss_fail_state "$RSTATE_R" review start event-only --project "$P_OTHER" --json 2>&1)"
+check_contains "review locate: event-log project mismatch" "no_apply" "$err"
 
 # boss session uses [roles.boss] by default and still refuses an ACP runner.
 SSTATE="$TMP/session-role-state"; mkdir -p "$SSTATE"
@@ -6557,6 +6793,9 @@ check_contains "roles doc: spike mini" "\`opencode mini\` is an interactive Herd
 check_contains "roles doc: opus quota" "weekly quota is exhausted" "$readme"
 check_contains "roles doc: quota no start" "starts nothing" "$readme"
 check_contains "roles doc: delivery check" "A delivered prompt is never sent twice" "$readme"
+check_contains "roles doc: tab variant" '`variant` (or a `model#variant` value)' "$readme"
+check_contains "roles doc: native args ignored" "ignored by the tab adapters" "$readme"
+check_contains "roles doc: quota wording" "runtime does not detect quota itself" "$readme"
 # The snippet order is the documented resolution order: plan, apply, review, boss.
 roles_block="$(printf '%s' "$readme" | sed -n '/^\[roles\]$/,/^$/p')"
 check_order "roles doc: plan first" 'plan = "plan-gpt"' 'apply = "opencode-deepseek"' "$roles_block"
@@ -6573,15 +6812,40 @@ check_contains "roles skill (boss): cheap explorer" 'cheap `[roles.boss]` runner
 check_contains "roles skill (boss): plan tab" "plan tab" "$boss_doc"
 check_contains "roles skill (boss): own review tab" "independent review each get their own Herdr" "$boss_doc"
 check_contains "roles skill (boss): quota caveat" "weekly quota is exhausted" "$boss_doc"
+check_contains "roles skill (boss): quota wording" "runtime does not detect quota itself" "$boss_doc"
 check_contains "roles skill (boss): plan tab workspace" "plan-<change>\` tab in the" "$boss_doc"
 check_contains "roles skill (boss): plan runner flag" "--runner <name>" "$boss_doc"
-design="$(cat "$ROOT/openspec/changes/boss-tab-roles/design.md")"
+check_contains "roles skill (boss): install from merged base" "unmerged change worktree: it replaces the live runtime" "$boss_doc"
+design="$(cat "$(change_artifact_path "$ROOT" boss-tab-roles design.md)")"
 check_contains "roles design: plan runner" 'plan = "plan-gpt"' "$design"
 check_contains "roles design: apply runner" 'apply = "opencode-deepseek"' "$design"
 check_contains "roles design: review runner" 'review = "review-gpt"' "$design"
 check_contains "roles design: boss runner" 'boss = "opencode"' "$design"
 check_contains "roles design: plan workspace" "Plan tabs go to the Explorer's workspace" "$design"
 check_contains "roles design: quota" "Claude weekly quota" "$design"
+check_contains "roles design: quota wording" "does not detect quota itself" "$design"
+# 8.9: the charter and pending specs name [roles], not the old selectors.
+vision_doc="$(cat "$ROOT/vision/SKILL.md")"
+check_contains "roles charter: plan role" "[roles]" "$vision_doc"
+check_contains "roles charter: plan role name" 'plan = "plan-gpt"' "$vision_doc"
+check_not_contains "roles charter: no second_review" "second_review" "$vision_doc"
+check_contains "roles charter: review role" "review" "$vision_doc"
+main_spec="$(cat "$ROOT/openspec/specs/vision-skill/spec.md")"
+check_contains "roles main spec: review role" '`review` role in `[roles]`' "$main_spec"
+check_not_contains "roles main spec: no second_review" "second_review" "$main_spec"
+job_spec="$(cat "$ROOT/openspec/changes/opencode-job-substrate/specs/boss-jobs/spec.md")"
+check_contains "roles job spec: plan tab" "Planning runs in the plan tab" "$job_spec"
+check_contains "roles job spec: roles.plan" "[roles.plan]" "$job_spec"
+check_not_contains "roles job spec: no plan selector" "plan selector" "$job_spec"
+tri_design="$(cat "$ROOT/openspec/changes/plan-model-triangle/design.md")"
+check_contains "roles triangle: roles.plan" "[roles.plan]" "$tri_design"
+# Archive simulation: the locator finds the archived design when the active
+# directory is gone, so archiving does not empty the assertions.
+ARCH_ROOT="$TMP/archive-root"
+mkdir -p "$ARCH_ROOT/openspec/changes/archive/2026-12-13-boss-tab-roles"
+printf 'archived design\n' >"$ARCH_ROOT/openspec/changes/archive/2026-12-13-boss-tab-roles/design.md"
+check_eq "roles design: archived locator" "archived design" \
+  "$(cat "$(change_artifact_path "$ARCH_ROOT" boss-tab-roles design.md)")"
 
 # --------------------------------------------------------------- result ---
 

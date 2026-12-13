@@ -592,12 +592,17 @@ cmd_plan_start() {
   agent_name="$(plan_agent_name "$scope")"
   tab_label="plan-$(normalize_name "$scope")"
 
-  prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")"
+  prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")" || exit 1
+  [ -n "$prompt" ] || die_json "plan_prompt_empty" "the plan prompt is empty"
 
+  local engine_args
+  if ! engine_args="$(engine_start_args plan "$runner")"; then
+    exit 1
+  fi
+  [ -n "$engine_args" ] || die_json "unknown_engine" "the plan runner '$(printf '%s' "$runner" | jq -r '.name')' produced no start command"
   local -a agent_args=()
-  while IFS= read -r a; do agent_args+=("$a"); done < <(engine_start_args plan "$runner")
+  while IFS= read -r a; do [ -n "$a" ] && agent_args+=("$a"); done <<<"$engine_args"
   agent_args+=("$prompt")
-  [ "${#agent_args[@]}" -gt 0 ] || die_json "unknown_engine" "the plan runner '$(printf '%s' "$runner" | jq -r '.name')' produced no start command"
 
   local -a env_args=()
   while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$runner")

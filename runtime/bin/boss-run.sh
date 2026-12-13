@@ -454,7 +454,8 @@ finish_close_apply_tabs() {
   local base_ws closed review_closed
   base_ws="$(herdr_workspace_for_path "$project")"
   [ -n "$base_ws" ] || base_ws="$(jq -r '.boss_workspace // empty' "$state_file" 2>/dev/null || true)"
-  review_closed="$(herdr_close_review_tab "$change" "$ws")"
+  review_closed="$(herdr_close_review_tab "$change" "$ws" "${worktree:-$project}")"
+  review_state_remove "$project" "$change"
   if [ -n "$review_closed" ]; then
     log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
   fi
@@ -806,7 +807,8 @@ cmd_finish() {
     fi
   fi
   local review_closed
-  review_closed="$(herdr_close_review_tab "$change" "$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)")"
+  review_closed="$(herdr_close_review_tab "$change" "$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)" "$project")"
+  review_state_remove "$project" "$change"
   if [ -n "$review_closed" ]; then
     log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
   fi

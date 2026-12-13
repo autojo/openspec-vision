@@ -80,6 +80,50 @@
 - [x] 7.2 Verify the README, the boss/vision skill and the design agree on the
       role defaults, the workspace placement and the Opus quota caveat
 
+## 8. Independent review findings
+
+- [x] 8.1 P1: `engine_start_args` failures are swallowed by process substitution
+      and both callers create a tab before validating. Capture and check the
+      validation first; verify a refused Claude permission mode and an
+      unsupported engine start zero tabs and return the error.
+- [x] 8.2 P1: the review role does not enforce read-only. Require the
+      `boss-review` profile for OpenCode, validate the Claude settings file and
+      path, narrow the shell allowlist so `openspec` cannot change the tree, and
+      verify a code edit is denied while both review files are written.
+- [x] 8.3 P1: review reuse can report a same-vendor session as independent.
+      Record the apply model/vendor and the actual reviewer runner, refuse a
+      conflicting `--runner` on reuse or start a new reviewer, and verify the
+      result reflects the live session, not the request.
+- [x] 8.4 P1: review cleanup can close another project's tab. Scope the named
+      agent and label match by project/workspace, use the matched pane, honor
+      `--project` in `review_locate`, and verify an unrelated reviewer stays
+      open and a failed close is not reported as closed.
+- [x] 8.5 P2: an earlier review round can satisfy prompt delivery for a new
+      round. Correlate the stalled delivery with the current submission (unique
+      nonce or state/pane change), test a stale previous-round pane and a
+      timeout, and keep retries inside the remaining budget.
+- [x] 8.6 P2: runner precedence and defaults diverge from the published
+      contract. Make manual dispatch read the change's `runner:` bullet, give a
+      fresh config the DeepSeek apply default, use distinct fixture runners, and
+      document the tab fields (`variant`/`model#variant`; native `args` ignored).
+- [x] 8.7 P2: a custom planning prompt can skip the exploration gate. Keep the
+      engine-specific explore and the settle-before-propose envelope
+      runtime-owned, reject a misleading prefix or a bare propose mention, fix
+      the Claude example spelling, and test both engines.
+- [x] 8.8 P2: archiving the change breaks the suite because tests read the
+      active `design.md` unconditionally. Locate the active or archived file or
+      assert a durable contract, and verify the tests pass after an archive
+      simulation.
+- [x] 8.9 P2: the vision charter and pending planning specs still point at
+      `[jobs.plan]`/`second_review` and the old plan selector. Supersede the
+      planning/charter text while keeping the job API, and make the Opus-quota
+      wording match what the tab commands actually report.
+
+- [x] 8.10 Do not run `./install.sh` from the unmerged worktree: it overwrites
+      the live runtime with the branch code and reverted the ACP prompt during
+      this run. Installation is the Explorer's step from the merged base.
+      Verify the task list and the skill say so.
+
 ## Workflow follow-up
 
 - Archive the change after the review passes and the branch is merged.

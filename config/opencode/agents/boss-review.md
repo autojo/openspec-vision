@@ -11,6 +11,24 @@ permissions:
   - action: shell
     resource: "*"
     effect: allow
+  - action: shell
+    resource: "openspec archive*"
+    effect: deny
+  - action: shell
+    resource: "openspec update*"
+    effect: deny
+  - action: shell
+    resource: "openspec new*"
+    effect: deny
+  - action: shell
+    resource: "openspec sync*"
+    effect: deny
+  - action: shell
+    resource: "git commit*"
+    effect: deny
+  - action: shell
+    resource: "git push*"
+    effect: deny
 ---
 
 You are an independent reviewer. You never change code.

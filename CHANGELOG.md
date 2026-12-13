@@ -39,6 +39,31 @@
   `[jobs]` and `boss job` remain for compatibility and are no longer used by the
   skill for plan or review. The live `boss.toml` stays operator-owned.
 
+### Fixed
+
+- Engine and policy validation now runs before a plan/review tab or workspace is
+  created; an unsupported engine or a refused read-only policy starts nothing.
+- OpenCode reviews must use `boss-review`, and a Claude review validates its
+  `dontAsk` settings file; the settings allow only read-only commands plus
+  `reviews/**` writes.
+- A reused review tab reports the runner and vendor it actually started with
+  (sidecar state), refuses a conflicting `--runner`, and never labels an
+  unverified reused session independent.
+- Review cleanup is scoped to the change's workspace and checkout, uses the
+  matched pane, honors `--project`, and does not report a failed close.
+- Prompt delivery is tied to the current submission (state sequence or a
+  round-specific marker), so an earlier round cannot satisfy a new one.
+- Manual dispatch reads a `runner:` mission bullet; a fresh generated config
+  sets the DeepSeek apply role; the tab fields (`variant`/`model#variant`,
+  `agent`, `permission_mode`, `settings`) are documented.
+- A custom planning prompt is wrapped in the runtime-owned explore →
+  settle → propose envelope; the wrong engine's command is rejected.
+- The suite locates the change design in the active or archived directory, and
+  the vision charter/main spec now name `[roles]` while the job API keeps
+  `[jobs]`.
+- The installer is documented as a merged-base step; it is not run from an
+  unmerged change worktree.
+
 ## 1.6.2
 
 ### Fixed

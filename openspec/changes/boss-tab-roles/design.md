@@ -146,7 +146,9 @@ not an edit to the live file.
 ## Risks / Trade-offs
 
 - **Claude weekly quota** → the review/plan runner is selectable, so GPT remains
-  available; the runtime reports the quota failure and starts nothing.
+  available. If the quota is exhausted the tab start fails with `agent_not_ready`
+  and the pane tail, or the quota message stays visible in the tab; the runtime
+  does not detect quota itself and starts no plan or review turn.
 - **`opencode mini` UI differs from the full TUI** → Herdr detection is the
   dependency verified by the spike; a failed `agent start` closes the tab and
   reports the engine instead of falling back silently.

@@ -331,9 +331,18 @@ executer, so it never blocks a dispatch and `max_parallel = 4` still works.
 A Claude Code runner can host either tab: set `kind = "claude"` with `model`,
 `effort`, `permission_mode = "dontAsk"` and `settings =
 "~/.config/openspec-boss/claude-review.settings.json"` for the review. Claude
-Opus runs on the Claude subscription; when its weekly quota is exhausted the
-runtime reports the failure and starts nothing. Switch `[roles.plan]` or
-`[roles.review]` to the GPT runner instead of retrying the same quota.
+Opus runs on the Claude subscription. If its weekly quota is exhausted the tab
+start fails with `agent_not_ready` and the pane tail, or the quota message stays
+visible in the tab; the runtime does not detect quota itself and no plan or
+review turn runs. Switch `[roles.plan]` or `[roles.review]` to the GPT runner
+instead of retrying the same quota.
+
+The tab adapters read the runner fields directly: an OpenCode tab uses
+`variant` (or a `model#variant` value) and `agent`, and a Claude tab uses
+`permission_mode` and `settings`. Native `args` are for the ACP/Herdr apply
+path and are ignored by the tab adapters. A fresh generated config includes
+`[roles] apply = "opencode-deepseek"` and that ACP runner when `opencode` is on
+`PATH`.
 
 The assignment rule used by the vision skill:
 
@@ -445,6 +454,9 @@ second_review = "openai-review"
 [model_providers]
 shop = ["deepseek", "anthropic", "openai"]
 ```
+
+`[model_roles]` is the job/model-tool mapping; the plan, apply, review and boss
+tabs use the `[roles]` table described under Role runners.
 
 `[models]` fields:
 

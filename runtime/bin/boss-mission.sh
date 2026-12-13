@@ -783,6 +783,21 @@ cmd_mission_next() {
   dispatch_change "$target" "$project" "$runner" "" "$want_worktree" "$target_touches" "$target_declared"
 }
 
+# change_runner_bullet <project> <change> -- the runner declared in a mission's
+# '## Changes' bullet for this change, or empty. Manual dispatch uses it so the
+# change's declaration outranks the role default, matching the documented
+# --runner > bullet > [roles] > default order.
+change_runner_bullet() {
+  local project="$1" change="$2" f spec
+  for f in "$project"/openspec/missions/*.md; do
+    [ -f "$f" ] || continue
+    spec="$(mission_parse "$f" 2>/dev/null | jq -r --arg c "$change" \
+      '[.change_specs[]? | select(.name == $c) | .runner][0] // empty' 2>/dev/null || true)"
+    [ -n "$spec" ] && { printf '%s\n' "$spec"; return 0; }
+  done
+  return 0
+}
+
 # cmd_mission_add <slug> <change> <project-name> -- append a change to the mission
 cmd_mission_add() {
   local slug="$1" change="$2" project_name="$3"

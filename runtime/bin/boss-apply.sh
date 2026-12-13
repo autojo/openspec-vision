@@ -615,43 +615,66 @@ await_runner_ready() {
   fi
 }
 
-# prompt_delivery_check <target> <text> -- 0 when a prompt that Herdr reported
-# as stalled was nevertheless delivered. The pane's visible output is checked
-# for the prompt's first line (or its first 48 characters), and a living agent
-# that left 'idle' counts as delivered even when the screen has already
-# scrolled past the input. A fast model may answer in under a second, so a
-# blind retry would send the same prompt twice.
+# prompt_delivery_check <target> <text> <marker> <before-seq> <before-state>
+# -- 0 when a prompt that Herdr reported as stalled was nevertheless delivered.
+# The check needs evidence from THIS submission: the agent's state_change_seq
+# must have advanced, or the agent must have left idle, and the pane must show
+# the explicit marker (a review SHA) or the prompt's first line. An old round's
+# text or a pre-existing working state therefore cannot satisfy a new round.
 prompt_delivery_check() {
-  local target="$1" text="$2" first marker state pane visible
+  local target="$1" text="$2" marker="${3:-}" before_seq="${4:-}" before_state="${5:-}"
+  local first probe agent_json state after_seq pane visible
   first="${text%%$'\n'*}"
-  marker="$first"
-  [ "${#marker}" -le 48 ] || marker="$(printf '%s' "$first" | cut -c1-48)"
-  local agent_json
+  probe="$marker"
+  if [ -z "$probe" ]; then
+    probe="$first"
+    [ "${#probe}" -le 48 ] || probe="$(printf '%s' "$first" | cut -c1-48)"
+  fi
   agent_json="$(herdr agent get "$target" 2>/dev/null || true)"
   state="$(printf '%s' "$agent_json" | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+  after_seq="$(printf '%s' "$agent_json" | jq -r '.result.agent.state_change_seq // empty' 2>/dev/null || true)"
+  if [ -n "$before_seq" ] && [ -n "$after_seq" ] \
+     && [ "$after_seq" -gt "$before_seq" ] 2>/dev/null; then
+    return 0
+  fi
   case "$state" in
     ""|idle|no_agent) ;;
-    *) return 0 ;;
+    *)
+      case "$before_state" in
+        ""|idle|no_agent) return 0 ;;
+      esac
+      return 1
+      ;;
   esac
   pane="$(printf '%s' "$agent_json" | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
   [ -n "$pane" ] || pane="$target"
   visible="$(herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
   [ -n "$visible" ] || return 1
-  [ -n "$marker" ] && printf '%s' "$visible" | grep -Fq -- "$marker" && return 0
+  [ -n "$probe" ] && printf '%s' "$visible" | grep -Fq -- "$probe" && return 0
   return 1
 }
 
-# send_prompt <agent> <text> -- deliver a prompt and verify it took effect:
-# herdr reports agent_prompt_stalled when the input did not lead to a working
-# agent (e.g. the TUI was still booting); retry with backoff until the budget
-# BOSS_AGENT_PROMPT_TIMEOUT_MS is used up. A stalled response is checked
-# against the pane and the agent state first, so a fast turn is not sent twice.
+# send_prompt <agent> <text> [<delivery-marker>] -- deliver a prompt and verify
+# it took effect: herdr reports agent_prompt_stalled when the input did not lead
+# to a working agent (e.g. the TUI was still booting); retry with backoff until
+# the budget BOSS_AGENT_PROMPT_TIMEOUT_MS is used up. A stalled or timed-out
+# response is checked against evidence from this submission first, so a fast
+# turn is not sent twice and an earlier round cannot satisfy a new one.
 send_prompt() {
-  local agent="$1" text="$2" out rc code deadline wait_s now
+  local agent="$1" text="$2" marker="${3:-}" out rc code deadline wait_s now remaining rpc_timeout
+  local before_json before_seq before_state
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
   wait_s="$BOSS_AGENT_PROMPT_RETRY_S"
   while :; do
-    out="$(herdr agent prompt "$agent" "$text" --wait --until working --timeout 30000 2>&1)"
+    now="$(now_ms)"
+    remaining=$(( deadline - now ))
+    [ "$remaining" -gt 0 ] || break
+    rpc_timeout=$(( remaining < 30000 ? remaining : 30000 ))
+    [ "$rpc_timeout" -ge 1000 ] || rpc_timeout=1000
+    before_json="$(herdr agent get "$agent" 2>/dev/null || true)"
+    before_seq="$(printf '%s' "$before_json" | jq -r '.result.agent.state_change_seq // empty' 2>/dev/null || true)"
+    before_state="$(printf '%s' "$before_json" | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+    out="$(herdr agent prompt "$agent" "$text" --wait --until working --timeout "$rpc_timeout" 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
       return 0
@@ -659,12 +682,18 @@ send_prompt() {
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     case "$code" in
       agent_prompt_stalled|timeout)
-        if prompt_delivery_check "$agent" "$text"; then
-          log "prompt reported $code but the pane shows it was delivered; not resending"
+        if prompt_delivery_check "$agent" "$text" "$marker" "$before_seq" "$before_state"; then
+          log "prompt reported $code but this submission was delivered; not resending"
           return 0
         fi
         now="$(now_ms)"
-        [ "$now" -lt "$deadline" ] || break
+        remaining=$(( deadline - now ))
+        [ "$remaining" -gt 0 ] || break
+        # Keep the sleep inside the remaining budget.
+        [ "$wait_s" -gt 0 ] || wait_s=1
+        if [ $(( wait_s * 1000 )) -gt "$remaining" ]; then
+          wait_s=$(( remaining / 1000 ))
+        fi
         log "prompt did not take effect yet ($code); retrying in ${wait_s}s"
         [ "$wait_s" -gt 0 ] && sleep "$wait_s"
         wait_s=$(( wait_s * 2 ))
@@ -878,8 +907,11 @@ cmd_dispatch() {
   ensure_config
 
   local runner project wt_mode want_worktree max_parallel touches_json='[]' declared=false
-  runner="$(resolve_role_runner apply "$runner_name")" || exit 1
   project="$(resolve_project "$project_name")" || exit 1
+  # Manual dispatch also honors the change's mission bullet. The explicit
+  # --runner is still first; change_runner_bullet returns empty when none.
+  [ -n "$runner_name" ] || runner_name="$(change_runner_bullet "$project" "$change")"
+  runner="$(resolve_role_runner apply "$runner_name")" || exit 1
   max_parallel="$(mission_max_parallel)" || exit 1
   wt_mode="$(mission_worktree_mode)" || exit 1
   want_worktree="$(resolve_worktree_flag "$wt_mode" "$wt_flag" "$no_wt_flag" "$max_parallel")" || exit 1

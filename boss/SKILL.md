@@ -40,7 +40,9 @@ prompt MUST BEGIN with the `/opsx-explore` slash command; a prose instruction to
 "run the openspec-explore skill first" is not enough. The `boss-plan` profile
 runs that slash command first, settles the questions with the operator, each with a recommendation, and only then writes the change with `/opsx-propose
 <change>` (proposal, design, specs and tasks). Add `--runner <name>` to
-override `[roles.plan]` for one plan.
+override `[roles.plan]` for one plan. Claude Code uses `/opsx:explore` and
+`/opsx:propose`; the runtime rejects a prompt that begins with the other
+engine's command.
 
 Exploration never happens in the Explorer's own seat: hand the questions over
 instead of thinking them through here and then asking for a proposal.
@@ -220,8 +222,10 @@ and follows the OpenSpec apply skill; the skill owns the steps and calls the
 other OpenSpec skills it needs.
 
 A dispatch runs the installed runtime, never the repository branch you are
-reading. After a merged runtime change, run `./install.sh` and check
-`boss --version` before the next ACP dispatch. The apply state must show
+reading. After a merged runtime change, run `./install.sh` from the merged base
+and check `boss --version` before the next ACP dispatch. Never run the installer
+from an unmerged change worktree: it replaces the live runtime with branch code.
+The apply state must show
 `transport: "acp"`, the runner's `acp.model` and `acp.mode: null`; otherwise the
 dispatch came from an older runtime and keeps the old behaviour, including
 world-readable transcripts and no permission queueing.
@@ -1029,9 +1033,11 @@ or a tab. It is additive and no longer used by this skill for plan or review.
   independent review. The root `opencode.jsonc` model does not retain a
   `#variant`, so pin it here or on the agent/session.
 
-Claude Opus runs on the Claude subscription. When its weekly quota is exhausted
-the runtime reports the failure and starts nothing; switch `[roles.plan]` or
-`[roles.review]` to the GPT runner instead of retrying the same quota.
+Claude Opus runs on the Claude subscription. If its weekly quota is exhausted
+the tab start fails with `agent_not_ready` and the pane tail, or the quota
+message stays visible in the tab; the runtime does not detect quota itself and
+no plan or review turn runs. Switch `[roles.plan]` or `[roles.review]` to the
+GPT runner instead of retrying the same quota.
 
 ## Guardrails
 

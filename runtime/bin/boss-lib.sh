@@ -17,6 +17,9 @@ BOSS_INBOX_DIR="$BOSS_STATE_DIR/inbox"
 BOSS_WORKTREES_DIR="$BOSS_STATE_DIR/worktrees"
 # Trial records for metered models (model-selection capability).
 BOSS_MODELS_DIR="$BOSS_STATE_DIR/models"
+# Sidecar state for the live review tab: the runner and vendor that the tab
+# actually started with, so a later reuse cannot relabel it from configuration.
+BOSS_REVIEWS_DIR="$BOSS_STATE_DIR/reviews"
 
 # cpu_count -- number of online CPUs, or 1 when it cannot be determined.
 cpu_count() {
@@ -620,12 +623,14 @@ herdr_close_apply_tabs() {
   done <<<"$ids"
 }
 
-# herdr_close_review_tab <change> [<workspace-id>] -- close every tab that
-# belongs to the change's review agent: a living agent named review-<change>,
-# and tabs labelled that way in the given workspace. Prints each closed tab id,
-# one per line; never fails.
+# herdr_close_review_tab <change> <workspace-id> <checkout-root> -- close the
+# review tab that belongs to this change and checkout. The agent name alone is
+# not enough: another project can have the same change slug, so a match also
+# requires the workspace and a cwd under the apply/worktree root. A label match
+# is used only inside the given workspace, never globally. Prints each tab id
+# whose close succeeded; a failed close is not reported as closed.
 herdr_close_review_tab() {
-  local change="$1" ws="${2:-}" name norm agents tabs ids id
+  local change="$1" ws="${2:-}" root="${3:-}" name norm agents tabs ids id
   name="$(review_agent_name "$change")"
   norm="$(normalize_name "$change")"
   agents="$(herdr agent list 2>/dev/null || true)"
@@ -633,24 +638,31 @@ herdr_close_review_tab() {
   tabs="$(herdr tab list 2>/dev/null || true)"
   [ -n "$tabs" ] || tabs='{}'
   ids="$(jq -rn --argjson a "$agents" --argjson t "$tabs" \
-    --arg name "$name" --arg label "review-$norm" --arg ws "$ws" --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
+    --arg name "$name" --arg label "review-$norm" --arg ws "$ws" --arg root "$root" \
+    --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
     (($a.result.agents // .agents // []) | map(select(type == "object"))) as $agents
     | (($t.result.tabs // .tabs // []) | map(select(type == "object"))) as $tabs
     | ( $agents
         | map(select(.name == $name)
               | select(.pane_id != $self)
-              | (.tab_id // ""))
-      ) + ( $tabs
-        | map(select(.label == $label)
               | select($ws == "" or (.workspace_id // "") == $ws)
+              | select($root == ""
+                       or (.cwd // "") == $root
+                       or ((.cwd // "") | startswith($root + "/")))
               | (.tab_id // ""))
-      )
+      ) + ( if $ws == "" then [] else
+            $tabs
+            | map(select(.label == $label)
+                  | select((.workspace_id // "") == $ws)
+                  | (.tab_id // ""))
+          end )
     | map(select(length > 0)) | unique | .[]' 2>/dev/null || true)"
   [ -n "$ids" ] || return 0
   while IFS= read -r id; do
     [ -n "$id" ] || continue
-    herdr tab close "$id" >/dev/null 2>&1 || true
-    printf '%s\n' "$id"
+    if herdr tab close "$id" >/dev/null 2>&1; then
+      printf '%s\n' "$id"
+    fi
   done <<<"$ids"
 }
 
@@ -825,7 +837,102 @@ engine_command() {
 # installed once per machine and operator-owned configuration can still point
 # at another file.
 claude_review_settings_path() {
-  printf '%s/claude-review.settings.json\n' "$(dirname "$BOSS_CONFIG")"
+  printf '%s/.config/openspec-boss/claude-review.settings.json\n' "$HOME"
+}
+
+# review_settings_for <runner-json> -- the Claude settings path a review runner
+# passes with --settings: its declared 'settings' or the installed default.
+review_settings_for() {
+  local settings
+  settings="$(printf '%s' "$1" | jq -r '.settings // empty')"
+  [ -n "$settings" ] || settings="$(claude_review_settings_path)"
+  printf '%s\n' "$settings"
+}
+
+# review_settings_validate <path> -- fail closed unless the settings file is
+# the read-only review policy: dontAsk, no broad Edit/Write, reviews/** allowed,
+# and no mutating openspec/test-script wildcard. The runtime checks the file it
+# will pass, so a wrong or missing file cannot silently run an unrestricted
+# review.
+review_settings_validate() {
+  local path="$1" problem=""
+  [ -n "$path" ] || die_json "review_settings_missing" "no Claude review settings file is configured"
+  [ -f "$path" ] || die_json "review_settings_missing" "the Claude review settings file $path does not exist" \
+    "$(jq -nc --arg p "$path" '{path: $p}')"
+  problem="$(jq -r '
+    (.permissions // {}) as $p
+    | ($p.allow // []) as $allow
+    | if ($p.defaultMode // "") != "dontAsk" then "defaultMode must be dontAsk"
+      elif ([ $allow[] | select(. == "Edit" or . == "Write") ] | length) > 0 then "a bare Edit/Write allow would permit code edits"
+      elif ([ $allow[] | select(. == "Edit(reviews/**)") ] | length) == 0 then "Edit(reviews/**) is missing"
+      elif ([ $allow[] | select(. == "Write(reviews/**)") ] | length) == 0 then "Write(reviews/**) is missing"
+      elif ([ $allow[] | select(. == "Bash(openspec:*)" or . == "Bash(*)") ] | length) > 0 then "a broad Bash allow can change the tree"
+      elif ([ $allow[] | select(test("^Bash\\(((\\./)?tests/run\\.sh|just test|npm test|pnpm test|yarn test|pytest|make test)")) ] | length) > 0 then "a project test command can write outside reviews/**"
+      else "" end' "$path" 2>/dev/null || printf 'invalid JSON')"
+  [ -z "$problem" ] || die_json "review_settings_invalid" "the Claude review settings file $path is not read-only: $problem" \
+    "$(jq -nc --arg p "$path" --arg m "$problem" '{path: $p, problem: $m}')"
+}
+
+# review_state_file_for <project> <change> -- the review tab sidecar path.
+review_state_file_for() {
+  printf '%s/%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$1")" "$(normalize_name "$2")"
+}
+
+# review_state_remove <project> <change> -- drop the sidecar after finish/park.
+review_state_remove() {
+  local file
+  file="$(review_state_file_for "$1" "$2")"
+  rm -f "$file" 2>/dev/null || true
+}
+
+# review_state_write <file> <json> -- atomically persist the review tab state.
+review_state_write() {
+  local file="$1" json="$2" tmp
+  mkdir -p "$(dirname "$file")" 2>/dev/null || true
+  tmp="$file.$$.tmp"
+  if printf '%s\n' "$json" | jq -c . >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    die_json "state_write" "cannot write the review state $file"
+  fi
+}
+
+# apply_vendor_from_state <state-file> -- the vendor the apply actually recorded
+# at dispatch time (.model.vendor/provider, then a provider/model prefix), or
+# empty for an older state without .model.
+apply_vendor_from_state() {
+  local state="$1" model declared vendor provider
+  model="$(jq -c '.model // null' "$state" 2>/dev/null || printf null)"
+  if [ -n "$model" ] && [ "$model" != "null" ]; then
+    declared="$(printf '%s' "$model" | jq -r '.declared // empty')"
+    vendor="$(printf '%s' "$model" | jq -r '.vendor // .provider // empty')"
+    [ -n "$vendor" ] || {
+      case "$declared" in */*) vendor="${declared%%/*}" ;; esac
+    }
+    [ -n "$vendor" ] && { printf '%s\n' "$vendor"; return 0; }
+  fi
+  printf '\n'
+}
+
+# review_independence_vendors <review-vendor> <apply-vendor> -- the same
+# decision as review_independence without re-deriving the vendors.
+review_independence_vendors() {
+  local rv="$1" av="$2" independent="null" gap="null"
+  if [ -n "$rv" ] && [ -n "$av" ]; then
+    if [ "$rv" = "$av" ]; then
+      independent=false
+      gap='"same_vendor"'
+    else
+      independent=true
+    fi
+  else
+    gap='"unknown_vendor"'
+  fi
+  jq -nc --arg rv "$rv" --arg av "$av" --argjson i "$independent" --argjson g "$gap" \
+    '{independent: $i, gap: $g,
+      review_vendor: (if $rv == "" then null else $rv end),
+      apply_vendor: (if $av == "" then null else $av end)}'
 }
 
 # engine_start_args <role> <runner-json> -- the start argv of a role tab, one
@@ -850,12 +957,17 @@ engine_start_args() {
         printf -- '--model\n%s\n' "$model"
       fi
       # A plan or review without its role profile would start a full-access
-      # agent. Default to the installed profile; an explicit agent wins.
+      # agent. Default to the installed profile; an explicit agent wins for a
+      # plan, while a review must use the read-only boss-review profile.
       if [ -z "$agent" ]; then
         case "$role" in
           plan) agent="boss-plan" ;;
           review) agent="boss-review" ;;
         esac
+      fi
+      if [ "$role" = "review" ] && [ "$agent" != "boss-review" ]; then
+        die_json "review_agent_invalid" "an OpenCode review must use the boss-review profile, got '$agent'" \
+          "$(jq -nc --arg a "$agent" '{agent: $a}')"
       fi
       [ -n "$agent" ] && printf -- '--agent\n%s\n' "$agent"
       printf -- '--prompt\n'
@@ -887,6 +999,9 @@ engine_start_args() {
         # running an unrestricted review.
         settings="$(claude_review_settings_path)"
       fi
+      if [ "$role" = "review" ]; then
+        review_settings_validate "$settings"
+      fi
       [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
       ;;
     *)
@@ -894,32 +1009,48 @@ engine_start_args() {
         "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
       ;;
   esac
+  return 0
 }
 
 # plan_prompt_for <kind> <scope> [<operator-prompt>] -- the planning prompt.
-# It always begins with the engine's explore command and names the propose
-# command only for the step after the exploration is complete.
+# The runtime owns the envelope: it always begins with the engine's explore
+# command, always tells the agent to settle the questions with the operator,
+# and always names the propose command only for the step after the exploration.
+# A custom prompt that starts with the other engine's explore command or with
+# propose is rejected instead of being sent with the wrong command.
 plan_prompt_for() {
-  local kind="$1" scope="$2" prompt="${3:-}" explore propose
-  explore="$(engine_command "$kind" explore)"
-  propose="$(engine_command "$kind" propose)"
-  if [ -z "$prompt" ]; then
-    printf '%s %s\n' "$explore" "$scope"
-    printf 'Explore the change and settle the open questions with the operator, each with a recommendation.\n'
-    printf 'Then run %s %s and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete.\n' "$propose" "$scope"
-    return 0
+  local kind="$1" scope="$2" prompt="${3:-}" explore propose other body=""
+  explore="$(engine_command "$kind" explore)" || return 1
+  propose="$(engine_command "$kind" propose)" || return 1
+  case "$kind" in
+    opencode) other="/opsx:explore" ;;
+    *) other="/opsx-explore" ;;
+  esac
+
+  if [ -n "$prompt" ]; then
+    case "$prompt" in
+      "$other"*) die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore" ;;
+      /opsx-explore*|/opsx:explore*)
+        case "$prompt" in
+          "$explore"*) ;;
+          *) die_json "plan_prompt_engine" "the plan prompt begins with the wrong explore command; use $explore" ;;
+        esac
+        ;;
+      /opsx-propose*|/opsx:propose*)
+        die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
+        ;;
+    esac
+    case "$prompt" in
+      "$explore"*) body="${prompt#"$explore"}" ;;
+      *) body="$prompt" ;;
+    esac
+    body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
   fi
-  case "$prompt" in
-    "$explore"*) ;;
-    *) prompt="$explore $scope
-$prompt" ;;
-  esac
-  case "$prompt" in
-    *"$propose"*) ;;
-    *) prompt="$prompt
-Then run $propose $scope and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete." ;;
-  esac
-  printf '%s\n' "$prompt"
+
+  printf '%s %s\n' "$explore" "$scope"
+  [ -n "$body" ] && printf '%s\n' "$body"
+  printf 'Explore the change and settle the open questions with the operator, each with a recommendation.\n'
+  printf 'Then run %s %s and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete.\n' "$propose" "$scope"
 }
 
 # review_prompt_for <change> <review-root> <review-json> <review-md> -- the
@@ -961,23 +1092,10 @@ runner_vendor_of() {
 # compact JSON {independent, gap, review_vendor, apply_vendor}. A same-vendor
 # pair is a gap, never an independent review.
 review_independence() {
-  local review="$1" apply="$2" cfg="$3" rv av independent="null" gap="null"
+  local review="$1" apply="$2" cfg="$3" rv av
   rv="$(runner_vendor_of "$review" "$cfg")"
   av="$(runner_vendor_of "$apply" "$cfg")"
-  if [ -n "$rv" ] && [ -n "$av" ]; then
-    if [ "$rv" = "$av" ]; then
-      independent=false
-      gap='"same_vendor"'
-    else
-      independent=true
-    fi
-  else
-    gap='"unknown_vendor"'
-  fi
-  jq -nc --arg rv "$rv" --arg av "$av" --argjson i "$independent" --argjson g "$gap" \
-    '{independent: $i, gap: $g,
-      review_vendor: (if $rv == "" then null else $rv end),
-      apply_vendor: (if $av == "" then null else $av end)}'
+  review_independence_vendors "$rv" "$av"
 }
 
 

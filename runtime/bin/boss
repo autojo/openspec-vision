@@ -177,6 +177,25 @@ ensure_config() {
       printf '# the agent should commit its work: apply = "… Commit when done."\n'
       printf 'apply = "%s"\n' "$(apply_template_for "$kind")"
     done
+    case " $found " in
+      *" opencode "*)
+        # The published contract defaults the apply role to the cheap DeepSeek
+        # runner. A fresh config therefore carries that runner and the role
+        # mapping; the global default still serves plan/review/boss until the
+        # operator adds their own [roles].
+        printf '\n[runners.opencode-deepseek]\n'
+        printf 'start = "acp"\n'
+        printf 'command = "opencode"\n'
+        printf 'model = "deepseek/deepseek-flash"\n'
+        printf 'effort = "max"\n'
+        printf 'mode = ""\n'
+        printf 'policy = "allow"\n'
+        printf 'isolate = false\n'
+        printf 'apply = "/opsx-apply {change}"\n'
+        printf '\n[roles]\n'
+        printf 'apply = "opencode-deepseek"\n'
+        ;;
+    esac
     printf '\n[projects]\n'
     printf '# shop = "~/work/shop"\n'
     printf '\n[missions]\n'
