@@ -4,7 +4,7 @@ description: Runs one existing OpenSpec change or a small ad-hoc batch from a ce
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.6.2"
+  version: "1.6.3"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -211,9 +211,10 @@ shutdown budget, even when the prompt is unanswered; no supervisor, socket or
 heartbeat file is left. `boss resume`
 calls `session/load` when the agent advertises it, and an
 `unresumable` result means use `boss retrigger` for an explicit new session. The
-apply prompt starts with the real OpenSpec apply command `/opsx-apply <change>`
-and follows the OpenSpec apply skill; the skill owns the steps and calls the
-other OpenSpec skills it needs.
+apply prompt hands the change to the OpenSpec CLI workflow
+(`openspec instructions apply --change <change> --json`); an ACP agent does not
+execute the editor-specific `/opsx-apply` recipe. A native or job apply prompt
+starts with the engine's `/opsx-apply` command instead.
 
 A dispatch runs the installed runtime, never the repository branch you are
 reading. After a merged runtime change, run `./install.sh` and check

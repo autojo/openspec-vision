@@ -4650,10 +4650,8 @@ check_eq "acp dispatch: heartbeat file" "true" \
   "$([ -f "$(jq -r '.acp.heartbeat_file' "$S1")" ] && echo true || echo false)"
 acp_prompt="$(jq -r '.acp.prompt' "$S1")"
 check_contains "acp prompt: change name" "acp-allow" "$acp_prompt"
-check_contains "acp prompt: real apply command" "/opsx-apply" "$acp_prompt"
-check_not_contains "acp prompt: no CLI recipe" "openspec instructions apply" "$acp_prompt"
-check_eq "acp prompt: one apply command" "1" \
-  "$(printf '%s' "$acp_prompt" | awk '{ n += gsub(/\/opsx-apply/, "") } END { print n+0 }')"
+check_contains "acp prompt: CLI workflow" "openspec instructions apply" "$acp_prompt"
+check_not_contains "acp prompt: no slash command" "/opsx" "$acp_prompt"
 check_contains "acp prompt: commit policy" "do not commit" "$acp_prompt"
 TR1="$(jq -r '.acp.transcript' "$S1")"
 check_contains "acp transcript: message update" "Hello from fake" "$(cat "$TR1")"
@@ -5269,15 +5267,14 @@ check_eq "acp-event: still one wake" "1" "$(acp_count "$EEV" wake)"
 check_eq "acp-event: settled recorded" "1" "$(acp_count "$EEV" settled)"
 rm -f "$ESF"
 
-# 71. The ACP prompt starts with the real OpenSpec apply command.
+# 71. The ACP prompt is CLI-based and never assumes a slash command.
 pprompt="$(run_apply_lib compose_acp_apply_prompt "$AP" prompt-change "" "" "" \
   "Commit policy: do not commit." "End your turn." "")"
 check_contains "acp prompt unit: change" "prompt-change" "$pprompt"
-check_contains "acp prompt unit: real apply command" "/opsx-apply prompt-change" "$pprompt"
-check_not_contains "acp prompt unit: no CLI recipe" "openspec instructions apply" "$pprompt"
+check_contains "acp prompt unit: CLI apply" "openspec instructions apply" "$pprompt"
+check_not_contains "acp prompt unit: no slash" "/opsx" "$pprompt"
 pprompt="$(run_apply_lib compose_acp_apply_prompt "$AP" prompt-change "" "" "" "" "" "/opsx-apply prompt-change")"
-check_eq "acp prompt unit: slash template ignored" "1" \
-  "$(printf '%s' "$pprompt" | awk '{ n += gsub(/\/opsx-apply/, "") } END { print n+0 }')"
+check_not_contains "acp prompt unit: slash template ignored" "/opsx" "$pprompt"
 
 # 72. End-to-end: dispatch -> blocked -> answer -> end_turn -> status -> finish.
 make_change "$AP" acp-e2e '- [ ] 1.1 Do the work.'
@@ -5634,7 +5631,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.6.2" "1.6.2" "$out"
+check_contains "runtime: --version names 1.6.3" "1.6.3" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"

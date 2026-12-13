@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.3
+
+### Fixed
+
+- An ACP apply prompt is back on the OpenSpec CLI workflow
+  (`openspec instructions apply --change <change> --json`). An ACP agent does
+  not execute the editor-specific `/opsx-apply` recipe, so the slash-command
+  prompt from 1.6.1 produced an empty `end_turn` without a single tool call.
+  Native and job apply prompts keep the real `/opsx-apply` command.
+
 ## 1.6.2
 
 ### Fixed
