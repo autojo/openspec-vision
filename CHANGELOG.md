@@ -31,10 +31,10 @@
   refuses an ACP runner with `acp_session_unsupported`.
 - `boss finish` closes the `review-<change>` tab in addition to the apply tab,
   for a base checkout and a worktree finish.
-- A stalled prompt is verified against the pane output and the agent state
-  before a retry. Every submission carries a one-off tag, so a fast turn is not
-  sent twice and a changed pane without the tag is not resent; an undelivered
-  prompt is still retried within the budget.
+- A stalled prompt is verified against the pane output and the agent state.
+  Every submission carries a one-off tag; only a documented `agent_blocked`
+  rejection is retried. A stall or timeout without the tag reports
+  `prompt_delivery_unknown`, keeps the tab open and is not resent.
 - `boss plan start` drops `--selector` and `--agent`; `--runner` replaces them.
   `[jobs]` and `boss job` remain for compatibility and are no longer used by the
   skill for plan or review. The live `boss.toml` stays operator-owned.
@@ -52,8 +52,13 @@
   changed session is a visible gap and sends no prompt.
 - Review cleanup closes only the tab recorded for the project/change, excludes
   the whole caller tab, and keeps the ownership record when a close fails.
-- Prompt delivery is tied to the current submission by a one-off tag; a changed
-  pane without the tag is ambiguous and is not resent.
+- Prompt delivery is tied to the current submission by a one-off tag; a stall
+  or timeout without the tag is ambiguous and is not resent.
+- Review independence uses the apply's confirmed model, the ACP actual model on
+  a mismatch, and the reviewer model stored at start; stale or missing model
+  identity is an unknown gap.
+- A worktree finish excludes the whole verified caller tab and refuses to
+  remove a workspace that hosts it; a failed pane listing closes nothing.
 - Manual dispatch reads a `runner:` mission bullet; a fresh generated config
   sets the DeepSeek apply role; the tab fields (`variant`/`model#variant`,
   `agent`, `permission_mode`, `settings`) are documented.

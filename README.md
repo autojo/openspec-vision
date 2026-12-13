@@ -623,8 +623,9 @@ fields keeps the base-checkout behaviour.
 `boss finish` verifies the worktree, merges `boss/<change>` into the base
 (`--ff-only` when the base is still at `base_head`, otherwise a `--no-ff`
 merge), runs the configured or detected test command on the merged base, then
-closes every tab of the worktree workspace, removes the worktree, deletes the
-branch and the state:
+closes every tab of the worktree workspace except the verified caller tab,
+removes the worktree, deletes the branch and the state. A finish that would
+remove a workspace hosting the caller tab refuses with `caller_in_workspace`:
 
 ```bash
 boss finish <change> --project <name|path>
@@ -646,7 +647,8 @@ branch as `park/<change>-<timestamp>` and then removes the worktree, the
 `boss/<change>` branch and the state, so the next dispatch starts clean. A later
 `boss finish` cleans up either kept path. Closing the worktree tabs covers stale
 tabs from earlier dispatches, not only the recorded one, and never touches
-unrelated tabs in the base workspace.
+unrelated tabs in the base workspace. The caller's whole tab is excluded even
+when the caller sits in a later split, and a failed pane listing closes nothing.
 
 `boss park` keeps the worktree and branch for the human handoff. `boss resume`
 reuses the same worktree and branch and starts a fresh agent there; `boss
@@ -1028,11 +1030,13 @@ only `--standalone` honours it. The tab adapters therefore pin the model and
 effort in the start argv instead of a per-tab environment, and a per-tab
 `--standalone` server would lose the shared session store.
 
-`send_prompt` verifies a stalled prompt before retrying: every submission
+`send_prompt` verifies a stalled prompt before deciding: every submission
 carries a one-off delivery tag, and it reads the pane for that tag and checks
-the agent state. A delivered prompt is never sent twice; a changed pane without
-the tag is ambiguous and fails instead of resending, and only an unchanged pane
-with an idle agent is retried within the prompt budget.
+the agent state. Only a documented rejection before input (`agent_blocked`) is
+retried. A stall or timeout without the tag is ambiguous: it reports
+`prompt_delivery_unknown`, keeps the tab open and never resends.
+A delivered prompt is never sent twice; a new tag, or a working state that did
+not predate the submission, counts as delivered.
 
 - **OpenCode V2** uses one shared background server. Boss adds the native
   `--auto` flag when the runner has no explicit `args` (or `args = []`) and does

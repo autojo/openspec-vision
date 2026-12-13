@@ -33,16 +33,31 @@ default SHALL be the cheap DeepSeek runner.
 
 ### Requirement: Review independence
 
-The review runner SHALL use a different model vendor than the resolved apply
-runner. A same-vendor review SHALL be reported as a gap and SHALL NOT be called
-independent.
+The review SHALL use a different model vendor than the model the apply actually
+used in the reviewed round. The apply vendor SHALL come from a confirmed model
+or, on an ACP mismatch, the actual model; an unpinned, unknown or stale
+confirmation SHALL be reported as a gap and SHALL NOT be called independent.
+A reused review SHALL be certified from the reviewer model stored when the
+session started.
 
 #### Scenario: Same-vendor review is a gap
 
-- **WHEN** the resolved review runner uses the same vendor as the resolved apply
-  runner
+- **WHEN** the resolved review runner uses the same vendor as the apply's
+  confirmed or actual model
 - **THEN** the result reports the review as a gap and does not call it
   independent
+
+#### Scenario: Stale confirmation is not authoritative
+
+- **WHEN** the apply's confirmed model is DeepSeek but its actual model is
+  OpenAI
+- **THEN** the review compares against OpenAI, and an OpenAI reviewer is a gap
+
+#### Scenario: Reused reviewer changed model
+
+- **WHEN** a reused review tab carries a different stored reviewer model
+- **THEN** the result uses that model's vendor, not a cached vendor or the
+  configured runner
 
 ### Requirement: Plan starts in its own Herdr tab
 
@@ -133,6 +148,8 @@ fail instead of guessing a spelling.
 The plan tab SHALL be created in the boss workspace. Apply and review tabs SHALL
 use the apply workspace, the project checkout or the worktree workspace, and a
 worktree apply SHALL keep its own workspace so `max_parallel` remains available.
+A removing finish SHALL exclude the whole verified caller tab and SHALL refuse
+to remove a workspace that hosts it.
 
 #### Scenario: Plan stays with the boss
 
@@ -150,18 +167,36 @@ worktree apply SHALL keep its own workspace so `max_parallel` remains available.
 - **THEN** each worktree apply has its own workspace and neither blocks the
   other
 
-### Requirement: Prompt delivery is verified before retry
+#### Scenario: Finish keeps the caller tab
+
+- **WHEN** a removing finish would delete a workspace that hosts the verified
+  caller tab
+- **THEN** finish refuses to remove that workspace and keeps the state
+
+### Requirement: Prompt delivery is confirmed before any retry
 
 When a Herdr prompt returns `agent_prompt_stalled` or a timeout, the runtime
-SHALL check the pane output and the agent session before resending. If the
-prompt was delivered, it SHALL NOT send it again.
+SHALL treat an unchanged pane and an idle agent as unverified: it SHALL report
+`prompt_delivery_unknown`, keep the tab open and send nothing again. It SHALL
+retry only a documented rejection before input (`agent_blocked`) within the
+budget. A new occurrence of the submission tag, or a working state that did not
+predate the submission, SHALL count as delivery.
 
-#### Scenario: Fast turn was delivered
+#### Scenario: Fast turn without an echo
 
-- **WHEN** the agent answered so quickly that Herdr missed the working state
-- **THEN** the runtime records the prompt as delivered and does not resend it
+- **WHEN** the agent answers so quickly that it is idle again and the pane shows
+  no submission tag
+- **THEN** the runtime reports `prompt_delivery_unknown`, keeps the tab open and
+  does not resend the prompt
 
-#### Scenario: Prompt was not delivered
+#### Scenario: Documented rejection
 
-- **WHEN** the pane shows no trace of the prompt and the agent is still idle
-- **THEN** the runtime retries the prompt within its budget
+- **WHEN** Herdr rejects the prompt with `agent_blocked` before any input
+- **THEN** the runtime retries within its budget
+
+#### Scenario: Working state predates the submission
+
+- **WHEN** the agent was already working before the prompt and still shows no
+  submission tag
+- **THEN** the runtime reports ambiguity and does not treat that state as
+  delivery

@@ -170,12 +170,16 @@ case "${1:-} ${2:-}" in
     printf '{"result":{"agents":%s}}\n' "${HERDR_AGENTS_JSON:-[]}"
     ;;
   "pane list")
+    if [ "${HERDR_PANE_LIST_FAIL:-0}" = "1" ]; then
+      printf '%s\n' '{"error":{"code":"pane_list_failed","message":"stub pane list failure"}}'
+      exit 1
+    fi
     if [ -n "${HERDR_PANES_JSON:-}" ]; then
       panes_json="$HERDR_PANES_JSON"
       [ -f "$panes_json" ] && panes_json="$(cat "$panes_json")"
       printf '{"result":{"panes":%s}}\n' "$panes_json"
     else
-      printf '{"result":{"panes":[{"pane_id":"p-boss","workspace_id":"ws-1","cwd":"%s","foreground_cwd":"%s"}]}}\n' "$PWD" "$PWD"
+      printf '{"result":{"panes":[{"pane_id":"p-boss","tab_id":"tab-boss","workspace_id":"ws-1","cwd":"%s","foreground_cwd":"%s"}]}}\n' "$PWD" "$PWD"
     fi
     ;;
   "pane process-info")
@@ -256,6 +260,17 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$tn" >>"$timeout_file"
       if [ "$tn" -le "$HERDR_PROMPT_TIMEOUT_COUNT" ]; then
         printf '%s\n' '{"error":{"code":"timeout","message":"stub timeout"}}'
+        exit 1
+      fi
+    fi
+    if [ -n "${HERDR_PROMPT_BLOCKED_COUNT:-}" ]; then
+      blocked_file="${HERDR_PROMPT_BLOCKED_FILE:-$HOME/herdr-prompt-blocked}"
+      bn=0
+      [ -f "$blocked_file" ] && bn="$(wc -l <"$blocked_file" | tr -d ' ')"
+      bn=$((bn + 1))
+      printf '%s\n' "$bn" >>"$blocked_file"
+      if [ "$bn" -le "$HERDR_PROMPT_BLOCKED_COUNT" ]; then
+        printf '%s\n' '{"error":{"code":"agent_blocked","message":"stub blocked before input"}}'
         exit 1
       fi
     fi
@@ -858,6 +873,8 @@ run_boss() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_BLOCKED_COUNT="${HERDR_PROMPT_BLOCKED_COUNT:-}" \
+    HERDR_PROMPT_BLOCKED_FILE="${HERDR_PROMPT_BLOCKED_FILE:-}" \
     HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
     HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
     HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
@@ -908,6 +925,8 @@ run_boss_fail() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_BLOCKED_COUNT="${HERDR_PROMPT_BLOCKED_COUNT:-}" \
+    HERDR_PROMPT_BLOCKED_FILE="${HERDR_PROMPT_BLOCKED_FILE:-}" \
     HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
     HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
     HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
@@ -959,6 +978,8 @@ run_boss_state() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_BLOCKED_COUNT="${HERDR_PROMPT_BLOCKED_COUNT:-}" \
+    HERDR_PROMPT_BLOCKED_FILE="${HERDR_PROMPT_BLOCKED_FILE:-}" \
     HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
     HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
     HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
@@ -1010,6 +1031,8 @@ run_boss_fail_state() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_BLOCKED_COUNT="${HERDR_PROMPT_BLOCKED_COUNT:-}" \
+    HERDR_PROMPT_BLOCKED_FILE="${HERDR_PROMPT_BLOCKED_FILE:-}" \
     HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
     HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
     HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
@@ -1096,6 +1119,8 @@ run_apply_lib() {
     HERDR_PROMPT_LOG="${HERDR_PROMPT_LOG:-}" \
     HERDR_PROMPT_STALL_COUNT="${HERDR_PROMPT_STALL_COUNT:-}" \
     HERDR_PROMPT_STALL_FILE="${HERDR_PROMPT_STALL_FILE:-}" \
+    HERDR_PROMPT_BLOCKED_COUNT="${HERDR_PROMPT_BLOCKED_COUNT:-}" \
+    HERDR_PROMPT_BLOCKED_FILE="${HERDR_PROMPT_BLOCKED_FILE:-}" \
     HERDR_PROMPT_TIMEOUT_COUNT="${HERDR_PROMPT_TIMEOUT_COUNT:-}" \
     HERDR_PROMPT_TIMEOUT_FILE="${HERDR_PROMPT_TIMEOUT_FILE:-}" \
     HERDR_AGENT_STATE_SEQ="${HERDR_AGENT_STATE_SEQ:-}" \
@@ -6709,6 +6734,7 @@ check_eq "review tab: no job state" "0" \
 RSIDE="$RSTATE_R/reviews/$(run_lib sha1_hex "$P_ROLE")-job-apply.json"
 check_eq "review state: runner recorded" "review-gpt" "$(jq -r '.runner' "$RSIDE")"
 check_eq "review state: engine recorded" "opencode" "$(jq -r '.engine' "$RSIDE")"
+check_eq "review state: model recorded" "openai/gpt-6.2-sol" "$(jq -r '.review_model' "$RSIDE")"
 check_eq "review state: apply vendor recorded" "deepseek" "$(jq -r '.apply_vendor' "$RSIDE")"
 check_eq "review state: session recorded" "ses-review-1" "$(jq -r '.session_id' "$RSIDE")"
 
@@ -6725,6 +6751,15 @@ check_eq "review reuse: live vendor" "openai" "$(printf '%s' "$out" | jq -r '.re
 check_eq "review reuse: no new tab" "" "$(cat "$RTAB")"
 check_eq "review reuse: no new agent" "" "$(cat "$RSTART")"
 check_contains "review reuse: matched pane prompted" "pane-review-job-apply" "$(cat "$RPROMPT")"
+# The model stored at start certifies a reused session; a changed model wins
+# over the stale cached vendor.
+jq '.review_model="deepseek/deepseek-flash"' "$RSIDE" >"$RSIDE.tmp" && mv "$RSIDE.tmp" "$RSIDE"
+: >"$RPROMPT"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=pane-review-job-apply \
+  HERDR_PROMPT_LOG="$RPROMPT" run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --json)"
+check_eq "review reuse changed model: vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.review_vendor')"
+check_eq "review reuse changed model: gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+check_eq "review reuse changed model: independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
 # A conflicting --runner is refused instead of mislabelling the live session.
 err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=pane-review-job-apply \
   run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json 2>&1)"
@@ -6785,11 +6820,20 @@ out="$(BOSS_CONFIG="$TCONF_S_PROVIDERS" run_boss_state "$RSTATE_SP" review start
 check_eq "review provider gap: independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
 check_eq "review provider gap: gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
 check_eq "review provider gap: review vendor" "openai" "$(printf '%s' "$out" | jq -r '.review_vendor')"
-# An unpinned declaration is not authoritative: independence stays unknown.
+# A mismatch uses the ACP actual model, not the stale confirmed value.
+RSTATE_MM="$TMP/review-mismatch-state"; mkdir -p "$RSTATE_MM"
+make_review_state "$RSTATE_MM" "$P_ROLE" mismatch-apply
+MMSIDE="$RSTATE_MM/applies/$(run_lib sha1_hex "$P_ROLE")-mismatch-apply.json"
+jq '. + {model:{status:"mismatch",declared:"deepseek/deepseek-flash",confirmed:"deepseek/deepseek-flash",actual:"openai/gpt-6.2-sol",provider:"deepseek"}}' "$MMSIDE" >"$MMSIDE.tmp" && mv "$MMSIDE.tmp" "$MMSIDE"
+out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_MM" review start mismatch-apply --project "$P_ROLE" --json)"
+check_eq "review mismatch apply: actual vendor" "openai" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
+check_eq "review mismatch apply: same vendor gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+check_eq "review mismatch apply: independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
+# An unpinned state keeps a stale confirmed value, but it is not authoritative.
 RSTATE_UP="$TMP/review-unpinned-state"; mkdir -p "$RSTATE_UP"
 make_review_state "$RSTATE_UP" "$P_ROLE" unpinned-apply
 UPSIDE="$RSTATE_UP/applies/$(run_lib sha1_hex "$P_ROLE")-unpinned-apply.json"
-jq '. + {model:{status:"unpinned",declared:"deepseek/deepseek-flash",confirmed:null,provider:"deepseek"}}' "$UPSIDE" >"$UPSIDE.tmp" && mv "$UPSIDE.tmp" "$UPSIDE"
+jq '. + {model:{status:"unpinned",declared:"deepseek/deepseek-flash",confirmed:"deepseek/deepseek-flash",provider:"deepseek"}}' "$UPSIDE" >"$UPSIDE.tmp" && mv "$UPSIDE.tmp" "$UPSIDE"
 out="$(BOSS_CONFIG="$TCONF" run_boss_state "$RSTATE_UP" review start unpinned-apply --project "$P_ROLE" --json)"
 check_eq "review unpinned apply: independent" "null" "$(printf '%s' "$out" | jq -r '.independent')"
 check_eq "review unpinned apply: apply vendor" "null" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
@@ -6825,9 +6869,11 @@ err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" \
 check_contains "review ACP transport: error" "role_tab_acp_unsupported" "$err"
 check_eq "review ACP transport: no tab" "" "$(cat "$RTAB")"
 
-# Send prompt: delivery needs a new occurrence of the prompt marker. A stale
-# pane, an earlier round or an unrelated sequence change cannot hide a drop.
+# Send prompt: delivery needs a new occurrence of the prompt marker. Only the
+# documented agent_blocked rejection is retried; stall/timeout without evidence
+# is prompt_delivery_unknown and must not resend or close the tab.
 SP_LOG="$TMP/send-prompt.log"; SP_STALL="$TMP/send-prompt.stalls"
+SP_BLOCKED="$TMP/send-prompt.blocked"
 SP_PANE="$TMP/send-prompt.pane"; SP_SEQ="$TMP/send-prompt.seq"
 : >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"; printf '1\n' >"$SP_SEQ"
 HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
@@ -6836,12 +6882,22 @@ HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   HERDR_AGENT_STATE_SEQ=1 HERDR_AGENT_SEQ_FILE="$SP_SEQ" HERDR_AGENT_SEQ_BUMP=1 \
   BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "Apply add-auth now"
 check_eq "send prompt fast: delivered once" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+# A fast turn that answered before an echo and is idle again is unverifiable.
 : >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"
-HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=working HERDR_PROMPT_LOG="$SP_LOG" \
+err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
   HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
-  run_apply_lib send_prompt p-send "Apply add-auth now"
-check_eq "send prompt absent echo but working: delivered once" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+  run_apply_lib send_prompt p-send "fast accepted turn" 2>&1)"
+check_contains "send prompt fast no echo: unknown" "prompt_delivery_unknown" "$err"
+check_eq "send prompt fast no echo: no resend" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+# A dropped prompt to an agent that was already working is also ambiguous.
+: >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"
+err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=working HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "dropped to working" 2>&1)"
+check_contains "send prompt predating working: unknown" "prompt_delivery_unknown" "$err"
+check_eq "send prompt predating working: no resend" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
 # Unrelated new output with an old marker is ambiguous: no blind resend.
 : >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"
 err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
@@ -6850,38 +6906,58 @@ err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG
   BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "old marker output" 2>&1)"
 check_contains "send prompt ambiguous output: error" "prompt_delivery_unknown" "$err"
 check_eq "send prompt ambiguous output: one RPC" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
-: >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"
-HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
-  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
-  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
-  run_apply_lib send_prompt p-send "Apply add-auth now"
-check_eq "send prompt undelivered: retried" "2" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
-# The same review SHA is already in the pane: a new occurrence is required.
-: >"$SP_LOG"; rm -f "$SP_STALL"; printf 'sha-abc review\n' >"$SP_PANE"
-HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
-  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
-  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
-  run_apply_lib send_prompt p-send "sha-abc review" "sha-abc"
-check_eq "send prompt stale SHA: retried" "2" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
 # A sequence increment without new pane text is not delivery.
 : >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"; printf '1\n' >"$SP_SEQ"
-HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
   HERDR_PANE_READ_FILE="$SP_PANE" HERDR_AGENT_STATE_SEQ=1 \
   HERDR_AGENT_SEQ_FILE="$SP_SEQ" HERDR_AGENT_SEQ_BUMP=1 \
-  BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "Apply add-auth now"
-check_eq "send prompt sequence only: retried" "2" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
-# A timeout is checked the same way; the echoed prompt proves delivery.
+  BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "sequence only" 2>&1)"
+check_contains "send prompt sequence only: unknown" "prompt_delivery_unknown" "$err"
+check_eq "send prompt sequence only: no resend" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+# The same review SHA is already in the pane: a new occurrence is required.
+: >"$SP_LOG"; rm -f "$SP_STALL"; printf 'sha-abc review\n' >"$SP_PANE"
+err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "sha-abc review" 2>&1)"
+check_contains "send prompt stale SHA: unknown" "prompt_delivery_unknown" "$err"
+check_eq "send prompt stale SHA: no resend" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+# An ambiguous stall keeps the tab open for the operator.
+: >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"
+SP_CLOSE="$TMP/send-prompt-close.log"; : >"$SP_CLOSE"
+err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_FAILED_TAB=tab-send BOSS_FAILED_PANE=p-send \
+  HERDR_TAB_CLOSE_LOG="$SP_CLOSE" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "keep the tab" 2>&1)"
+check_contains "send prompt keep tab: unknown" "prompt_delivery_unknown" "$err"
+check_eq "send prompt keep tab: not closed" "" "$(cat "$SP_CLOSE")"
+# A timeout with an echo is delivered; without one it is ambiguous.
 : >"$SP_LOG"; : >"$TMP/send-prompt.timeouts"; : >"$SP_PANE"
 HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
   HERDR_PROMPT_TIMEOUT_COUNT=1 HERDR_PROMPT_TIMEOUT_FILE="$TMP/send-prompt.timeouts" \
   HERDR_PANE_READ_FILE="$SP_PANE" HERDR_PANE_APPEND_FILE="$SP_PANE" \
-  BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "round-2 review" "round-2"
-check_eq "send prompt timeout: delivered once" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
-# Budget exhaustion stops after the first stalled RPC.
-: >"$SP_LOG"; rm -f "$SP_STALL"; : >"$SP_PANE"
+  BOSS_AGENT_PROMPT_RETRY_S=0 run_apply_lib send_prompt p-send "round-2 review"
+check_eq "send prompt timeout echo: delivered once" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+: >"$SP_LOG"; : >"$TMP/send-prompt.ambiguous-timeouts"; : >"$SP_PANE"
 err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
-  HERDR_PROMPT_STALL_COUNT=1000 HERDR_PROMPT_STALL_FILE="$SP_STALL" \
+  HERDR_PROMPT_TIMEOUT_COUNT=1 HERDR_PROMPT_TIMEOUT_FILE="$TMP/send-prompt.ambiguous-timeouts" \
+  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "ambiguous timeout" 2>&1)"
+check_contains "send prompt ambiguous timeout: unknown" "prompt_delivery_unknown" "$err"
+check_eq "send prompt ambiguous timeout: no resend" "1" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+# agent_blocked is rejected before input and is the only retried error.
+: >"$SP_LOG"; rm -f "$SP_BLOCKED"; : >"$SP_PANE"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_BLOCKED_COUNT=1 HERDR_PROMPT_BLOCKED_FILE="$SP_BLOCKED" \
+  HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "blocked once"
+check_eq "send prompt blocked: retried after rejection" "2" "$(grep -c '^agent prompt ' "$SP_LOG" || true)"
+# Repeated rejection exhausts the budget without ambiguity.
+: >"$SP_LOG"; rm -f "$SP_BLOCKED"; : >"$SP_PANE"
+err="$(HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$SP_LOG" \
+  HERDR_PROMPT_BLOCKED_COUNT=1000 HERDR_PROMPT_BLOCKED_FILE="$SP_BLOCKED" \
   HERDR_PANE_READ_FILE="$SP_PANE" BOSS_AGENT_PROMPT_TIMEOUT_MS=500 BOSS_AGENT_PROMPT_RETRY_S=0 \
   run_apply_lib send_prompt p-send "budget exhaustion" 2>&1)"
 check_contains "send prompt budget: fails" "prompt_failed" "$err"
@@ -6920,13 +6996,13 @@ CLEAN_STATE="$STATE/reviews"; mkdir -p "$CLEAN_STATE"
 CLEAN_SIDE="$CLEAN_STATE/$(run_lib sha1_hex "$P_ROLE")-cleanup-slug.json"
 jq -n --arg p "$P_ROLE" '{change:"cleanup-slug",project:$p,workspace_id:"ws-a",pane_id:"p-a",tab_id:"tab-a",agent:"review-cleanup-slug"}' >"$CLEAN_SIDE"
 CLOSE_DIRECT="$TMP/review-direct-close.log"; : >"$CLOSE_DIRECT"
-closed="$(HERDR_TAB_CLOSE_LOG="$CLOSE_DIRECT" run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
+closed="$(HERDR_PANE_ID= HERDR_TAB_CLOSE_LOG="$CLOSE_DIRECT" run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_eq "review cleanup: recorded tab" "tab-a" "$closed"
 check_contains "review cleanup: recorded close logged" "tab-a" "$(cat "$CLOSE_DIRECT")"
 # A same-label tab from a nested checkout is not recorded and stays open.
 NESTED_TABS="[{\"tab_id\":\"tab-a\",\"label\":\"review-cleanup-slug\",\"workspace_id\":\"ws-a\"},{\"tab_id\":\"tab-nested\",\"label\":\"review-cleanup-slug\",\"workspace_id\":\"ws-a\"}]"
 CLOSE_NESTED="$TMP/review-nested-close.log"; : >"$CLOSE_NESTED"
-closed="$(HERDR_TABS_JSON="$NESTED_TABS" HERDR_TAB_CLOSE_LOG="$CLOSE_NESTED" \
+closed="$(HERDR_PANE_ID= HERDR_TABS_JSON="$NESTED_TABS" HERDR_TAB_CLOSE_LOG="$CLOSE_NESTED" \
   run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_not_contains "review cleanup: nested checkout untouched" "tab-nested" "$(cat "$CLOSE_NESTED")"
 # The whole caller tab is excluded, even when the caller is in a later pane.
@@ -6938,10 +7014,51 @@ check_eq "review cleanup: caller tab excluded" "" "$closed"
 check_eq "review cleanup: caller tab not closed" "" "$(cat "$CLOSE_CALLER")"
 # A failed close is not reported and the caller keeps the sidecar.
 DEAD_CLOSE="$TMP/review-dead-close.log"; : >"$DEAD_CLOSE"
-closed="$(HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
+closed="$(HERDR_PANE_ID= HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
   run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_eq "review cleanup: failed close not reported" "" "$closed"
 check_eq "review cleanup: failed close keeps sidecar" "1" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
+# A failed pane listing is not an empty list: no close, keep the record.
+FAIL_RCLOSE="$TMP/review-failed-list-close.log"; : >"$FAIL_RCLOSE"
+rc=0
+closed="$(HERDR_PANE_LIST_FAIL=1 BOSS_CALLER_PANE=p-caller HERDR_TAB_CLOSE_LOG="$FAIL_RCLOSE" \
+  run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)" || rc=$?
+check_eq "review cleanup failed list: rc" "1" "$rc"
+check_eq "review cleanup failed list: not closed" "" "$(cat "$FAIL_RCLOSE")"
+check_eq "review cleanup failed list: keeps sidecar" "1" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
+# 11.3: the apply sweep excludes the whole caller tab, also in a second split.
+SPLIT_TABS="[{\"tab_id\":\"tab-split\",\"label\":\"apply-split\",\"workspace_id\":\"ws-wt\"},{\"tab_id\":\"tab-other\",\"label\":\"apply-split\",\"workspace_id\":\"ws-wt\"}]"
+SPLIT_PANES="[{\"pane_id\":\"p-first\",\"tab_id\":\"tab-split\",\"workspace_id\":\"ws-wt\",\"cwd\":\"/wt\"},{\"pane_id\":\"p-caller\",\"tab_id\":\"tab-split\",\"workspace_id\":\"ws-wt\",\"cwd\":\"/wt\"},{\"pane_id\":\"p-other\",\"tab_id\":\"tab-other\",\"workspace_id\":\"ws-wt\",\"cwd\":\"/wt\"}]"
+SPLIT_CLOSE="$TMP/apply-split-close.log"; : >"$SPLIT_CLOSE"
+closed="$(BOSS_CALLER_PANE=p-caller HERDR_PANES_JSON="$SPLIT_PANES" HERDR_TABS_JSON="$SPLIT_TABS" \
+  HERDR_TAB_CLOSE_LOG="$SPLIT_CLOSE" run_lib herdr_close_apply_tabs /wt apply-split ws-wt "" "")"
+check_not_contains "apply sweep: caller second split untouched" "tab-split" "$(cat "$SPLIT_CLOSE")"
+check_contains "apply sweep: other tab closed" "tab-other" "$(cat "$SPLIT_CLOSE")"
+# A failed pane listing closes nothing and reports that it could not verify.
+FAIL_ACLOSE="$TMP/apply-failed-list-close.log"; : >"$FAIL_ACLOSE"
+rc=0
+closed="$(HERDR_PANE_LIST_FAIL=1 BOSS_CALLER_PANE=p-caller HERDR_TABS_JSON="$SPLIT_TABS" \
+  HERDR_TAB_CLOSE_LOG="$FAIL_ACLOSE" run_lib herdr_close_apply_tabs /wt apply-split ws-wt "" "")" || rc=$?
+check_eq "apply sweep failed list: rc" "1" "$rc"
+check_eq "apply sweep failed list: no close" "" "$(cat "$FAIL_ACLOSE")"
+# A removing finish refuses a worktree workspace that hosts the caller tab.
+P_CW="$TMP/project-caller-ws"; make_git_project "$P_CW"
+make_change "$P_CW" caller-ws '- [ ] 1.1 Code.'
+plan_commit "$P_CW" caller-ws >/dev/null
+CWST="$TMP/caller-ws-state"; mkdir -p "$CWST/applies"
+CWWT="$TMP/caller-ws-worktree"; mkdir -p "$CWWT"
+jq -n --arg p "$P_CW" --arg wt "$CWWT" \
+  '{change:"caller-ws",project:$p,worktree:$wt,branch:"boss/caller-ws",
+    worktree_workspace:"ws-1",pane_id:"p-gone",tab_id:"tab-cw",
+    waiter_pid:null,commit_policy:"explorer",merge_state:"none",merged:false,
+    merge_test:"not_run"}' \
+  >"$CWST/applies/$(run_lib sha1_hex "$P_CW")-caller-ws.json"
+CW_REMOVE="$TMP/caller-ws-remove.log"; : >"$CW_REMOVE"
+err="$(HERDR_WORKTREE_REMOVE_LOG="$CW_REMOVE" \
+  run_boss_fail_state "$CWST" finish caller-ws --project "$P_CW" 2>&1)"
+check_contains "finish caller workspace: refused" "caller_in_workspace" "$err"
+check_eq "finish caller workspace: no removal" "" "$(cat "$CW_REMOVE")"
+check_eq "finish caller workspace: state kept" "1" "$([ -f "$CWST/applies/$(run_lib sha1_hex "$P_CW")-caller-ws.json" ] && printf 1 || printf 0)"
 # A failed close keeps the ownership record for a later retry.
 FINST2="$TMP/finish-review-state2"; mkdir -p "$FINST2/applies"
 jq -n --arg p "$P_ROLE" '{change:"finish-review2",project:$p,workspace_id:"ws-1",

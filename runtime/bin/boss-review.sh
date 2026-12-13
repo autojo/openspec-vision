@@ -314,7 +314,7 @@ cmd_review_start() {
   # without .model is unknown: substituting today's role/default would compare
   # the review against a configuration that never applied the change.
 
-  local review_runner kind requested_vendor independence independent gap
+  local review_runner kind requested_model requested_vendor independence independent gap
   independence="null"; independent="null"; gap="null"
 
   local reviewed_sha review_json review_md
@@ -373,9 +373,14 @@ cmd_review_start() {
       fi
     fi
     if [ "$matched" = "1" ]; then
+      local stored_model
       runner_out="$(printf '%s' "$rs_json" | jq -r '.runner // empty')"
       engine_out="$(printf '%s' "$rs_json" | jq -r '.engine // empty')"
-      review_vendor_out="$(printf '%s' "$rs_json" | jq -r '.review_vendor // empty')"
+      # The reviewer model pinned at start is the only model identity a reused
+      # session carries; a missing model is an unknown workflow, not the stale
+      # vendor cached in an old sidecar.
+      stored_model="$(printf '%s' "$rs_json" | jq -r '.review_model // empty')"
+      review_vendor_out="$(vendor_for_model "$stored_model" "$(config_json)")"
       independence="$(review_independence_vendors "$review_vendor_out" "$apply_vendor")"
       independent="$(printf '%s' "$independence" | jq -c '.independent')"
       gap="$(printf '%s' "$independence" | jq -c '.gap')"
@@ -393,7 +398,8 @@ cmd_review_start() {
   else
     review_runner="$(resolve_role_runner review "$runner_name")" || exit 1
     kind="$(printf '%s' "$review_runner" | jq -r '.kind // empty')"
-    requested_vendor="$(runner_vendor_of "$review_runner" "$(config_json)")"
+    requested_model="$(printf '%s' "$review_runner" | jq -r '.model // empty')"
+    requested_vendor="$(vendor_for_model "$requested_model" "$(config_json)")"
     independence="$(review_independence_vendors "$requested_vendor" "$apply_vendor")"
     independent="$(printf '%s' "$independence" | jq -c '.independent')"
     gap="$(printf '%s' "$independence" | jq -c '.gap')"
@@ -443,13 +449,14 @@ cmd_review_start() {
         --arg workspace "$workspace_id" --arg agent "$agent_name" \
         --arg pane "$pane_id" --arg tab "$tab_id" \
         --arg runner "$runner_out" --arg engine "$engine_out" \
-        --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
+        --arg rm "$requested_model" --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
         --arg am "$apply_model" --arg sha "$reviewed_sha" --arg sid "$started_session" \
         --argjson independent "$independent" --argjson gap "$gap" \
         '{change: $change, project: $project, workspace_id: $workspace,
           agent: $agent, pane_id: $pane, tab_id: $tab,
           runner: (if $runner == "" then null else $runner end),
           engine: (if $engine == "" then null else $engine end),
+          review_model: (if $rm == "" then null else $rm end),
           review_vendor: (if $rv == "" then null else $rv end),
           apply_vendor: (if $av == "" then null else $av end),
           apply_model: (if $am == "" then null else $am end),

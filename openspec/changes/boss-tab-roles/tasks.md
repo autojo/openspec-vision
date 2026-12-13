@@ -211,6 +211,44 @@
 - [x] 10.8 Run `./tests/run.sh` synchronously and `openspec validate --all
       --strict`, mark 10.1-10.8, and report. Do not run `./install.sh`.
 
+## 11. Final P1 fixes
+
+- [x] 11.1 Delivery: retry only on positive evidence of rejection. On a stall
+      or timeout with an unchanged pane and an idle agent, report
+      `prompt_delivery_unknown`, keep the tab and send nothing again; on a
+      working state that predates the submission, also report ambiguity. Test a
+      fast accepted turn with no echo, a dropped prompt to an already-working
+      agent and the ambiguous timeout.
+- [x] 11.2 Independence: certify the review from the actual per-round model
+      identity, not the configured runner or a stale `confirmed` value. Use the
+      ACP actual model on a mismatch and the reviewer model stored at start;
+      when it is unknown, report an unknown gap. Test a stale confirmation with
+      a different actual model and a reused session with a changed model.
+- [x] 11.3 Finish: carry the whole verified caller tab through the finish and
+      workspace-removal sweep, not just the first pane or the inherited pane.
+      Refuse to remove a workspace that contains the caller tab. Test a caller
+      in a second split and a failed pane listing.
+
+## Accepted gaps (operator scope)
+
+The remaining round-4 P2 findings are accepted and not fixed in this change:
+
+- A fresh generated config defaults to the metered DeepSeek ACP runner without
+  its catalog entry, spend limit or trial; the operator adds the `[models]`
+  entry before the first metered dispatch.
+- A session ID that arrives after the first review prompt can leave the
+  reviewer `unverified`; the operator closes and restarts the review tab.
+- The prompt preflight probes can exceed a very small shared budget; the
+  default 90 s budget is unaffected.
+- A startup dialog that hides the ready marker may fail before its handler; the
+  operator answers it in the tab.
+- The retained `boss job` reviewer now relies on its prompt, not a permission
+  boundary; the job API stays additive.
+- Vision P2 plans in its own session while the boss plan tab is the boss route;
+  the two planning workflows are documented separately.
+- The scope assertions read the active `boss-agent-tabs` delta; archiving this
+  change moves the file and needs a follow-up test update.
+
 ## Workflow follow-up
 
 - Archive the change after the review passes and the branch is merged.

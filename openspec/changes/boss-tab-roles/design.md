@@ -109,17 +109,27 @@ The OpenCode review uses the `boss-review` profile; Claude uses the runner's
 reviewer not to edit code, but the runtime does not enforce a write boundary on
 either engine. Project tests stay on the Explorer side.
 
+Independence is certified from the model that actually did the work: the
+apply's confirmed model, or the ACP `.actual` model when the state records a
+mismatch, and the reviewer model stored in the review sidecar at start. A
+stale confirmed value, an unpinned model or a sidecar without a reviewer model
+is an unknown gap, never an independent review.
+
 ### 6. Prompt delivery is confirmed from the pane
 
-`send_prompt` currently retries on `agent_prompt_stalled`. The spike showed a
-fast DeepSeek turn answering in under a second while Herdr still reported the
-stall, so a blind retry would send the prompt twice. The new check reads the
-pane output and looks for the prompt's first line or a short delivery marker,
-and treats a match, or an agent state that left `idle`, as delivered. Only an
-unchanged pane and an `idle` agent trigger the retry.
+`send_prompt` gives every submission a one-off delivery tag and reads the pane
+and the agent state before deciding. Only Herdr's documented `agent_blocked`
+rejection, which happens before any input, is retried. A stall or timeout with
+no tag is ambiguous: a fast DeepSeek turn answers in under a second and can be
+idle again without an echo, so the runtime reports `prompt_delivery_unknown`,
+keeps the tab open and sends nothing again. A new tag, or a working state that
+did not predate the submission, counts as delivered.
 
 *Alternative rejected:* dropping `--wait` loses the blocked/working signal the
 apply path relies on.
+
+*Alternative rejected:* retrying an unchanged idle pane assumes the prompt was
+dropped; it can duplicate a fast accepted turn.
 
 ### 7. Workspace placement
 
@@ -136,6 +146,16 @@ The additive `boss job` command, `[jobs]` and the `boss-plan` profile remain for
 compatibility, but the skill no longer starts a job for plan or review. The
 live `boss.toml` is operator-owned; the change ships documentation and tests,
 not an edit to the live file.
+
+### 9. Finish never removes the caller's workspace
+
+`boss finish` resolves the whole tab that hosts the verified caller and carries
+it through the review close and the worktree sweep. A tab is excluded by its
+tab id, not by a first-pane or inherited-pane match. If the caller's tab lives
+in the worktree workspace that a removing finish would delete, finish refuses
+with `caller_in_workspace` and keeps the state and worktree. A failed pane
+listing is not treated as an empty tab list: the sweep stops before a removal
+that cannot prove the caller is safe.
 
 ## Risks / Trade-offs
 

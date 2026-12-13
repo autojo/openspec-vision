@@ -641,13 +641,16 @@ pane_snapshot() {
 
 # send_prompt <agent> <text> -- deliver a prompt and verify it took effect.
 # Every submission carries a unique delivery tag; the pane must show a new
-# occurrence of that tag. An unchanged idle pane is retried, but a changed pane
-# without the tag (a wrapped/scrolled echo or unrelated output) is ambiguous and
-# fails instead of blindly sending the prompt twice. All probes are bounded and
-# the RPC timeout is recomputed immediately before sending.
+# occurrence of that tag. Only a documented rejection (agent_blocked, before
+# any input) is retried. A stall or timeout without the tag is ambiguous: a fast
+# turn may have answered without an echo, or the prompt may have been dropped,
+# so report prompt_delivery_unknown and keep the tab instead of sending the
+# prompt twice. A working state is accepted only when it did not predate the
+# submission. All probes are bounded and the RPC timeout is recomputed
+# immediately before sending.
 send_prompt() {
   local agent="$1" text="$2" out rc code deadline wait_s now remaining rpc_timeout
-  local before after before_count before_hash after_count after_hash state nonce send_text
+  local before after before_count after_count after_hash state before_state nonce send_text
   local probe
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
   send_text="$text
@@ -662,7 +665,7 @@ Delivery tag (ignore): $nonce"
     [ "$remaining" -gt 0 ] || break
     before="$(pane_snapshot "$agent" "$probe")"
     before_count="${before%% *}"
-    before_hash="${before#* }"
+    before_state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
     now="$(now_ms)"
     remaining=$(( deadline - now ))
     [ "$remaining" -gt 0 ] || break
@@ -675,6 +678,20 @@ Delivery tag (ignore): $nonce"
     fi
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     case "$code" in
+      agent_blocked)
+        # Documented rejection before any input: the only safe retry.
+        now="$(now_ms)"
+        remaining=$(( deadline - now ))
+        [ "$remaining" -gt 0 ] || break
+        [ "$wait_s" -gt 0 ] || wait_s=1
+        if [ $(( wait_s * 1000 )) -gt "$remaining" ]; then
+          wait_s=$(( remaining / 1000 ))
+        fi
+        log "prompt was rejected before input ($code); retrying in ${wait_s}s"
+        [ "$wait_s" -gt 0 ] && sleep "$wait_s"
+        wait_s=$(( wait_s * 2 ))
+        [ "$wait_s" -gt 15 ] && wait_s=15
+        ;;
       agent_prompt_stalled|timeout)
         after="$(pane_snapshot "$agent" "$probe")"
         after_count="${after%% *}"
@@ -685,27 +702,19 @@ Delivery tag (ignore): $nonce"
         fi
         state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
         case "$state" in
-          ""|idle|no_agent) ;;
-          *)
-            log "prompt reported $code but the agent is $state; treating it as accepted"
-            return 0
+          working|blocked|done)
+            case "$before_state" in
+              idle|done)
+                log "prompt reported $code but the agent moved from '$before_state' to '$state'; treating it as accepted"
+                return 0
+                ;;
+            esac
             ;;
         esac
-        if [ "$after_hash" != "$before_hash" ]; then
-          die_json "prompt_delivery_unknown" "prompt delivery for $agent is ambiguous: the pane changed without the submission tag; not resending" \
-            "$(jq -nc --arg a "$agent" --arg c "$code" '{agent: $a, prompt_error: $c}')"
-        fi
-        now="$(now_ms)"
-        remaining=$(( deadline - now ))
-        [ "$remaining" -gt 0 ] || break
-        [ "$wait_s" -gt 0 ] || wait_s=1
-        if [ $(( wait_s * 1000 )) -gt "$remaining" ]; then
-          wait_s=$(( remaining / 1000 ))
-        fi
-        log "prompt did not take effect yet ($code); retrying in ${wait_s}s"
-        [ "$wait_s" -gt 0 ] && sleep "$wait_s"
-        wait_s=$(( wait_s * 2 ))
-        [ "$wait_s" -gt 15 ] && wait_s=15
+        BOSS_KEEP_FAILED_TAB=1
+        die_json "prompt_delivery_unknown" "prompt delivery for $agent is unknown: no submission tag appeared and the agent did not leave its pre-submission state ($code); not resending" \
+          "$(jq -nc --arg a "$agent" --arg c "$code" --arg b "$before_state" --arg s "$state" --arg h "$after_hash" \
+            '{agent: $a, prompt_error: $c, before_state: $b, after_state: $s, pane_hash: $h}')"
         ;;
       *)
         die_json "prompt_failed" "sending prompt to $agent failed: $code"

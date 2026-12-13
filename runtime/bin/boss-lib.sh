@@ -580,22 +580,32 @@ herdr_workspace_for_path() {
 }
 
 # herdr_close_apply_tabs <worktree> <change> <workspace> <base-workspace>
-# [<recorded-tab>] -- close every tab that belongs to an apply's worktree: all
-# tabs in the dedicated worktree workspace, tabs whose cwd is inside the
-# worktree and the recorded tab (when it is not in the base workspace). The
-# base project workspace is never touched. Prints each closed tab id, one per
-# line; never fails.
+# [<recorded-tab>] [<caller-tab>] -- close every tab that belongs to an apply's
+# worktree: all tabs in the dedicated worktree workspace, tabs whose cwd is
+# inside the worktree and the recorded tab (when it is not in the base
+# workspace). The base project workspace and the whole verified caller tab are
+# never touched. When a caller pane is known but its tab cannot be verified
+# (failed/empty pane listing), nothing is closed and the function returns 1.
 herdr_close_apply_tabs() {
-  local worktree="$1" change="$2" ws="${3:-}" base="${4:-}" recorded="${5:-}"
-  local tabs panes ids id
+  local worktree="$1" change="$2" ws="${3:-}" base="${4:-}" recorded="${5:-}" caller_tab="${6:-}"
+  local tabs panes ids id caller_pane
   tabs="$(herdr tab list 2>/dev/null || true)"
   [ -n "$tabs" ] || tabs='{}'
-  panes="$(herdr pane list 2>/dev/null || true)"
+  panes="$(herdr pane list 2>/dev/null)" || panes=""
+  if [ -z "$caller_tab" ]; then
+    caller_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+    if [ -n "$caller_pane" ]; then
+      [ -n "$panes" ] || return 1
+      caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller_pane" \
+        '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null)" || return 1
+      [ -n "$caller_tab" ] || return 1
+    fi
+  fi
   [ -n "$panes" ] || panes='{}'
   ids="$(jq -rn --argjson t "$tabs" --argjson p "$panes" \
     --arg worktree "$worktree" --arg change "$change" \
     --arg ws "$ws" --arg base "$base" --arg rec "$recorded" \
-    --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
+    --arg caller "$caller_tab" '
     (($t.result.tabs // .tabs // []) | map(select(type == "object"))) as $tabs
     | (($p.result.panes // .panes // []) | map(select(type == "object"))) as $panes
     | $tabs
@@ -606,7 +616,7 @@ herdr_close_apply_tabs() {
            workspace_id: ($tab.workspace_id // $pane.workspace_id // ""),
            cwd: ($pane.cwd // $pane.foreground_cwd // "")})
     | map(select(.tab_id != "")
-        | select($self == "" or .pane_id != $self)
+        | select($caller == "" or .tab_id != $caller)
         | select($base == "" or .workspace_id != $base)
         | select(($rec != "" and .tab_id == $rec)
                  or ($ws != "" and .workspace_id == $ws)
@@ -623,34 +633,48 @@ herdr_close_apply_tabs() {
   done <<<"$ids"
 }
 
-# herdr_close_review_tab <project> <change> -- close only the review tab
-# recorded for this project/change. The ownership sidecar is the
+# herdr_caller_tab_id <pane> -- the tab that hosts the verified caller pane.
+# Returns 1 when the pane list cannot be read or the pane is absent, so a
+# caller-excluding sweep can fail closed instead of closing the caller's tab.
+herdr_caller_tab_id() {
+  local pane="$1" out tab
+  [ -n "$pane" ] || return 1
+  out="$(herdr pane list 2>/dev/null)" || return 1
+  [ -n "$out" ] || return 1
+  tab="$(printf '%s' "$out" | jq -r --arg p "$pane" \
+    '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null)" || return 1
+  [ -n "$tab" ] || return 1
+  printf '%s\n' "$tab"
+}
+
+# herdr_close_review_tab <project> <change> [<caller-tab>] -- close only the
+# review tab recorded for this project/change. The ownership sidecar is the
 # authority: an unrecorded same-label tab, a nested checkout or another
-# project's reviewer is never closed. The entire caller tab is excluded (both
-# the verified caller and the inherited pane), so a split in the caller tab
-# cannot be closed. Prints the closed tab id; returns 1 when the close failed
-# so the caller keeps the ownership record.
+# project's reviewer is never closed. The entire caller tab is excluded, not
+# just its first pane. A failed pane listing while a caller is known is not
+# treated as an empty list: it returns 1 and keeps the record.
 herdr_close_review_tab() {
-  local project="$1" change="$2" state tab pane caller caller_tab panes
+  local project="$1" change="$2" caller_tab="${3:-}" state tab pane caller panes
   state="$(review_state_file_for "$project" "$change")"
   [ -f "$state" ] || return 0
   [ "$(jq -r '.project // ""' "$state" 2>/dev/null || true)" = "$project" ] || return 0
   [ "$(jq -r '.change // ""' "$state" 2>/dev/null || true)" = "$change" ] || return 0
   tab="$(jq -r '.tab_id // empty' "$state" 2>/dev/null || true)"
   pane="$(jq -r '.pane_id // empty' "$state" 2>/dev/null || true)"
-  panes="$(herdr pane list 2>/dev/null || true)"
+  panes="$(herdr pane list 2>/dev/null)" || panes=""
+  caller="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  if [ -n "$caller" ] && [ -z "$caller_tab" ]; then
+    [ -n "$panes" ] || return 1
+    caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller" \
+      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null)" || return 1
+    [ -n "$caller_tab" ] || return 1
+  fi
   [ -n "$panes" ] || panes='{}'
   if [ -z "$tab" ] && [ -n "$pane" ]; then
     tab="$(printf '%s' "$panes" | jq -r --arg p "$pane" \
       '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
   fi
   [ -n "$tab" ] || return 0
-  caller="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
-  caller_tab=""
-  if [ -n "$caller" ]; then
-    caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller" \
-      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
-  fi
   [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ] && return 0
   if herdr tab close "$tab" >/dev/null 2>&1; then
     printf '%s\n' "$tab"
@@ -851,20 +875,22 @@ review_state_write() {
 }
 
 # apply_vendor_from_state <state-file> <config-json> -- the vendor of the model
-# the apply actually confirmed, looked up in the explicit [models] vendor map.
-# An unpinned or unconfirmed declaration is unknown: a provider string or a
-# model prefix does not prove a model vendor.
+# the apply actually used in the current round, looked up in the explicit
+# [models] vendor map. A confirmed state uses .confirmed; a mismatch uses the
+# ACP .actual value. Any other status is unknown: a historical confirmed value
+# is stale, and a provider string or model prefix does not prove a vendor.
 apply_vendor_from_state() {
-  local state="$1" cfg="${2:-}" model confirmed key vendor
+  local state="$1" cfg="${2:-}" model status key
   model="$(jq -c '.model // null' "$state" 2>/dev/null || printf null)"
   [ -n "$model" ] && [ "$model" != "null" ] || { printf '\n'; return 0; }
-  confirmed="$(printf '%s' "$model" | jq -r '.confirmed // empty')"
-  [ -n "$confirmed" ] || { printf '\n'; return 0; }
-  key="$confirmed"
-  case "$key" in *'#'*) key="${key%%#*}" ;; esac
-  [ -n "$cfg" ] || { printf '\n'; return 0; }
-  vendor="$(printf '%s' "$cfg" | jq -r --arg m "$key" '.models[$m].vendor // empty' 2>/dev/null || true)"
-  printf '%s\n' "$vendor"
+  status="$(printf '%s' "$model" | jq -r '.status // empty')"
+  case "$status" in
+    confirmed) key="$(printf '%s' "$model" | jq -r '.confirmed // empty')" ;;
+    mismatch) key="$(printf '%s' "$model" | jq -r '.actual // empty')" ;;
+    *) printf '\n'; return 0 ;;
+  esac
+  [ -n "$key" ] || { printf '\n'; return 0; }
+  vendor_for_model "$key" "$cfg"
 }
 
 # review_independence_vendors <review-vendor> <apply-vendor> -- the same
@@ -1007,18 +1033,25 @@ review_prompt_for() {
   printf 'End your turn after writing both files.\n'
 }
 
-# runner_vendor_of <runner-json> <config-json> -- the model vendor from the
-# explicit [models] vendor map, keyed by the model without a #variant. No
-# provider string, model prefix or engine fallback: those do not prove a model
-# vendor, so an absent entry is unknown.
-runner_vendor_of() {
-  local runner="$1" cfg="${2:-}" model key vendor
-  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+# vendor_for_model <model> <config-json> -- the model vendor from the explicit
+# [models] vendor map, keyed by the model without a #variant. No provider
+# string, model prefix or engine fallback: those do not prove a model vendor,
+# so an absent entry is unknown.
+vendor_for_model() {
+  local model="$1" cfg="${2:-}" key vendor
   [ -n "$model" ] && [ -n "$cfg" ] || { printf '\n'; return 0; }
   key="$model"
   case "$key" in *'#'*) key="${key%%#*}" ;; esac
   vendor="$(printf '%s' "$cfg" | jq -r --arg m "$key" '.models[$m].vendor // empty' 2>/dev/null || true)"
   printf '%s\n' "$vendor"
+}
+
+# runner_vendor_of <runner-json> <config-json> -- the configured runner model's
+# vendor through vendor_for_model. Unknown stays empty.
+runner_vendor_of() {
+  local runner="$1" cfg="${2:-}" model
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  vendor_for_model "$model" "$cfg"
 }
 
 # review_independence <review-runner-json> <apply-runner-json> <config-json> --
