@@ -59,17 +59,18 @@ two reviewers can review the same commit.
 - **WHEN** `review` and `review-gpt` are started for the same change
 - **THEN** each role has its own state and result
 
-### Requirement: Planning runs in an interactive session
+### Requirement: Planning runs in the plan tab
 
-The plan selector SHALL start an interactive OpenCode session without a
-worktree. That session may write `openspec/` and SHALL NOT implement code; the
-boss SHALL NOT plan.
+The `plan` role from `[roles]` SHALL start an interactive Herdr tab with the
+resolved plan runner and no worktree. That tab may write `openspec/` and SHALL
+NOT implement code; the boss SHALL NOT plan. The additive `boss job` API keeps
+its apply/review roles separately.
 
 #### Scenario: Planning session
 
 - **WHEN** the boss starts the planning role
-- **THEN** an interactive session runs on the plan selector without a worktree
-  and may write `openspec/`, while the boss does not plan
+- **THEN** the `plan-<scope>` tab runs on the `[roles.plan]` runner without a
+  worktree and may write `openspec/`, while the boss does not plan
 
 ### Requirement: Job state is durable
 

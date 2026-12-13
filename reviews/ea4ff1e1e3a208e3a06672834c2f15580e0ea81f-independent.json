@@ -1,0 +1,76 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 678,
+      "title": "A timed-out submission can be sent twice or falsely reported as delivered",
+      "description": "An unchanged visible pane and idle agent do not establish rejection. An accepted fast turn with no visible echo can be retried, as can a timeout with unavailable pane and agent probes. Conversely, any non-idle state counts as accepted, including work that started before this submission. An isolated stub reproduced both duplicate sends and false success. Retry only on positive evidence of rejection; otherwise preserve the tab and report ambiguous delivery."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 396,
+      "title": "The independence result does not establish which models did the work",
+      "description": "A new review is certified using the configured runner's vendor, and reuse copies that vendor from the sidecar even if the model changes in the same interactive session. The apply side also accepts an old .model.confirmed when current state is mismatch and the ACP supervisor has recorded a different actual model. A probe with that state returned independent:true for an OpenAI reviewer. Certify from authoritative per-round identities, or report an unknown gap."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 457,
+      "title": "Worktree finish can close the caller's review tab despite the new guard",
+      "description": "After review cleanup skips a tab containing the verified caller, finish drops its sidecar and the generic worktree sweep can still close the tab. That sweep checks only the first pane and prefers inherited identity. A stub with the caller in the second split logged the close. A failed pane lookup also lets the review-specific helper proceed without identifying the caller's tab. Protect the whole verified caller tab through the complete finish path, including workspace removal, or refuse finish from that workspace."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss",
+      "line": 186,
+      "title": "Fresh setup selects the documented metered default without its trial or limit",
+      "description": "The generated config selects deepseek/deepseek-flash by default but supplies no model catalog entry. The default warn policy lets it start with unchecked billing, null limits and no trial, although the README identifies that exact model as metered. Require catalog and spending setup before enabling this default; test a default dispatch from the generated config rather than the presence of three TOML strings."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 433,
+      "title": "A late session ID makes the valid reviewer unreusable",
+      "description": "The first start reads the session ID once, immediately after a working-state wait that does not guarantee session metadata. A transient empty result is stored as null and can never match the same reviewer's live ID on the fix round. Text mode then shows status unverified but omits the actual gap and recovery guidance. Establish and persist positive identity at startup or provide an explicit recovery path; test a session ID that arrives after the first prompt."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 663,
+      "title": "Prompt probes can run beyond the shared deadline",
+      "description": "The RPC timeout is recalculated correctly, but the preflight and post-timeout probes each get a fixed two seconds, with no check against remaining time before each probe. The two preflight probes completed in about 323 ms under a 50 ms budget in an isolated stub, without an RPC. Pass the shared remaining time through each probe and verify elapsed time and RPC timeout, not just the final error and call count."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 578,
+      "title": "A startup dialog can prevent its own handler from running",
+      "description": "The role callers use a readiness helper that waits for idle, and optionally for the ready marker, before it inspects the configured dialog. A dialog that keeps the agent blocked or hides the marker therefore fails before its answer can be sent. The helper also proceeds after three tries without proving the dialog cleared. The existing dialog fixture always returns idle and never clears its pane text, so it does not test either transition."
+    },
+    {
+      "severity": "P2",
+      "file": "openspec/changes/opencode-job-substrate/specs/boss-jobs/spec.md",
+      "line": 134,
+      "title": "The retained review-job contract still promises a write boundary",
+      "description": "The tab change removes permissions from the shared boss-review profile and the job start path now checks only that some agent was supplied. The retained additive job spec and design still require code edits to be denied, not merely discouraged. Explicitly supersede that separate requirement if the scope cut also applies to jobs; otherwise preserve a job-specific policy. The verdict fixture does not exercise edit denial."
+    },
+    {
+      "severity": "P2",
+      "file": "openspec/changes/plan-model-triangle/specs/vision-skill/spec.md",
+      "line": 7,
+      "title": "The vision planning workflow still bypasses the configured plan tab",
+      "description": "The active delta requires the configured plan runner and its scenario names the plan tab. Vision P2 still tells the current session to explore and create the artifacts, and the shared procedure specifically tells vision not to dispatch the plan prompt. The README also says the additive API selects its planning model through [jobs.plan], but boss job start rejects role plan. Give one implemented route for each planning workflow and check the procedure, not just the role names."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 7131,
+      "title": "Archiving boss-tab-roles breaks the suite again",
+      "description": "The new scope check reads the active-only boss-agent-tabs delta instead of using change_artifact_path. After archiving, cat returns no input, the negative read-only assertion passes vacuously, and the next positive assertion fails. Exercise the exact delta read against an archived layout, not only the design locator."
+    }
+  ],
+  "reviewed_sha": "ea4ff1e1e3a208e3a06672834c2f15580e0ea81f"
+}

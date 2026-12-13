@@ -1,0 +1,48 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 295,
+      "title": "An ambiguous native dispatch can delete the worktree of a live apply",
+      "description": "send_prompt sets BOSS_KEEP_FAILED_TAB for prompt_delivery_unknown, but die_json runs worktree_cleanup_failed before checking that flag and also deletes BOSS_FAILED_STATE. A first native worktree dispatch can have delivered the prompt and then close the agent, force-remove its checkout and delete its branch. A stub exercised the actual cleanup calls. Preserve the tab, worktree and apply state on ambiguity; test the full native dispatch path, not just a standalone send_prompt with a tab ID."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 483,
+      "title": "Finish can still close the caller's tab through the recorded-tab fallback",
+      "description": "If the first pane lookup fails, cmd_finish passes an empty caller_tab. The later sweep can recover the caller ID locally and correctly skip it, but the fallback in finish_close_apply_tabs still sees an empty caller_tab and closes the recorded tab. A second-split fixture reproduced the closure. Resolve and carry the verified ID before any close, or stop rather than falling back. Test a transient listing failure with --no-merge or --keep-worktree and the recorded apply tab hosting the caller."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 382,
+      "title": "A reused review is certified from its launch request, not its effective model",
+      "description": "The sidecar saves the requested runner model and reuse proves a session match, not a model match. Switching the model in the same interactive session does not update that sidecar. A matched session whose effective model was stubbed as DeepSeek over a DeepSeek apply still returned independent:true from the initial OpenAI request. Verify the actual reviewer model for the round or report an unknown gap. The current test rewrites the sidecar instead of changing the live model."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 889,
+      "title": "An older ACP actual model can certify the wrong apply round",
+      "description": "The ACP supervisor merges model fields. Reconfirmation does not clear actual, and a later pre-prompt guard can set mismatch without producing a new actual or sending a prompt. Review treats the old actual as authoritative for the SHA at HEAD. An OpenAI apply and reviewer can consequently be marked independent using a stale DeepSeek actual. Link model evidence to the reviewed work or return unknown when provenance is unclear; test mismatch, reconfirmation and a subsequent pre-prompt failure. Also report the authoritative apply model, not the declaration paired with a different vendor."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 674,
+      "title": "A prior turn can still be counted as delivery of the new prompt",
+      "description": "The function returns success on a zero Herdr exit even when it already observed working before the prompt; Herdr's wait is not turn-aware. The timeout branch also logs done to done as a transition and returns success with no tag. Both cases returned 0 in isolated probes. Require current-submission evidence rather than a prior state and test an RPC success against an already-working pane and a timeout against a pane that remains done."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 6999,
+      "title": "Three new test invocations fail the CI ShellCheck gate",
+      "description": "ShellCheck 0.10.0 reports SC1007 at lines 6999, 7005 and 7017 for the unquoted empty HERDR_PANE_ID assignment. The static CI job includes tests/run.sh at warning severity. Use HERDR_PANE_ID='' and rerun the warning-level check."
+    }
+  ],
+  "reviewed_sha": "22d64c28d1c01fa000cbb971a8123a7a3201296f"
+}

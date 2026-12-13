@@ -161,10 +161,11 @@ asks before initializing anything.
 
 After the Explorer's own review passes and the change is committed, and before
 `boss finish` and any deploy to dev or production, the run takes one independent
-review on a model of another vendor: `[model_roles] second_review`, for example
-`openai/gpt-6.2-sol` against a DeepSeek apply. It runs as a subagent, reads the
-committed diff, the change artifacts, the tests and the project's `AGENTS.md`,
-and writes `reviews/<sha>-independent.md` beginning
+review on a model of another vendor: the `[roles.review]` runner, for example
+`openai/gpt-6.2-sol` against a DeepSeek apply. It runs in its own Herdr tab
+(`boss review start <change>`), reads the committed diff, the change artifacts,
+the tests and the project's `AGENTS.md`, and writes
+`reviews/<sha>-independent.md` beginning
 `# Independent review by <model> - not a verdict`; it never edits code and never
 commits. The Explorer commits the file on the apply branch before `boss finish`,
 so the worktree cleanup does not discard it.
@@ -174,8 +175,8 @@ A finding goes into the change's `tasks.md` and back to the same apply with
 Explorer. The reviewer session stays open and is asked again after the fix; the
 change finishes and deploys only when it reports nothing left. The other model
 is named in the reply to the operator - which model, what for, what it found -
-not only in the file. A `second_review` runner of the same vendor as the apply
-is not an independent review: report the gap instead.
+not only in the file. A review runner of the same vendor as the apply is not an
+independent review: report the gap instead.
 
 ## Writing the artifacts
 
@@ -272,9 +273,14 @@ A mission can start each change with a different runner. Add an optional
 - coding-change
 ```
 
-`boss mission next` uses the named runner; without an annotation it uses
-`default` from `boss.toml`. An unknown runner name returns `unknown_runner` with
-the configured names and starts nothing. `boss mission status` shows the
+The `runner:` bullet is an apply runner: `boss mission next` and manual
+`boss dispatch` use it; `boss plan start` and `boss review start` use
+`[roles.plan]`/`[roles.review]` and do not read it. Without an annotation the
+apply uses `[roles.apply]`, then the global `default`. The mission directory is
+`[missions] dir` (default `openspec/missions`); if two missions declare
+different runners for the same change, dispatch fails with `runner_conflict`
+instead of picking one silently. An unknown runner name returns `unknown_runner`
+with the configured names and starts nothing. `boss mission status` shows the
 effective runner for every change and in `dependencies`; `boss doctor` warns
 about unknown mission runners. `boss resume` keeps the runner recorded by the
 original dispatch; `boss retrigger` continues the same agent and apply command.
@@ -304,6 +310,44 @@ The fields of a runner entry:
 An unknown `start` value is rejected with `invalid_runner_start`; an ACP
 runner without `command` is rejected with `acp_command_missing`. Both fail
 before a tab, worktree or state file is created.
+
+### Role runners
+
+`[roles]` selects one runner per role. Resolution order is the explicit
+`--runner`, then the role default from `[roles]`, then the global `default`.
+The apply role additionally reads a `runner:` bullet in the change or mission
+before its role default; plan, review and boss ignore it.
+
+```toml
+[roles]
+plan = "plan-gpt"           # opencode mini, GPT-6.2 Sol #xhigh
+apply = "opencode-deepseek" # ACP, DeepSeek #max
+review = "review-gpt"       # opencode mini, boss-review
+boss = "opencode"           # native, cheap model for `boss session`
+```
+
+The Explorer runs on the cheap `[roles.boss]` runner. Planning and the
+independent review run in their own Herdr tabs, never in the Explorer seat:
+`boss plan start` creates a `plan-<scope>` tab in the Explorer's workspace and
+sends the explore-then-propose prompt, while `boss review start <change>`
+creates or reuses `review-<change>` in the apply or worktree workspace. Apply
+tabs keep their current workspace. A plan tab next to the boss is not an
+executer, so it never blocks a dispatch and `max_parallel = 4` still works.
+
+A Claude Code runner can host either tab: set `kind = "claude"` with `model`,
+`effort` and an optional `permission_mode`/`settings`. Claude Opus runs on the
+Claude subscription. If its weekly quota is exhausted the tab
+start fails with `agent_not_ready` and the pane tail, or the quota message stays
+visible in the tab; the runtime does not detect quota itself and no plan or
+review turn runs. Switch `[roles.plan]` or `[roles.review]` to the GPT runner
+instead of retrying the same quota.
+
+The tab adapters read the runner fields directly: an OpenCode tab uses
+`variant` (or a `model#variant` value) and `agent`, and a Claude tab uses
+`permission_mode` and `settings`. Native `args` are for the ACP/Herdr apply
+path and are ignored by the tab adapters. A fresh generated config includes
+`[roles] apply = "opencode-deepseek"` and that ACP runner when `opencode` is on
+`PATH`.
 
 The assignment rule used by the vision skill:
 
@@ -410,11 +454,14 @@ effort = "high"
 code = "opencode-deepseek"
 ui_hard = "claude-opus"
 formula_check = "claude-opus"
-second_review = "openai-review"
+review = "openai-review"
 
 [model_providers]
 shop = ["deepseek", "anthropic", "openai"]
 ```
+
+`[model_roles]` is the job/model-tool mapping; the plan, apply, review and boss
+tabs use the `[roles]` table described under Role runners.
 
 `[models]` fields:
 
@@ -576,8 +623,11 @@ fields keeps the base-checkout behaviour.
 `boss finish` verifies the worktree, merges `boss/<change>` into the base
 (`--ff-only` when the base is still at `base_head`, otherwise a `--no-ff`
 merge), runs the configured or detected test command on the merged base, then
-closes every tab of the worktree workspace, removes the worktree, deletes the
-branch and the state:
+closes every tab of the worktree workspace except the verified caller tab,
+removes the worktree, deletes the branch and the state. Finish resolves the
+caller tab once before any close and refuses with `caller_tab_unverified` when
+it cannot. A finish that would remove a workspace hosting the caller tab
+refuses with `caller_in_workspace`:
 
 ```bash
 boss finish <change> --project <name|path>
@@ -599,7 +649,8 @@ branch as `park/<change>-<timestamp>` and then removes the worktree, the
 `boss/<change>` branch and the state, so the next dispatch starts clean. A later
 `boss finish` cleans up either kept path. Closing the worktree tabs covers stale
 tabs from earlier dispatches, not only the recorded one, and never touches
-unrelated tabs in the base workspace.
+unrelated tabs in the base workspace. The caller's whole tab is excluded even
+when the caller sits in a later split, and a failed pane listing closes nothing.
 
 `boss park` keeps the worktree and branch for the human handoff. `boss resume`
 reuses the same worktree and branch and starts a fresh agent there; `boss
@@ -629,11 +680,14 @@ boss job start <change> --role apply|review [--project <name|path>] [--prompt <t
 boss job status <change> [--role apply|review] [--project <name|path>] [--json]
 boss job collect <change> --role apply|review [--project <name|path>]
 boss job cancel <change> --role apply|review [--project <name|path>]
-boss plan start <scope> [--project <name|path>]
+boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
+boss review start <change> [--project <name|path>] [--runner <name>] [--json]
 ```
 
-The roles live under `[jobs]` in `boss.toml`; each value is a full selector
-`provider/model#variant`, where the variant is the reasoning effort:
+The OpenCode job roles live under `[jobs]` in `boss.toml`; each value is a full
+selector `provider/model#variant`, where the variant is the reasoning effort.
+The tab roles (`plan`, `apply`, `review`, `boss`) use `[roles]` (see Role
+runners above).
 
 ```toml
 [jobs]
@@ -648,34 +702,34 @@ The variant must be pinned here or on the session/agent; the root `model`
 default in `opencode.jsonc` does not retain it. An unknown variant fails the
 start instead of falling back to another effort. `./install.sh` installs the
 three OpenCode agent profiles: `boss-apply`, `boss-review` and `boss-plan`. The
-review agent denies code edits and allows only `reviews/**` writes. Add a role
-per reviewer (`review`, `review-gpt`) when two independent models should review
-the same commit; each role has its own state and result.
+`boss-review` profile is the OpenCode review agent; the prompt asks it not to
+edit code. Add a role per reviewer (`review`, `review-gpt`) when two
+independent models should review the same commit; each role has its own state
+and result.
 
-The repository ships no `boss.toml` template; add this snippet to
-`~/.config/openspec-boss/boss.toml`. Plan on GPT-6.2 Sol at xhigh, apply on
-DeepSeek, review on a third vendor (Claude Opus 5 at xhigh); a plan and a review
-by the same vendor are a gap, not an independent review.
+The repository ships no `boss.toml` template. In a generated
+`~/.config/openspec-boss/boss.toml`, add `plan = "plan-gpt"` to the existing
+`[roles]` table, then add these tables:
 
 ```toml
+[runners.plan-gpt]
+kind = "opencode"
+model = "openai/gpt-6.2-sol"
+variant = "xhigh"
+agent = "boss-plan"
+commit = "explorer"
+
+# The additive boss job API keeps its own selector and agent:
 [jobs.plan]
 selector = "openai/gpt-6.2-sol#xhigh"
 agent = "boss-plan"
-
-[runners.plan-gpt]
-start = "acp"
-command = "opencode"
-model = "openai/gpt-6.2-sol"
-effort = "xhigh"
-isolate = false
-mode = ""
-policy = "allow"
-commit = "explorer"
-apply = "/opsx-apply {change}"
-
-[model_roles]
-plan = "plan-gpt"
 ```
+
+Plan on GPT-6.2 Sol at xhigh, apply on DeepSeek, review on another vendor than
+the apply (for example Claude Opus 5 at xhigh); a review and the apply by the
+same vendor are a gap, not an independent review. `plan-gpt` is a native
+OpenCode tab runner here; do not give it `start = "acp"` or the tab adapter
+refuses it. The job API selects its model through `[jobs.plan]` independently.
 
 A job creates (or reuses) the change's `boss/<change>` worktree, starts
 `opencode run` there and stores the job in
@@ -692,10 +746,14 @@ retried with backoff while the result stays readable.
 is rejected by `collect`. `cancel` stops the turn and waiter but keeps the
 session, worktree and state.
 
-`boss plan start` starts an interactive planning session on the plan selector
-without a worktree; it prints the session id and the `opencode --session <id>`
-command to continue. Planning may write `openspec/`, but not code. The existing
-Herdr/ACP path is unchanged while the OpenCode-only skill is built.
+`boss plan start` opens a `plan-<scope>` tab in the Explorer's workspace with
+the `[roles.plan]` runner; it creates no worktree, no state file and no waiter.
+The prompt begins with the engine's explore command and names the propose
+command only for the step after the exploration. Planning may write
+`openspec/`, but not code. `boss review start <change>` opens or reuses
+`review-<change>` in the apply or worktree workspace with the `[roles.review]`
+runner and keeps that session for the fix round. The additive `boss job` command
+remains for compatibility; the skill no longer uses it for plan or review.
 
 ## Test gate
 
@@ -965,6 +1023,24 @@ installed one with `opencode --version` before it starts an OpenCode runner.
 The detected version and the permission mode are stored as
 `opencode_version` and `permission_mode` in the dispatch/session JSON and in
 the apply state; `boss status` shows them in text and JSON.
+
+The tab spike confirmed that `opencode mini` is an interactive Herdr agent and
+accepts `--model provider/model#variant` (DeepSeek `#max`, GPT-6.2 Sol
+`#xhigh`); Claude Code is recognised as a Herdr agent as well and accepts
+`--model` and `--effort`. On V2 the shared daemon ignores `OPENCODE_CONFIG*`;
+only `--standalone` honours it. The tab adapters therefore pin the model and
+effort in the start argv instead of a per-tab environment, and a per-tab
+`--standalone` server would lose the shared session store.
+
+`send_prompt` verifies a stalled prompt before deciding: every submission
+carries a one-off delivery tag, and it reads the pane for that tag and checks
+the agent state. Only a documented rejection before input (`agent_blocked`) is
+retried. A stall or timeout without the tag is ambiguous: it reports
+`prompt_delivery_unknown`, keeps the tab open and never resends.
+A delivered prompt is never sent twice; a new tag, or a working state that did
+not predate the submission, counts as delivered. An unknown delivery also
+keeps a native worktree apply's checkout, branch and state instead of rolling
+the dispatch back.
 
 - **OpenCode V2** uses one shared background server. Boss adds the native
   `--auto` flag when the runner has no explicit `args` (or `args = []`) and does

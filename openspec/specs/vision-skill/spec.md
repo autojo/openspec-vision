@@ -390,16 +390,17 @@ copies SHALL fail the repository test.
 - **THEN** the repository test fails and names the command that re-synchronises
   the block
 
-### Requirement: Charter names the independent-review model
+### Requirement: Charter names the independent-review runner
 
-Phase P5 SHALL name the independent-review model in `## Runner Policy`: the
-`second_review` role, on another vendor than the model that applies the change.
+Phase P5 SHALL name the independent-review runner in `## Runner Policy`: the
+`review` role in `[roles]`, on another vendor than the model that applies the
+change. The additive `[jobs]` role stays available only for the `boss job` API.
 If no runner of another vendor exists, the charter SHALL record the gap and
 SHALL NOT present the review as independent.
 
 #### Scenario: Another vendor available
 
-- **WHEN** the charter lists a `second_review` runner whose vendor differs from
+- **WHEN** the charter lists a `[roles.review]` runner whose vendor differs from
   the applying model
 - **THEN** `## Runner Policy` names that runner and its model, such as
   `openai/gpt-6.2-sol` against a DeepSeek apply

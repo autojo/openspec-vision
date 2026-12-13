@@ -2,9 +2,9 @@
 
 ## Context
 
-See `proposal.md` - Why. The job substrate already reads `[jobs.<role>]` and
-supports a `plan` selector/agent; `boss plan start` uses it. The legacy mission
-path reads `[model_roles]` and a runner. The repository ships no `boss.toml`
+See `proposal.md` - Why. The tab path reads `[roles.plan]` for `boss plan
+start`; the additive job API keeps `[jobs.plan]` for `boss job`. The mission
+path reads `[roles]` and a runner. The repository ships no `boss.toml`
 template, so a role default that is not documented is invisible to the
 operator.
 
@@ -18,8 +18,8 @@ plan and the review reasoned from the same assumptions.
 **Goals:**
 
 - A written, testable rule for the three roles and their vendors.
-- An exact, copyable snippet for `[jobs.plan]`, the `plan-gpt` runner and
-  `[model_roles] plan`.
+- An exact, copyable snippet for `[roles] plan`, the `plan-gpt` runner, and the
+  additive `[jobs.plan]` selector kept for the job API.
 - No edit to the operator's `boss.toml`.
 
 **Non-Goals:**

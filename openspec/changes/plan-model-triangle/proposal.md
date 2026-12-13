@@ -12,23 +12,24 @@ originated in the planning artifacts.
 
 The role configuration already supports a separate plan selector. What is
 missing is the pinned default and the written rule: plan on a strong model of a
-second vendor, apply on DeepSeek, review on a third vendor.
+second vendor, apply on DeepSeek, review on another vendor than the apply.
 
 ## What Changes
 
-- Document the plan role as `openai/gpt-6.2-sol#xhigh` with the read-only-ish
-  planning agent `boss-plan`: `[jobs.plan]` and `[model_roles] plan = "plan-gpt"`.
-- Document a `[runners.plan-gpt]` ACP runner at `effort = "xhigh"` so the legacy
-  mission path can use the same model.
-- Add the provider-triangle rule to the shared run procedure: plan on GPT-6.2
-  Sol at xhigh, apply on DeepSeek, review on a third vendor (Claude Opus 5 at
-  xhigh). A plan and a review by the same vendor are reported as a gap rather
-  than called independent.
+- Document the plan role as `openai/gpt-6.2-sol` at `variant = "xhigh"` with
+  the `boss-plan` profile: `[roles] plan = "plan-gpt"` plus the tab runner
+  fields. The additive job API keeps `[jobs.plan]` separately.
+- Document a native `[runners.plan-gpt]` OpenCode tab runner (`kind`,
+  `model`, `variant`, `agent`) so the plan tab can use the model.
+- Add the provider rule to the shared run procedure: plan on GPT-6.2 Sol at
+  xhigh, apply on DeepSeek, review on another vendor than the apply. A review
+  and the apply by the same vendor are reported as a gap rather than called
+  independent; a plan and the review sharing a vendor is a planning choice.
 - Add the snippet to `README.md` and the boss/vision skill text. The repository
   ships no `boss.toml` template; the operator applies the snippet to
   `~/.config/openspec-boss/boss.toml`. The real file is not touched.
-- Add a regression test that pins the exact `[jobs.plan]` selector, agent and
-  `[model_roles] plan` snippet in the documentation, plus the shared rule.
+- Add a regression test that pins the `[roles] plan` mapping, the native runner
+  fields, the separate `[jobs.plan]` API and the shared rule.
 
 ## Capabilities
 
@@ -40,7 +41,7 @@ None.
 
 - `vision-skill`: the plan phase names the plan model and the provider triangle.
 - `boss-skill`: the shared run procedure names the triangle and the gap when
-  plan and review share a vendor.
+  review and apply share a vendor.
 
 ## Impact
 

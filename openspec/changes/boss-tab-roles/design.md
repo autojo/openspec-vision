@@ -21,7 +21,6 @@ review is still an OpenCode job. The spike for this change showed that
 - Plan and independent review as interactive Herdr tabs, never in the Explorer
   seat and never as a headless job.
 - The same review tab and session serves the fix round.
-- A read-only boundary for the review on both engines.
 - No duplicate prompt when a fast model answers before Herdr sees `working`.
 
 **Non-Goals:**
@@ -103,29 +102,36 @@ a model per session on V2 (the shared daemon ignores `OPENCODE_CONFIG*`; only
 *Alternative rejected:* per-tab `OPENCODE_CONFIG` with `--standalone` starts a
 private server per tab and loses the shared session store.
 
-### 5. Read-only review per engine
+### 5. Review runs with the review runner, not a write policy
 
-The OpenCode review uses the existing `boss-review` agent profile, which denies
-code edits and allows `reviews/**`. Claude Code has no OpenCode agent profile,
-so a review runner installs a settings file with `defaultMode: "dontAsk"` and an
-allowlist: read-only tools, `git diff`/`log`/`show`, the project test command,
-`Edit(reviews/**)` and `Write(reviews/**)`. Everything else is denied. The
-runner passes it with `--settings`.
+The OpenCode review uses the `boss-review` profile; Claude uses the runner's
+`permission_mode`/`settings` when configured. The review prompt still asks the
+reviewer not to edit code, but the runtime does not enforce a write boundary on
+either engine. Project tests stay on the Explorer side.
 
-*Alternative rejected:* `--disallowedTools Edit,Write` blocks the review file as
-well and cannot allow a path.
+Independence is certified from the model that actually did the work: the
+apply's confirmed model, or the ACP `.actual` model when the state records a
+mismatch, and the reviewer model stored in the review sidecar at start. A
+stale confirmed value, an unpinned model or a sidecar without a reviewer model
+is an unknown gap, never an independent review.
 
 ### 6. Prompt delivery is confirmed from the pane
 
-`send_prompt` currently retries on `agent_prompt_stalled`. The spike showed a
-fast DeepSeek turn answering in under a second while Herdr still reported the
-stall, so a blind retry would send the prompt twice. The new check reads the
-pane output and looks for the prompt's first line or a short delivery marker,
-and treats a match, or an agent state that left `idle`, as delivered. Only an
-unchanged pane and an `idle` agent trigger the retry.
+`send_prompt` gives every submission a one-off delivery tag and reads the pane
+and the agent state before deciding. Only Herdr's documented `agent_blocked`
+rejection, which happens before any input, is retried. A stall or timeout with
+no tag is ambiguous: a fast DeepSeek turn answers in under a second and can be
+idle again without an echo, so the runtime reports `prompt_delivery_unknown`,
+keeps the tab open and sends nothing again. `die_json` honours the keep flag
+before any worktree rollback or state deletion, so a native worktree dispatch
+also keeps its checkout, branch and state. A new tag, or a working state that
+did not predate the submission, counts as delivered.
 
 *Alternative rejected:* dropping `--wait` loses the blocked/working signal the
 apply path relies on.
+
+*Alternative rejected:* retrying an unchanged idle pane assumes the prompt was
+dropped; it can duplicate a fast accepted turn.
 
 ### 7. Workspace placement
 
@@ -143,16 +149,27 @@ compatibility, but the skill no longer starts a job for plan or review. The
 live `boss.toml` is operator-owned; the change ships documentation and tests,
 not an edit to the live file.
 
+### 9. Finish never removes the caller's workspace
+
+`boss finish` resolves the whole tab that hosts the verified caller once,
+before any close, and carries that id through the review close, the worktree
+sweep and the recorded-tab fallback. A tab is excluded by its tab id, not by a
+first-pane or inherited-pane match. If the lookup fails, finish refuses with
+`caller_tab_unverified` instead of letting a later list close the recorded
+apply tab. If the caller's tab lives in the worktree workspace that a removing
+finish would delete, finish refuses with `caller_in_workspace` and keeps the
+state and worktree. A failed pane listing is not treated as an empty tab list:
+the sweep stops before a removal that cannot prove the caller is safe.
+
 ## Risks / Trade-offs
 
 - **Claude weekly quota** → the review/plan runner is selectable, so GPT remains
-  available; the runtime reports the quota failure and starts nothing.
+  available. If the quota is exhausted the tab start fails with `agent_not_ready`
+  and the pane tail, or the quota message stays visible in the tab; the runtime
+  does not detect quota itself and starts no plan or review turn.
 - **`opencode mini` UI differs from the full TUI** → Herdr detection is the
   dependency verified by the spike; a failed `agent start` closes the tab and
   reports the engine instead of falling back silently.
-- **Claude settings syntax varies by version** → the review start verifies the
-  settings file is accepted; a rejected settings file fails the start, it does
-  not run an unrestricted review.
 - **Fast-model double prompt** → the pane check above; a review of the change
   must include a test with a fake fast turn.
 - **Plan tab in a different project workspace** → the tab is created in the
@@ -165,7 +182,6 @@ not an edit to the live file.
 1. Add `[roles]` resolution and the engine/spelling helpers.
 2. Convert `boss plan start` to the tab path; update its usage and tests.
 3. Add `boss review start`; update the skill's independent-review step.
-4. Install the Claude review settings file.
 5. Update skill text, README and tests; run the suite and `install.sh`.
 6. Operator optionally adds `[roles]` to the live `boss.toml`; the code works
    with the existing `default` runner until then.

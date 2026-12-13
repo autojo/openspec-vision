@@ -124,14 +124,16 @@ vendor separation, the read-only boundary or the effort. *Alternative
 rejected:* a root `model` default with a separate `--effort` flag; OpenCode
 does not have one and the root default drops the variant.
 
-### 6. Planning is an interactive session, not a job
+### 6. Planning runs in a tab, not a job
 
-Planning is a conversation: the user talks to the plan session, the session
-writes `openspec/changes/...`, and the result is a committed plan. It therefore
-does not use the job waiter or a worktree. `boss plan start <scope>` creates a
-top-level OpenCode session with the plan selector and the planning agent, prints
-the session id, and stops; the user continues there. The boss reads the
-resulting `openspec status` later and never plans.
+Planning is a conversation: the user talks to the plan tab, the session writes
+`openspec/changes/...`, and the result is a committed plan. It therefore does
+not use the job waiter or a worktree. `boss plan start <scope>` creates a
+`plan-<scope>` Herdr tab in the Explorer's workspace with the `[roles.plan]`
+runner, sends the explore-then-propose prompt and returns the pane/tab IDs; the
+user continues there. The job API keeps its own apply/review roles and session
+ids separately. The boss reads the resulting `openspec status` later and never
+plans.
 
 *Alternative rejected:* run planning as a job with a waiter; it would force the
 user to talk to the job through the boss and hide the plan session.

@@ -450,7 +450,7 @@ cmd_mission_status() {
   ensure_config
   local project file default_runner max_parallel running slots_free
   project="$(resolve_project "$project_name")" || exit 1
-  default_runner="$(config_json | jq -r '.default // empty')"
+  default_runner="$(role_runner_name apply)"
   max_parallel="$(mission_max_parallel)" || exit 1
   running="$(open_apply_count)"
   slots_free=$(( max_parallel - running ))
@@ -715,7 +715,7 @@ cmd_mission_next() {
   target_spec="$(printf '%s' "$specs_json" | jq -c --arg n "$target" \
     'map(select(.name == $n))[0] // {name: $n, runner: "", touches: [], declared: false}')"
   target_runner="$(printf '%s' "$target_spec" | jq -r '.runner // empty')"
-  runner="$(resolve_runner "$target_runner")" || exit 1
+  runner="$(resolve_role_runner apply "$target_runner")" || exit 1
 
   # Reconcile gate: after a mission boundary (finish/park), the target change
   # needs a fresh reconcile_done marker. A dry run reports the same state but
@@ -781,6 +781,30 @@ cmd_mission_next() {
   fi
 
   dispatch_change "$target" "$project" "$runner" "" "$want_worktree" "$target_touches" "$target_declared"
+}
+
+# change_runner_bullet <project> <change> -- the runner declared in a mission's
+# '## Changes' bullet for this change, or empty. Manual dispatch uses it so the
+# change's declaration outranks the role default, matching the documented
+# --runner > bullet > [roles] > default order.
+change_runner_bullet() {
+  local project="$1" change="$2" dir f spec matches="" unique first
+  dir="$(missions_dir "$project")" || return 0
+  for f in "$dir"/*.md; do
+    [ -f "$f" ] || continue
+    spec="$(mission_parse "$f" 2>/dev/null | jq -r --arg c "$change" \
+      '[.change_specs[]? | select(.name == $c) | .runner][0] // empty' 2>/dev/null || true)"
+    [ -n "$spec" ] && matches="$matches$spec
+"
+  done
+  [ -n "$matches" ] || return 0
+  unique="$(printf '%s' "$matches" | sed '/^$/d' | sort -u)"
+  if [ "$(printf '%s\n' "$unique" | grep -c .)" -gt 1 ]; then
+    die_json "runner_conflict" "missions declare different runners for '$change': $(printf '%s' "$unique" | paste -sd ', ' -)" \
+      "$(jq -nc --arg c "$change" --argjson r "$(printf '%s' "$unique" | jq -Rsc 'split("\n") | map(select(length > 0))')" '{change: $c, runners: $r}')"
+  fi
+  first="$(printf '%s\n' "$unique" | sed -n '1p')"
+  printf '%s\n' "$first"
 }
 
 # cmd_mission_add <slug> <change> <project-name> -- append a change to the mission

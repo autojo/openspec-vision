@@ -26,9 +26,8 @@ can therefore be real tabs while the boss stays cheap.
   `/opsx-explore …` followed by `/opsx-propose …`. No headless `opencode run`,
   no `--agent` subagent.
 - **Review tab.** A new start path creates a review tab, starts
-  `review-<change>` read-only (OpenCode `boss-review` or Claude with a read-only
-  tool policy), and keeps the session open for the second round. The Explorer no
-  longer uses `boss job --role review`.
+  `review-<change>` with the review runner, and keeps the session open for the
+  second round. The Explorer no longer uses `boss job --role review`.
 - **Role runners.** `[roles.plan|apply|review]` selects a runner per role;
   apply defaults to DeepSeek, plan to GPT-6.2 Sol or Claude Opus, and review to
   a vendor other than the applying one. `runner:` in a change or mission bullet

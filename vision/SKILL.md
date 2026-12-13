@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.6.3"
+  version: "1.7.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -267,11 +267,12 @@ After all features have changes assigned, do exactly one sort pass:
   dependency cycle.
 - Assign a runner to every change and write it on the same bullet:
   `- spike-api (runner: claude-opus)`. Resolve each change's task role through
-  `[model_roles]` (`code`, `ui_hard`, `formula_check`, `second_review`, ...) and
-  write the resolved runner name, not the role. A role without a configured
-  runner is a planning question: ask the operator before the charter closes,
-  never resolve it during the run. An existing `runner:` bullet the operator
-  chose is kept; report a differing role instead of replacing it. Research,
+  `[roles]` (`plan`, `apply`, `review`, `boss`); the additive `[jobs]` selectors
+  remain only for the job API. Write the resolved runner name, not the role. A
+  role without a configured runner is a planning question: ask the operator
+  before the charter closes, never resolve it during the run. An existing
+  `runner:` bullet the operator chose is kept; report a differing role instead
+  of replacing it. Research,
   legal text and evaluations use `claude-sonnet`; licenses, regulatory/legal,
   privacy and other expensive-error domains use `claude-opus`; primarily code
   uses the default runner (no annotation). Apply-only work that suits an ACP
@@ -323,13 +324,14 @@ Run this for each mission in version order. Edit
   per-apply limit and the data classes that may go to that provider. Every
   metered runner needs a limit and an amount in the Spending / API cost row of
   `## Authorization`; a metered runner without that amount keeps the charter
-  gate closed. Name the planning model as the `plan` role in `[model_roles]`
-  (`plan = "plan-gpt"`) and `[jobs.plan]`
-  (`selector = "openai/gpt-6.2-sol#xhigh"`, `agent = "boss-plan"`); the
-  `plan-gpt` runner uses `effort = "xhigh"`. Name the independent-review model
-  here as the `second_review` role on another vendor than the applying model
-  (for example `claude-agent/claude-opus-5#xhigh` against a DeepSeek apply), or
-  record the gap if no such runner exists. Use `boss model list` and
+  gate closed. Name the planning runner as the `plan` role in `[roles]`
+  (`plan = "plan-gpt"`); the runner carries `variant = "xhigh"` (or a
+  `model#variant` value) and `agent = "boss-plan"` for the plan tab. The
+  additive `boss job` API keeps its `[jobs.plan]` selector/agent separately.
+  Name the independent-review runner here as the `review` role on another
+  vendor than the applying model (for example `review-gpt` on
+  `openai/gpt-6.2-sol` against a DeepSeek apply), or record the gap if no such
+  runner exists. Use `boss model list` and
   `boss doctor` to check the values against `boss.toml`.
 - `## Start` – `start_after: <slug> (waiting_human|done)` when this mission may
   run beside its predecessor; otherwise "independent".
@@ -346,11 +348,12 @@ Run this for each mission in version order. Edit
   with their tasks and acceptance criteria, and that the run never waits for
   the human.
 - Record the runner assignment rule in `## Constraints`: resolve each change's
-  role through `[model_roles]`; `claude-sonnet` for research, legal text and
-  evaluations; `claude-opus` for licenses, regulatory/legal, privacy and other
-  high-cost error domains; the default runner for code; a second review uses
-  another vendor. Name the `[runners]` entries this mission uses. Record the
-  commit policy too: `commit = "explorer"` means only the Explorer commits; use
+  role through `[roles]` for the plan/apply/review tabs (`[jobs]` only for the
+  additive job API); `claude-sonnet` for research, legal text and evaluations;
+  `claude-opus` for licenses, regulatory/legal, privacy and other high-cost
+  error domains; the default runner for code; a second review uses another
+  vendor. Name the `[runners]` entries this mission uses. Record the commit
+  policy too: `commit = "explorer"` means only the Explorer commits; use
   `commit = "agent"` only when the charter explicitly allows the apply to
   commit.
 - `## Open Questions` – every question that could change the assignment while
@@ -551,8 +554,10 @@ execute the editor-specific `/opsx-apply` recipe. A native or job apply prompt
 starts with the engine's `/opsx-apply` command instead.
 
 A dispatch runs the installed runtime, never the repository branch you are
-reading. After a merged runtime change, run `./install.sh` and check
-`boss --version` before the next ACP dispatch. The apply state must show
+reading. After a merged runtime change, run `./install.sh` from the merged base
+and check `boss --version` before the next ACP dispatch. Never run the installer
+from an unmerged change worktree: it replaces the live runtime with branch code.
+The apply state must show
 `transport: "acp"`, the runner's `acp.model` and `acp.mode: null`; otherwise the
 dispatch came from an older runtime and keeps the old behaviour, including
 world-readable transcripts and no permission queueing.
@@ -821,10 +826,11 @@ gates and validation. All boss command spellings, gates and rules are unchanged.
 
 > **Step 2 (Clarify) is for execution details.** Design questions and the
 > assumptions the plan rests on belong to the planning step that produced the
-> change: the vision plan phase, or for the boss skill the `boss-plan` subagent.
-> They are never thought through in the Explorer's own seat. In a planned run
-> the charter settles them before the run; in a run-only run the plan subagent
-> settles them before the artifacts are written. Step 2 asks only the remaining
+> change: the vision plan phase, or for the boss skill the plan tab running the
+> `boss-plan` profile. They are never thought through in the Explorer's own
+> seat. In a planned run the charter settles them before the run; in a run-only
+> run the plan tab settles them, each with a recommendation, before the
+> artifacts are written. Step 2 asks only the remaining
 > execution questions once before the dispatch. During a run the autonomy
 > policy below applies and the skill never waits for the human.
 
@@ -854,21 +860,22 @@ apply in the same workspace with `executer_busy`.
    server, so never "fix" permissions by setting `OPENCODE_CONFIG_CONTENT` in
    a tab. Require `herdr integration status` to report `opencode: current`
    (integration v13 or newer).
-   A larger change is explored before it is proposed. In the boss skill, the
-   plan dispatch prompt MUST BEGIN with the slash command:
-   `boss plan start <change> --project <p> --prompt "/opsx-explore <the
-   question> ... then write the artifacts"`. A prose instruction to "run the
-   openspec-explore skill first" is not enough; hand the question over instead
-   of thinking it through here. The vision plan phase explores in P2 itself and
-   does not dispatch this prompt.
+   A larger change is explored before it is proposed. In the boss skill,
+   `boss plan start <change> --project <p> --prompt "<the question and
+   options>"` opens a `plan-<change>` tab in the Explorer's workspace with the
+   plan runner; the prompt MUST BEGIN with the engine's explore command
+   (`/opsx-explore` on OpenCode, `/opsx:explore` on Claude Code). A prose instruction to "run the openspec-explore
+   skill first" is not enough; hand the question over instead of thinking it
+   through here. The vision plan phase explores in P2 itself and does not
+   dispatch this prompt.
 2. **Clarify** – before the first `boss dispatch` of a new change, or of one
    whose plan is already complete and whose execution details changed: ask the
    human the open execution questions – permissions, environment, data, which
    real case to use – and wait for the answers. Design questions and the
    assumptions the plan rests on (thresholds, markups, scope, which data
    counts, alternatives discarded) belong to the planning step that produced
-   the change: the vision plan phase, or for the boss skill the `boss-plan`
-   subagent, never the Explorer's own seat. Ask with the tool's question
+   the change: the vision plan phase, or for the boss skill the plan tab
+   running the `boss-plan` profile, never the Explorer's own seat. Ask with the tool's question
    mechanism and dispatch only after an explicit approval in a separate message
    from the human. A pure error fix with no open choice (an off-by-one with one
    obvious solution) needs no question – say in one sentence why nothing is
@@ -1037,15 +1044,16 @@ Artifacts are the contract the apply and the review are held to. Five rules:
 #### Model triangle
 
 Plan on a strong model of another vendor (`openai/gpt-6.2-sol#xhigh`), apply on
-DeepSeek, and review on a third vendor (`claude-agent/claude-opus-5#xhigh`). A
-plan and a review by the same vendor are a gap, not an independent review.
+DeepSeek, and review on another vendor than the apply (for example
+`claude-agent/claude-opus-5#xhigh`). A review and the apply by the same vendor are a gap, not an independent review.
 
 #### Independent review before deploy
 
 After the Explorer's review passes and the work is committed, and before
-`boss finish` or any deploy to dev or production, run one independent review as
-a subagent on a model of another vendor - the `[model_roles] second_review`
-runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply. It reads the
+`boss finish` or any deploy to dev or production, run one independent review in
+its own Herdr tab with `boss review start <change>` on a model of another
+vendor - the `[roles.review]` runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply.
+The tab reuses a living `review-<change>` agent for the fix round. It reads the
 committed diff, the change's proposal/specs/design/tasks, the tests and the
 project's `AGENTS.md`, judges arithmetic, spec coverage, user-visible wording
 and whether each test could fail, and writes `reviews/<sha>-independent.md`,

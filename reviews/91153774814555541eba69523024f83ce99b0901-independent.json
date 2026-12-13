@@ -1,0 +1,83 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P1",
+      "file": "config/opencode/agents/boss-review.md",
+      "line": 11,
+      "title": "The review role still permits writes outside reviews/",
+      "description": "The OpenCode profile still grants unrestricted shell apart from a few command names. The Claude validator accepts extra source-directory Edit rules, and its default shell allowlist includes write-capable git invocations. The tests check flag and policy text, not both permitted and denied writes."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 359,
+      "title": "A stale sidecar can certify a replacement reviewer as independent",
+      "description": "Reuse verifies only project and agent name against the sidecar, not its recorded pane, tab, workspace or session. It can prompt a different live agent and report the departed reviewer's vendor. Current-config fallback for an unidentified apply and catalog misses on model#variant introduce further false independence results."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 653,
+      "title": "Finish can still close another project's review tab",
+      "description": "The label branch bypasses checkout and caller checks. Two projects with the same change slug in one workspace can both lose their review tabs when either one finishes. A failed review close also loses its sidecar without an actionable warning."
+    },
+    {
+      "severity": "P1",
+      "file": "CHANGELOG.md",
+      "line": 3,
+      "title": "The reviewed branch does not merge into the current base",
+      "description": "A read-only three-way merge against the current rebuild/opencode-only tip, 13d9251, conflicts in the changelog, both skills, the runtime manifest, boss-lib.sh and the tests. Resolve on the apply branch and preserve the base's ACP CLI prompt and assertions."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-jobs.sh",
+      "line": 622,
+      "title": "Initial plan and review turns are launched before the readiness gate",
+      "description": "Both commands pass the initial prompt in startup argv and then wait for idle. A valid initial turn still working at the timeout can be closed and reported as not ready. Startup prompt delivery is not verified, and the Herdr fake never exercises this ordering."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 996,
+      "title": "The documented Claude review settings path fails",
+      "description": "README.md gives a quoted ~/ path, but the validator tests the literal value without home expansion. A relative path is also validated from the caller directory and then interpreted by Claude in the review checkout."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 636,
+      "title": "Stale text and unrelated state changes can still hide a dropped prompt",
+      "description": "A sequence increment alone or a substring in an unbaselined pane is treated as delivery. The same SHA can be visible from an earlier attempt, and a previous turn can advance the sequence. Rounding an RPC up to 1000 ms also exceeds a sub-second remaining budget."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-mission.sh",
+      "line": 792,
+      "title": "Manual dispatch ignores runner bullets in a configured mission directory",
+      "description": "The new lookup hard-codes openspec/missions instead of using missions_dir and silently chooses the first declaration when missions disagree. The fixture exercises only the default directory and never puts a different explicit runner and bullet on the same dispatch."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1030,
+      "title": "Custom planning input can still name propose before the exploration gate",
+      "description": "Untrimmed prefix checks miss a leading-whitespace propose command and accept non-command prefixes such as /opsx-explorer. The operator body is inserted before the settle instruction, so propose mentions or instructions can precede it. The shared example still supplies the OpenCode command to Claude."
+    },
+    {
+      "severity": "P2",
+      "file": "README.md",
+      "line": 700,
+      "title": "The old plan recipe and provider policy still conflict with role tabs",
+      "description": "The copyable recipe defines an ACP plan-gpt runner and old selectors that do not configure a role tab. The active plan-model-triangle specs still require those selectors and a third vendor, whereas the new GPT plan/review example and runtime comparison check only apply versus review."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 6836,
+      "title": "The suite still depends on active change directories",
+      "description": "The archive-aware lookup covers this change's design, but new assertions unconditionally read the active opencode-job-substrate and plan-model-triangle directories. Archiving either surviving change removes the asserted input and breaks the suite."
+    }
+  ],
+  "reviewed_sha": "91153774814555541eba69523024f83ce99b0901"
+}

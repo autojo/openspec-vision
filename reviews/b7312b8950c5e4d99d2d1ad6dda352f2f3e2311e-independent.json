@@ -1,0 +1,69 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 335,
+      "title": "Role tabs start after adapter validation fails",
+      "description": "Process substitution discards engine_start_args' failure, and appending the prompt makes the nonempty check ineffective. A refused Claude permission mode still starts Claude without the role's permission flags or settings; an unsupported plan engine likewise reaches tab creation."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 852,
+      "title": "The review role does not enforce its read-only contract",
+      "description": "The OpenCode profile can be replaced and grants unrestricted shell even when selected. Claude settings can be replaced without validation, and the shipped policy permits write-capable commands and unsandboxed project scripts. Neither positive nor negative write behavior is tested."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 308,
+      "title": "Review reuse can report a same-vendor session as independent",
+      "description": "The result describes the currently requested runner, not the reused session, and the apply vendor is reconstructed from mutable configuration. Selecting Claude after an OpenAI reviewer is already running re-prompts the OpenAI tab but can report it as an independent Anthropic review of an OpenAI apply."
+    },
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 639,
+      "title": "Review tab cleanup can close an unrelated project's tab",
+      "description": "The named-agent match ignores workspace and the label match is global when no workspace is recorded. The review start path also fails to consistently enforce the selected project's checkout, workspace, and pane."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 624,
+      "title": "An earlier review round can satisfy prompt delivery for a new round",
+      "description": "A matching static prefix or any non-idle state is accepted without evidence of a change after the send. A stalled review of the fixed commit may return success without a retry, leaving no report for the new SHA."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 881,
+      "title": "Runner precedence and defaults do not match the published contract",
+      "description": "Manual dispatch never reads a change's runner bullet. A fresh configuration without roles.apply uses a generic runner rather than the promised DeepSeek default. The fixtures do not exercise a manual dispatch with a conflicting bullet."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 912,
+      "title": "A custom planning prompt can skip the exploration gate",
+      "description": "A prefix match accepts invalid explore command names, and mentioning the propose command anywhere suppresses the gated instruction. The documented custom prompt is not tested on either engine; the boss example embeds the wrong spelling for Claude."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 6578,
+      "title": "Archiving the change will break the regression suite",
+      "description": "The tests read only the active change directory. The required archive moves design.md, leaving six unconditional assertions without their input."
+    },
+    {
+      "severity": "P2",
+      "file": "vision/SKILL.md",
+      "line": 326,
+      "title": "The charter and surviving specs still point at the old runner selectors",
+      "description": "The vision charter still tells operators to configure jobs.plan and second_review, while the tab commands read roles.plan and roles.review. The vision spec and pending job-substrate planning requirement are not superseded by this delta."
+    }
+  ],
+  "reviewed_sha": "b7312b8950c5e4d99d2d1ad6dda352f2f3e2311e"
+}

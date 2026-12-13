@@ -303,7 +303,7 @@ cmd_retrigger() {
     runner_yield="$(jq -r '.yield' "$state_file")"
   else
     # State files from before the yield field: derive it from the runner config.
-    runner_yield="$(runner_yield_of "$(resolve_runner "$(jq -r '.runner // empty' "$state_file")")")"
+    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$(jq -r '.runner // empty' "$state_file")")")"
   fi
   if jq -e 'has("lessons")' "$state_file" >/dev/null 2>&1; then
     # The dispatch froze the block in the state; resend exactly that.
@@ -371,7 +371,7 @@ cmd_retrigger() {
     # No supervisor: an explicit retrigger starts a new session (never a silent
     # fallback). A recorded worktree is reused so the work stays isolated.
     retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-    retrigger_runner="$(resolve_runner "$retrigger_runner")" || exit 1
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_runner")" || exit 1
     log "retrigger: ACP supervisor for $change is gone; starting a new session"
     if [ -n "$retrigger_worktree" ]; then
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
@@ -388,7 +388,7 @@ cmd_retrigger() {
       [ -d "$retrigger_worktree" ] \
         || die_json "worktree_missing" "the recorded worktree $retrigger_worktree for '$change' is missing; do not fall back to the base checkout"
       retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-      retrigger_runner="$(resolve_runner "$retrigger_runner")" || exit 1
+      retrigger_runner="$(resolve_role_runner apply "$retrigger_runner")" || exit 1
       log "retrigger: agent $agent is gone; starting a new agent in $retrigger_worktree"
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
       return 0
@@ -445,17 +445,48 @@ finish_record_test() {
   fi
 }
 
+# finish_refuse_caller_workspace <worktree> <workspace> -- refuse to remove a
+# workspace that hosts the verified caller tab. Dies with caller_in_workspace;
+# the state, the worktree and the tabs stay untouched.
+finish_refuse_caller_workspace() {
+  local worktree="$1" ws="$2" caller_ws="${BOSS_CALLER_WORKSPACE:-}"
+  [ -n "$caller_ws" ] || return 0
+  [ -n "$ws" ] || return 0
+  [ "$ws" != "$caller_ws" ] || die_json "caller_in_workspace" \
+    "the verified caller is in workspace $ws, which finish would remove for $worktree; close the caller tab or run finish from another workspace" \
+    "$(jq -nc --arg w "$ws" --arg c "$caller_ws" '{workspace: $w, caller_workspace: $c}')"
+}
+
 # finish_close_apply_tabs <project> <state-file> <worktree> <change>
-# <worktree-workspace> <recorded-tab> -- close every tab of the apply's
-# worktree before finish keeps or removes it. The recorded tab is closed last
-# as the fallback for a workspace that cannot be resolved.
+# <worktree-workspace> <recorded-tab> [<caller-tab>] -- close every tab of the
+# apply's worktree before finish keeps or removes it. The recorded tab is
+# closed last as the fallback for a workspace that cannot be resolved. The
+# whole verified caller tab is excluded. Returns 1 when the caller tab cannot
+# be verified, so a removing finish can refuse before the workspace disappears.
 finish_close_apply_tabs() {
-  local project="$1" state_file="$2" worktree="$3" change="$4" ws="$5" tab="$6"
-  local base_ws closed
+  local project="$1" state_file="$2" worktree="$3" change="$4" ws="$5" tab="$6" caller_tab="${7:-}"
+  local base_ws closed review_closed caller_pane
+  caller_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  if [ -z "$caller_tab" ] && [ -n "$caller_pane" ]; then
+    log "warning: caller tab is unresolved for $change; no tabs were closed"
+    return 1
+  fi
   base_ws="$(herdr_workspace_for_path "$project")"
   [ -n "$base_ws" ] || base_ws="$(jq -r '.boss_workspace // empty' "$state_file" 2>/dev/null || true)"
-  closed="$(herdr_close_apply_tabs "$worktree" "$change" "$ws" "$base_ws" "$tab")"
+  if review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")"; then
+    review_state_remove "$project" "$change"
+    if [ -n "$review_closed" ]; then
+      log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
+    fi
+  else
+    log "warning: could not close the review tab for $change; keeping its ownership record"
+  fi
+  if ! closed="$(herdr_close_apply_tabs "$worktree" "$change" "$ws" "$base_ws" "$tab" "$caller_tab")"; then
+    log "warning: cannot verify the caller tab for $change; no apply tabs were closed"
+    return 1
+  fi
   if [ -n "$tab" ] && [ "$tab" != "null" ] \
+     && [ -n "$caller_tab" ] && [ "$tab" != "$caller_tab" ] \
      && ! printf '%s\n' "$closed" | grep -Fxq "$tab"; then
     herdr tab close "$tab" >/dev/null 2>&1 || true
   fi
@@ -466,11 +497,23 @@ finish_close_apply_tabs() {
 # tasks_file_for <project> <change> -- active or archived tasks.md, or empty
 finish_worktree() {
   local change="$1" project="$2" state_file="$3" worktree="$4" branch="$5"
-  local commit_policy="$6" keep="$7" no_merge="$8" lesson_text="$9" lesson_scope="${10}" discard="${11:-0}"
+  local commit_policy="$6" keep="$7" no_merge="$8" lesson_text="$9" lesson_scope="${10}" discard="${11:-0}" caller_tab="${12:-}"
   local tab_id waiter_pid base_head merge_state merged merge_test worktree_workspace
   tab_id="$(jq -r '.tab_id // empty' "$state_file")"
   waiter_pid="$(jq -r '.waiter_pid // empty' "$state_file")"
   worktree_workspace="$(jq -r '.worktree_workspace // empty' "$state_file")"
+  if [ -z "$worktree_workspace" ] && [ -n "$worktree" ]; then
+    worktree_workspace="$(herdr_workspace_for_path "$worktree")"
+  fi
+  if [ -z "$worktree_workspace" ] && [ -n "$worktree" ]; then
+    worktree_workspace="$(herdr_worktree_list "$project" | jq -r --arg p "$worktree" \
+      'map(select((.path // "") == $p)) | .[0].workspace_id // empty' 2>/dev/null || true)"
+  fi
+  # A removing finish must not delete the workspace that hosts the caller.
+  # --keep-worktree and --no-merge keep the workspace and are exempt.
+  if [ "$keep" != "1" ] && [ "$no_merge" != "1" ]; then
+    finish_refuse_caller_workspace "$worktree" "$worktree_workspace"
+  fi
   base_head="$(jq -r '.base_head // empty' "$state_file")"
   merge_state="$(jq -r '.merge_state // "none"' "$state_file")"
   merged="$(jq -r '.merged // false' "$state_file")"
@@ -513,7 +556,10 @@ finish_worktree() {
       discard_backup="park/$(normalize_name "$change")-$discard_now"
       git -C "$project" branch "$discard_backup" "$discard_head" >/dev/null 2>&1 || discard_backup=""
     fi
-    finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$discard_tab"
+    finish_refuse_caller_workspace "$worktree" "$worktree_workspace"
+    if ! finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$discard_tab" "$caller_tab"; then
+      die_json "caller_tab_unverified" "cannot verify the caller tab before discarding $worktree; refusing to remove it"
+    fi
     kill_waiter "$waiter_pid" >/dev/null 2>&1 || true
     herdr_worktree_remove "$project" "$worktree" "$worktree_workspace"
     git -C "$project" worktree remove --force "$worktree" >/dev/null 2>&1 || true
@@ -539,7 +585,8 @@ finish_worktree() {
 
   # --no-merge is the manual path: close the agent, keep worktree and state.
   if [ "$no_merge" = "1" ]; then
-    finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$tab_id"
+    finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$tab_id" "$caller_tab" \
+      || log "warning: cannot verify the caller tab for $change; kept the worktree and its tabs"
     kill_waiter "$waiter_pid" >/dev/null 2>&1 || true
     local nm_now tmp
     nm_now="$(now_iso)"
@@ -663,7 +710,13 @@ finish_worktree() {
       '{change: $c, project: $p, started_at: $started_at, finished_at: $finished_at, duration_s: $duration_s, retriggers: $retriggers, blocked_count: $blocked_count, waiter_lost: $waiter_lost, tasks_open: $tasks_open, archived: $archived}')" \
     || log "warning: could not record cycle event"
 
-  finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$tab_id"
+  if ! finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$tab_id" "$caller_tab"; then
+    if [ "$keep" = "1" ]; then
+      log "warning: cannot verify the caller tab; kept the worktree and its tabs"
+    else
+      die_json "caller_tab_unverified" "cannot verify the caller tab before removing $worktree; refusing to remove the workspace"
+    fi
+  fi
   kill_waiter "$waiter_pid" >/dev/null 2>&1 || true
 
   local lesson_json
@@ -721,7 +774,7 @@ finish_worktree() {
 # ------------------------------------------------------------------ finish ---
 
 cmd_finish() {
-  local change="" project_name="" force=0 lesson_text="" lesson_scope="project" as_target="" arg
+  local change="" project_name="" force=0 lesson_text="" lesson_scope="project" as_target="" arg caller_tab=""
   local keep_worktree=0 no_merge=0 discard=0
   while [ $# -gt 0 ]; do
     arg="$1"; shift
@@ -744,6 +797,12 @@ cmd_finish() {
     usage_error "--discard cannot be combined with --keep-worktree or --no-merge"
   fi
   boss_use_caller "$as_target"
+  # Resolve the caller tab once, before any close. A later lookup must never
+  # supply a different answer for the recorded-tab fallback.
+  if ! caller_tab="$(herdr_caller_tab_id "${BOSS_CALLER_PANE:-}")"; then
+    die_json "caller_tab_unverified" "cannot verify the caller tab from pane ${BOSS_CALLER_PANE:-unknown}; run finish from another workspace before closing any tab" \
+      "$(jq -nc --arg p "${BOSS_CALLER_PANE:-}" '{caller_pane: (if $p == "" then null else $p end)}')"
+  fi
   ensure_boss_claim finish
   ensure_config
   case "$lesson_scope" in
@@ -790,16 +849,29 @@ cmd_finish() {
   if [ -n "$finish_worktree_path" ]; then
     finish_worktree "$change" "$project" "$state_file" "$finish_worktree_path" \
       "${finish_branch:-$(worktree_branch_for "$change")}" "$commit_policy" \
-      "$keep_worktree" "$no_merge" "$lesson_text" "$lesson_scope" "$discard"
+      "$keep_worktree" "$no_merge" "$lesson_text" "$lesson_scope" "$discard" "$caller_tab"
     return 0
   fi
 
   if [ -n "$tab_id" ] && [ "$tab_id" != "null" ]; then
-    if herdr tab close "$tab_id" >/dev/null 2>&1; then
+    if [ -n "$caller_tab" ] && [ "$tab_id" = "$caller_tab" ]; then
+      log "finish: not closing the caller tab $tab_id"
+    elif [ -z "$caller_tab" ]; then
+      log "warning: cannot verify the caller tab; keeping tab $tab_id open"
+    elif herdr tab close "$tab_id" >/dev/null 2>&1; then
       log "finish: closed tab $tab_id"
     else
       log "finish: tab $tab_id already gone"
     fi
+  fi
+  local review_closed
+  if review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")"; then
+    review_state_remove "$project" "$change"
+    if [ -n "$review_closed" ]; then
+      log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
+    fi
+  else
+    log "warning: could not close the review tab for $change; keeping its ownership record"
   fi
   kill_waiter "$waiter_pid"
 
@@ -1096,7 +1168,7 @@ cmd_resume() {
       # resume is the same explicit fresh start as a resume without an apply.
       local runner want_worktree=0
       [ -n "$resume_worktree" ] && want_worktree=1
-      runner="$(resolve_runner "$state_runner")" || exit 1
+      runner="$(resolve_role_runner apply "$state_runner")" || exit 1
       dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
       return 0
     fi
@@ -1144,7 +1216,7 @@ cmd_resume() {
   # the configured default. A removed/renamed runner is an explicit error.
   local runner want_worktree=0
   [ -n "$resume_worktree" ] && want_worktree=1
-  runner="$(resolve_runner "$state_runner")" || exit 1
+  runner="$(resolve_role_runner apply "$state_runner")" || exit 1
   dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
 }
 

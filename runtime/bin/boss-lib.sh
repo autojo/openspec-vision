@@ -17,6 +17,9 @@ BOSS_INBOX_DIR="$BOSS_STATE_DIR/inbox"
 BOSS_WORKTREES_DIR="$BOSS_STATE_DIR/worktrees"
 # Trial records for metered models (model-selection capability).
 BOSS_MODELS_DIR="$BOSS_STATE_DIR/models"
+# Sidecar state for the live review tab: the runner and vendor that the tab
+# actually started with, so a later reuse cannot relabel it from configuration.
+BOSS_REVIEWS_DIR="$BOSS_STATE_DIR/reviews"
 
 # cpu_count -- number of online CPUs, or 1 when it cannot be determined.
 cpu_count() {
@@ -34,6 +37,9 @@ BOSS_AGENT_START_TIMEOUT_MS="${BOSS_AGENT_START_TIMEOUT_MS:-120000}"
 BOSS_AGENT_BUSY_RETRY_MS="${BOSS_AGENT_BUSY_RETRY_MS:-30000}"
 BOSS_AGENT_TUI_TIMEOUT_MS="${BOSS_AGENT_TUI_TIMEOUT_MS:-60000}"
 BOSS_AGENT_PROMPT_TIMEOUT_MS="${BOSS_AGENT_PROMPT_TIMEOUT_MS:-90000}"
+# Backoff between prompt retries, capped at 15 s. A test sets it to 0 so a
+# rejected prompt can be retried without waiting.
+BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-2}"
 BOSS_RUNNER_READY_TIMEOUT_MS="${BOSS_RUNNER_READY_TIMEOUT_MS:-90000}"
 # Whether BOSS_REVIEW_TEST_TIMEOUT_S was set explicitly. The default below must
 # not outrank a project's [tests.<project>].timeout_s; only a real environment
@@ -117,7 +123,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.6.3"
+BOSS_VERSION="1.7.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -281,13 +287,48 @@ log() {
 # die_json <code> <message> -- error JSON on stderr, exit 1.
 # When BOSS_FAILED_TAB/BOSS_FAILED_PANE are set (dispatch after tab create),
 # the tab is closed again and the pane's last visible lines are attached as
-# pane_tail, unless BOSS_KEEP_FAILED_TAB=1.
+# pane_tail, unless BOSS_KEEP_FAILED_TAB=1. The keep flag also suppresses the
+# worktree rollback, supervisor stop and state deletion for an ambiguous
+# prompt delivery, so a possibly live apply survives.
 die_json() {
-  local code="$1" msg="$2" extra="${3:-}" tail_json="null"
-  # A worktree dispatch that fails after creating its worktree must not leave a
-  # half-created apply behind. Cleanup never masks the original error.
-  if [ -n "${BOSS_FAILED_WORKTREE:-}" ]; then
-    worktree_cleanup_failed || true
+  local code="$1" msg="$2" extra="${3:-}" tail_json="null" keep_failed="${BOSS_KEEP_FAILED_TAB:-0}"
+  # An ambiguous prompt delivery is not a failed launch: the agent may already
+  # be working. Keep the tab, worktree, branch, supervisor and state for the
+  # operator instead of rolling any of them back.
+  if [ "$keep_failed" = "1" ]; then
+    if [ -n "${BOSS_FAILED_WORKTREE:-}" ] || [ -n "${BOSS_FAILED_STATE:-}" ] || [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
+      log "keeping the dispatched tab, worktree and state after $code (delivery unknown)"
+    fi
+  else
+    # A worktree dispatch that fails after creating its worktree must not leave
+    # a half-created apply behind. Cleanup never masks the original error.
+    if [ -n "${BOSS_FAILED_WORKTREE:-}" ]; then
+      worktree_cleanup_failed || true
+    fi
+    # A dispatch that wrote its state before starting the runner must not leave
+    # a half-created apply behind when the start fails.
+    if [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
+      # Wait for the failed supervisor to leave before its state file is
+      # removed or a retry reuses the same path: a supervisor still in cleanup
+      # could otherwise write into the next attempt's state.
+      local failed_pid="$BOSS_FAILED_ACP_PID" failed_wait=0
+      BOSS_FAILED_ACP_PID=""
+      if acp_pid_alive "$failed_pid"; then
+        kill "$failed_pid" 2>/dev/null || true
+        while [ "$failed_wait" -lt 60 ] && acp_pid_alive "$failed_pid"; do
+          sleep 0.05
+          failed_wait=$((failed_wait + 1))
+        done
+        acp_pid_alive "$failed_pid" && kill -9 "$failed_pid" 2>/dev/null || true
+      fi
+    fi
+    if [ -n "${BOSS_FAILED_STATE:-}" ]; then
+      local failed_socket
+      failed_socket="$(jq -r '.acp.control_socket // empty' "$BOSS_FAILED_STATE" 2>/dev/null || true)"
+      [ -n "$failed_socket" ] && rm -f "$failed_socket" 2>/dev/null || true
+      rm -f "$BOSS_FAILED_STATE" 2>/dev/null || true
+      BOSS_FAILED_STATE=""
+    fi
   fi
   # A dispatch that dies must not keep the dispatch lock (the next attempt in
   # another session would see 'dispatch_busy' for the rest of the stale window).
@@ -295,36 +336,12 @@ die_json() {
     lock_release "$BOSS_DISPATCH_LOCK"
     BOSS_DISPATCH_LOCK=""
   fi
-  # A dispatch that wrote its state before starting the runner must not leave a
-  # half-created apply behind when the start fails.
-  if [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
-    # Wait for the failed supervisor to leave before its state file is
-    # removed or a retry reuses the same path: a supervisor still in cleanup
-    # could otherwise write into the next attempt's state.
-    local failed_pid="$BOSS_FAILED_ACP_PID" failed_wait=0
-    BOSS_FAILED_ACP_PID=""
-    if acp_pid_alive "$failed_pid"; then
-      kill "$failed_pid" 2>/dev/null || true
-      while [ "$failed_wait" -lt 60 ] && acp_pid_alive "$failed_pid"; do
-        sleep 0.05
-        failed_wait=$((failed_wait + 1))
-      done
-      acp_pid_alive "$failed_pid" && kill -9 "$failed_pid" 2>/dev/null || true
-    fi
-  fi
-  if [ -n "${BOSS_FAILED_STATE:-}" ]; then
-    local failed_socket
-    failed_socket="$(jq -r '.acp.control_socket // empty' "$BOSS_FAILED_STATE" 2>/dev/null || true)"
-    [ -n "$failed_socket" ] && rm -f "$failed_socket" 2>/dev/null || true
-    rm -f "$BOSS_FAILED_STATE" 2>/dev/null || true
-    BOSS_FAILED_STATE=""
-  fi
   if [ -n "${BOSS_FAILED_TAB:-}" ]; then
     local tail
     tail="$(herdr pane read "${BOSS_FAILED_PANE:-}" --source visible --lines 15 2>/dev/null \
       | grep -v '^[[:space:]]*$' | tail -n 15 || true)"
     tail_json="$(printf '%s' "$tail" | jq -Rs . 2>/dev/null || printf 'null')"
-    if [ "${BOSS_KEEP_FAILED_TAB:-0}" != "1" ]; then
+    if [ "$keep_failed" != "1" ]; then
       herdr tab close "$BOSS_FAILED_TAB" >/dev/null 2>&1 || true
       log "closed tab $BOSS_FAILED_TAB after failed dispatch ($code)"
     fi
@@ -421,6 +438,30 @@ apply_agent_name() {
   hash="$(sha1_hex "$norm" | cut -c1-6)"
   printf 'apply-%s-%s\n' "$head" "$hash"
 }
+
+# role_agent_name <role> <scope> -- herdr agent name for a role tab. The plain
+# "<role>-<scope>" is used when it fits; an over-long scope keeps the first
+# 19 characters and a short hash so two long names stay distinct.
+role_agent_name() {
+  local role="$1" norm full head hash max_head
+  norm="$(normalize_name "$2")"
+  full="$role-$norm"
+  if [ "${#full}" -le 32 ]; then
+    printf '%s\n' "$full"
+    return 0
+  fi
+  # role + '-' + head + '-' + 6 hash characters must fit Herdr's 32.
+  max_head=$((24 - ${#role}))
+  [ "$max_head" -gt 19 ] && max_head=19
+  head="$(printf '%s' "$norm" | cut -c1-"$max_head" | sed -e 's/[-_]*$//')"
+  hash="$(sha1_hex "$norm" | cut -c1-6)"
+  printf '%s-%s-%s\n' "$role" "$head" "$hash"
+}
+
+# plan_agent_name <scope> / review_agent_name <change> -- the tab agent names
+# the plan and review starts create. Both follow the same Herdr length rule.
+plan_agent_name() { role_agent_name plan "$1"; }
+review_agent_name() { role_agent_name review "$1"; }
 
 # worktree_path_for <base-project> <change> -- state-owned worktree path. Kept
 # outside the project tree on purpose: an in-tree path would match
@@ -550,22 +591,32 @@ herdr_workspace_for_path() {
 }
 
 # herdr_close_apply_tabs <worktree> <change> <workspace> <base-workspace>
-# [<recorded-tab>] -- close every tab that belongs to an apply's worktree: all
-# tabs in the dedicated worktree workspace, tabs whose cwd is inside the
-# worktree and the recorded tab (when it is not in the base workspace). The
-# base project workspace is never touched. Prints each closed tab id, one per
-# line; never fails.
+# [<recorded-tab>] [<caller-tab>] -- close every tab that belongs to an apply's
+# worktree: all tabs in the dedicated worktree workspace, tabs whose cwd is
+# inside the worktree and the recorded tab (when it is not in the base
+# workspace). The base project workspace and the whole verified caller tab are
+# never touched. When a caller pane is known but its tab cannot be verified
+# (failed/empty pane listing), nothing is closed and the function returns 1.
 herdr_close_apply_tabs() {
-  local worktree="$1" change="$2" ws="${3:-}" base="${4:-}" recorded="${5:-}"
-  local tabs panes ids id
+  local worktree="$1" change="$2" ws="${3:-}" base="${4:-}" recorded="${5:-}" caller_tab="${6:-}"
+  local tabs panes ids id caller_pane
   tabs="$(herdr tab list 2>/dev/null || true)"
   [ -n "$tabs" ] || tabs='{}'
-  panes="$(herdr pane list 2>/dev/null || true)"
+  panes="$(herdr pane list 2>/dev/null)" || panes=""
+  if [ -z "$caller_tab" ]; then
+    caller_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+    if [ -n "$caller_pane" ]; then
+      [ -n "$panes" ] || return 1
+      caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller_pane" \
+        '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null)" || return 1
+      [ -n "$caller_tab" ] || return 1
+    fi
+  fi
   [ -n "$panes" ] || panes='{}'
   ids="$(jq -rn --argjson t "$tabs" --argjson p "$panes" \
     --arg worktree "$worktree" --arg change "$change" \
     --arg ws "$ws" --arg base "$base" --arg rec "$recorded" \
-    --arg self "${HERDR_PANE_ID:-${BOSS_CALLER_PANE:-}}" '
+    --arg caller "$caller_tab" '
     (($t.result.tabs // .tabs // []) | map(select(type == "object"))) as $tabs
     | (($p.result.panes // .panes // []) | map(select(type == "object"))) as $panes
     | $tabs
@@ -576,7 +627,7 @@ herdr_close_apply_tabs() {
            workspace_id: ($tab.workspace_id // $pane.workspace_id // ""),
            cwd: ($pane.cwd // $pane.foreground_cwd // "")})
     | map(select(.tab_id != "")
-        | select($self == "" or .pane_id != $self)
+        | select($caller == "" or .tab_id != $caller)
         | select($base == "" or .workspace_id != $base)
         | select(($rec != "" and .tab_id == $rec)
                  or ($ws != "" and .workspace_id == $ws)
@@ -591,6 +642,56 @@ herdr_close_apply_tabs() {
     herdr tab close "$id" >/dev/null 2>&1 || true
     printf '%s\n' "$id"
   done <<<"$ids"
+}
+
+# herdr_caller_tab_id <pane> -- the tab that hosts the verified caller pane.
+# Returns 1 when the pane list cannot be read or the pane is absent, so a
+# caller-excluding sweep can fail closed instead of closing the caller's tab.
+herdr_caller_tab_id() {
+  local pane="$1" out tab
+  [ -n "$pane" ] || return 1
+  out="$(herdr pane list 2>/dev/null)" || return 1
+  [ -n "$out" ] || return 1
+  tab="$(printf '%s' "$out" | jq -r --arg p "$pane" \
+    '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null)" || return 1
+  [ -n "$tab" ] || return 1
+  printf '%s\n' "$tab"
+}
+
+# herdr_close_review_tab <project> <change> [<caller-tab>] -- close only the
+# review tab recorded for this project/change. The ownership sidecar is the
+# authority: an unrecorded same-label tab, a nested checkout or another
+# project's reviewer is never closed. The entire caller tab is excluded, not
+# just its first pane. A failed pane listing while a caller is known is not
+# treated as an empty list: it returns 1 and keeps the record.
+herdr_close_review_tab() {
+  local project="$1" change="$2" caller_tab="${3:-}" state tab pane caller panes
+  state="$(review_state_file_for "$project" "$change")"
+  [ -f "$state" ] || return 0
+  [ "$(jq -r '.project // ""' "$state" 2>/dev/null || true)" = "$project" ] || return 0
+  [ "$(jq -r '.change // ""' "$state" 2>/dev/null || true)" = "$change" ] || return 0
+  tab="$(jq -r '.tab_id // empty' "$state" 2>/dev/null || true)"
+  pane="$(jq -r '.pane_id // empty' "$state" 2>/dev/null || true)"
+  panes="$(herdr pane list 2>/dev/null)" || panes=""
+  caller="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  if [ -n "$caller" ] && [ -z "$caller_tab" ]; then
+    [ -n "$panes" ] || return 1
+    caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller" \
+      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null)" || return 1
+    [ -n "$caller_tab" ] || return 1
+  fi
+  [ -n "$panes" ] || panes='{}'
+  if [ -z "$tab" ] && [ -n "$pane" ]; then
+    tab="$(printf '%s' "$panes" | jq -r --arg p "$pane" \
+      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
+  fi
+  [ -n "$tab" ] || return 0
+  [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ] && return 0
+  if herdr tab close "$tab" >/dev/null 2>&1; then
+    printf '%s\n' "$tab"
+    return 0
+  fi
+  return 1
 }
 
 # worktree_cleanup_failed -- undo a half-created worktree dispatch. Removes the
@@ -735,6 +836,245 @@ runner_mode_of() {
     *) jq -nc '{opencode_version: null, permission_mode: "inline"}' ;;
   esac
 }
+
+# --- Engine adapters for role tabs ---------------------------------------
+# A plan or review tab runs a full interactive agent, not a headless
+# 'opencode run'. The runner's engine selects both the start command and the
+# OpenSpec command spelling, so a new engine cannot silently inherit the wrong
+# spelling.
+
+# engine_command <kind> <command> -- the engine's real OpenSpec command, e.g.
+# '/opsx-explore' on OpenCode and '/opsx:explore' on Claude Code. An engine
+# without a mapping is an explicit error; guessing a spelling would send a
+# command the agent cannot resolve.
+engine_command() {
+  local kind="${1:-}" name="${2:-}"
+  [ -n "$name" ] || die_json "engine_command_missing" "engine_command needs a command name"
+  case "$kind" in
+    opencode) printf '/opsx-%s\n' "$name" ;;
+    claude|gemini) printf '/opsx:%s\n' "$name" ;;
+    *)
+      die_json "unknown_engine" "runner engine '${kind:-none}' has no OpenSpec command spelling; use opencode or claude" \
+        "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
+      ;;
+  esac
+}
+
+# review_state_file_for <project> <change> -- the review tab sidecar path.
+review_state_file_for() {
+  printf '%s/%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$1")" "$(normalize_name "$2")"
+}
+
+# review_state_remove <project> <change> -- drop the sidecar after finish/park.
+review_state_remove() {
+  local file
+  file="$(review_state_file_for "$1" "$2")"
+  rm -f "$file" 2>/dev/null || true
+}
+
+# review_state_write <file> <json> -- atomically persist the review tab state.
+review_state_write() {
+  local file="$1" json="$2" tmp
+  mkdir -p "$(dirname "$file")" 2>/dev/null || true
+  tmp="$file.$$.tmp"
+  if printf '%s\n' "$json" | jq -c . >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    die_json "state_write" "cannot write the review state $file"
+  fi
+}
+
+# apply_vendor_from_state <state-file> <config-json> -- the vendor of the model
+# the apply actually used in the current round, looked up in the explicit
+# [models] vendor map. A confirmed state uses .confirmed; a mismatch uses the
+# ACP .actual value. Any other status is unknown: a historical confirmed value
+# is stale, and a provider string or model prefix does not prove a vendor.
+apply_vendor_from_state() {
+  local state="$1" cfg="${2:-}" model status key
+  model="$(jq -c '.model // null' "$state" 2>/dev/null || printf null)"
+  [ -n "$model" ] && [ "$model" != "null" ] || { printf '\n'; return 0; }
+  status="$(printf '%s' "$model" | jq -r '.status // empty')"
+  case "$status" in
+    confirmed) key="$(printf '%s' "$model" | jq -r '.confirmed // empty')" ;;
+    mismatch) key="$(printf '%s' "$model" | jq -r '.actual // empty')" ;;
+    *) printf '\n'; return 0 ;;
+  esac
+  [ -n "$key" ] || { printf '\n'; return 0; }
+  vendor_for_model "$key" "$cfg"
+}
+
+# review_independence_vendors <review-vendor> <apply-vendor> -- the same
+# decision as review_independence without re-deriving the vendors.
+review_independence_vendors() {
+  local rv="$1" av="$2" independent="null" gap="null"
+  if [ -n "$rv" ] && [ -n "$av" ]; then
+    if [ "$rv" = "$av" ]; then
+      independent=false
+      gap='"same_vendor"'
+    else
+      independent=true
+    fi
+  else
+    gap='"unknown_vendor"'
+  fi
+  jq -nc --arg rv "$rv" --arg av "$av" --argjson i "$independent" --argjson g "$gap" \
+    '{independent: $i, gap: $g,
+      review_vendor: (if $rv == "" then null else $rv end),
+      apply_vendor: (if $av == "" then null else $av end)}'
+}
+
+# engine_start_args <role> <runner-json> -- the start argv of a role tab, one
+# argument per line, WITHOUT the prompt. The caller appends the prompt as one
+# final array element: an OpenCode runner then receives it after '--prompt',
+# a Claude runner as its positional argument. Keeping the prompt out of the
+# line protocol preserves its newlines as one argument.
+engine_start_args() {
+  local role="$1" runner="$2" kind model variant agent mode settings start
+  start="$(printf '%s' "$runner" | jq -r '.start // "herdr"')"
+  if [ "$start" = "acp" ]; then
+    die_json "role_tab_acp_unsupported" "the ${role} tab needs a Herdr-native runner; runner '$(printf '%s' "$runner" | jq -r '.name')' uses start = \"acp\"" \
+      "$(jq -nc --arg r "$role" --arg n "$(printf '%s' "$runner" | jq -r '.name')" '{role: $r, runner: $n}')"
+  fi
+  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  variant="$(printf '%s' "$runner" | jq -r '.variant // empty')"
+  agent="$(printf '%s' "$runner" | jq -r '.agent // empty')"
+  case "$kind" in
+    opencode)
+      printf 'mini\n'
+      if [ -n "$model" ]; then
+        case "$model" in
+          *'#'*) ;;
+          *) [ -n "$variant" ] && model="$model#$variant" ;;
+        esac
+        printf -- '--model\n%s\n' "$model"
+      fi
+      # A plan or review without its role profile would start a full-access
+      # agent. Default to the installed profile; an explicit agent wins for a
+      # plan, while a review must use the boss-review profile.
+      if [ -z "$agent" ]; then
+        case "$role" in
+          plan) agent="boss-plan" ;;
+          review) agent="boss-review" ;;
+        esac
+      fi
+      if [ "$role" = "review" ] && [ "$agent" != "boss-review" ]; then
+        die_json "review_agent_invalid" "an OpenCode review must use the boss-review profile, got '$agent'" \
+          "$(jq -nc --arg a "$agent" '{agent: $a}')"
+      fi
+      [ -n "$agent" ] && printf -- '--agent\n%s\n' "$agent"
+      ;;
+    claude)
+      if [ -n "$model" ]; then
+        printf -- '--model\n%s\n' "$model"
+      fi
+      local effort
+      effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
+      [ -n "$effort" ] && printf -- '--effort\n%s\n' "$effort"
+      mode="$(printf '%s' "$runner" | jq -r '.permission_mode // "bypassPermissions"')"
+      printf -- '--permission-mode\n%s\n' "$mode"
+      # Settings are optional operator configuration; the runtime does not
+      # enforce a review policy.
+      settings="$(printf '%s' "$runner" | jq -r '.settings // empty')"
+      [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
+      ;;
+    *)
+      die_json "unknown_engine" "runner engine '${kind:-none}' has no tab adapter; use opencode or claude" \
+        "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
+      ;;
+  esac
+  return 0
+}
+
+# plan_prompt_for <kind> <scope> [<operator-prompt>] -- the planning prompt.
+# The runtime owns the envelope: it always begins with the engine's explore
+# command, always tells the agent to settle the questions with the operator,
+# and always names the propose command only for the step after the exploration.
+# A custom prompt that starts with the other engine's explore command or with
+# propose is rejected instead of being sent with the wrong command.
+plan_prompt_for() {
+  local kind="$1" scope="$2" prompt="${3:-}" explore propose other body="" token
+  explore="$(engine_command "$kind" explore)" || return 1
+  propose="$(engine_command "$kind" propose)" || return 1
+  case "$kind" in
+    opencode) other="/opsx:explore" ;;
+    *) other="/opsx-explore" ;;
+  esac
+
+  if [ -n "$prompt" ]; then
+    # Trim first so a leading space cannot hide a workflow token.
+    body="$(printf '%s' "$prompt" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    token="${body%%[[:space:]]*}"
+    case "$token" in
+      "$explore")
+        body="${body#"$explore"}"
+        body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        ;;
+      "$other")
+        die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore"
+        ;;
+      /opsx-propose|/opsx:propose)
+        die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
+        ;;
+    esac
+    # A workflow command embedded in operator context would run before the gate.
+    case "$body" in
+      *"/opsx-propose"*|*"/opsx:propose"*)
+        die_json "plan_prompt_propose" "the plan prompt carries propose in the operator context; keep workflow commands out of the question"
+        ;;
+    esac
+  fi
+
+  printf '%s %s\n' "$explore" "$scope"
+  [ -n "$body" ] && printf '%s\n' "$body"
+  printf 'Explore the change and settle the open questions with the operator, each with a recommendation.\n'
+  printf 'Then run %s %s and write the proposal, design, specs and tasks. Do not write artifacts before the exploration is complete.\n' "$propose" "$scope"
+}
+
+# review_prompt_for <change> <review-root> <review-json> <review-md> -- the
+# independent-review prompt. It asks for the same two files on every round, so
+# a fix round writes next to the earlier review instead of replacing a finding
+# with prose.
+review_prompt_for() {
+  local change="$1" root="$2" review_json="$3" review_md="$4"
+  printf 'Independently review the committed OpenSpec change %s in %s.\n' "$change" "$root"
+  printf 'Read the proposal, specs, design, tasks, the committed diff, the tests and AGENTS.md. Do not edit code.\n'
+  printf 'Write %s as JSON {"verdict":"clean"|"findings","findings":[],"reviewed_sha":"<sha>"} and %s as Markdown starting with "# Independent review by <model> - not a verdict".\n' "$review_json" "$review_md"
+  printf 'End your turn after writing both files.\n'
+}
+
+# vendor_for_model <model> <config-json> -- the model vendor from the explicit
+# [models] vendor map, keyed by the model without a #variant. No provider
+# string, model prefix or engine fallback: those do not prove a model vendor,
+# so an absent entry is unknown.
+vendor_for_model() {
+  local model="$1" cfg="${2:-}" key vendor
+  [ -n "$model" ] && [ -n "$cfg" ] || { printf '\n'; return 0; }
+  key="$model"
+  case "$key" in *'#'*) key="${key%%#*}" ;; esac
+  vendor="$(printf '%s' "$cfg" | jq -r --arg m "$key" '.models[$m].vendor // empty' 2>/dev/null || true)"
+  printf '%s\n' "$vendor"
+}
+
+# runner_vendor_of <runner-json> <config-json> -- the configured runner model's
+# vendor through vendor_for_model. Unknown stays empty.
+runner_vendor_of() {
+  local runner="$1" cfg="${2:-}" model
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  vendor_for_model "$model" "$cfg"
+}
+
+# review_independence <review-runner-json> <apply-runner-json> <config-json> --
+# compact JSON {independent, gap, review_vendor, apply_vendor}. A same-vendor
+# pair is a gap, never an independent review.
+review_independence() {
+  local review="$1" apply="$2" cfg="$3" rv av
+  rv="$(runner_vendor_of "$review" "$cfg")"
+  av="$(runner_vendor_of "$apply" "$cfg")"
+  review_independence_vendors "$rv" "$av"
+}
+
 
 # _opencode_in_dir <dir> <command...> -- run an opencode query in the target
 # project directory, or in the current directory when none is given. The
@@ -1985,6 +2325,11 @@ model_config_validate() {
       | .key as $role | .value as $n
       | if ($n | type) != "string" or (($c.runners // {}) | has($n) | not) then
           bad("invalid_model_role"; "model role \($role) names unknown runner \($n)")
+        else empty end )
+    , ( (.roles // {}) | to_entries[]
+      | .key as $role | .value as $n
+      | if ($n | type) != "string" or (($c.runners // {}) | has($n) | not) then
+          bad("invalid_role_runner"; "role \($role) names unknown runner \($n)")
         else empty end )
     , ( (.model_providers // {}) | to_entries[]
       | .key as $p | .value as $v

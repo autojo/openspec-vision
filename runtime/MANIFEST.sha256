@@ -1,16 +1,16 @@
 # SHA-256 of the vendored runtime, sorted by file name.
 # Regenerate with scripts/runtime-manifest.sh --write after an
 # intentional change to runtime/bin; CI verifies it.
-62dfd4da2b05f88dea28bece2d210e7c3836dd34f3ab516c5ed7f7c57c22d6d7  runtime/bin/boss
+963c3577730923cd5a54cafbd86f38f121537863229b9ac0567e294eece76d86  runtime/bin/boss
 a46d48c7cf45781c46ee313624b5972cc8848fea75555b2a2e2d6a0f76ebae4c  runtime/bin/boss-acp
-1d301b67111dc0ba74314427c321dd15aa8c11211f5f9ada24abfe51f5b3ba5d  runtime/bin/boss-apply.sh
+8a5d6ac566ed5cb0d5bf078ff7e2c562898d85f1b6f2267f466a0e98479c20f5  runtime/bin/boss-apply.sh
 dd8c01c475f6bc369dc9c3d8da1f2f06919bfb8ff77218823f1044e23c11bd92  runtime/bin/boss-doctor.sh
-1674bb215dc3f4612ae3ed9c0c800b657d20e3c7e7914059668cc6216160b759  runtime/bin/boss-jobs.sh
-645a51e5bc49be3b47529c9a86a88acc45eb82d3e18ffde95e3897dccc2683cc  runtime/bin/boss-lib.sh
-540a27b8cbeeff585c839f215c535b28d5ae64a34fe0782e994f401ad10e5ea0  runtime/bin/boss-mission.sh
+ddce2c09f67c8b4abceb6a52ad55bbeaf94269ed5b710823d68fe26051d54a0b  runtime/bin/boss-jobs.sh
+55619c204e1b20c6b5886cdfc9ef474d5727a45e75c3a65b5cf6ddc6fe3a575d  runtime/bin/boss-lib.sh
+8c899d380164eb29a2f7d0fec311067de1263856829864e7ccafc841fb9cadee  runtime/bin/boss-mission.sh
 9890ea5dfdd78cbc04ced4e8a709e782258f6f4a0315d450bae5cdbc02432d65  runtime/bin/boss-model.sh
-b69f2ffcaa9cb4d5de0b1509db20df940ec08762ab47a49bd47abe94b9d1d09c  runtime/bin/boss-review.sh
-462b5035a5594a9521148ce1f359de53482b42010d775e8489820af7a89957a9  runtime/bin/boss-run.sh
+053988c24fcea46752bf4c62419aed1dd3a178f8b072d7fb5aeb20752a039653  runtime/bin/boss-review.sh
+178c2bbfc0aaf44d2607b88fc0c6f8b9c35393702274bb0472b1734d6e2a6a54  runtime/bin/boss-run.sh
 9191704a7a9e26a76cee2238359e0fa429c96a308e49b481fa56883820dbb185  runtime/bin/boss-status.sh
 435af26232df5d00278177cf0fd860c52e108f0f4d4c7cc5015c63b7113c377d  runtime/bin/boss-waiter
 fa6606d0a4ccabddac9620fe360efec2e8469fa9d3a94614a2114fa8c8c8fcc2  runtime/lib/boss_acp.py

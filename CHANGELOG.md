@@ -1,5 +1,78 @@
 # Changelog
 
+## 1.7.0
+
+### Added
+
+- `[roles]` selects a runner per `plan`, `apply`, `review` and `boss` role.
+  Resolution order is the explicit `--runner`, then the role default from
+  `[roles]`, then the global `default`. The apply role additionally reads a
+  `runner:` bullet in the change or mission; plan, review and boss ignore it.
+  The apply role defaults to the cheap DeepSeek runner in the documented
+  config.
+- Plan and independent review run as interactive Herdr tabs. `boss plan start`
+  creates `plan-<scope>` in the Explorer's workspace with the plan runner,
+  waits for readiness and sends the explore-then-propose prompt; it starts no
+  `opencode run` session, no `--agent` subagent and no waiter. `boss review
+  start <change>` creates or reuses `review-<change>` in the apply or worktree
+  workspace, keeps the session for the fix round and records no job state.
+- Engine adapters for OpenCode (`opencode mini --model <model>#<variant> --agent
+  <agent> --prompt <text>`) and Claude Code (`claude --model --effort
+  --permission-mode --settings <text>`), with the per-engine OpenSpec command
+  spelling (`/opsx-*` versus `/opsx:*`). An unknown engine fails instead of
+  guessing a spelling.
+- A same-vendor review is reported as a gap (`gap: "same_vendor"`), never as an
+  independent review.
+
+### Changed
+
+- The Explorer stays on the cheap `[roles.boss]` runner and plans and reviews in
+  their own tabs. `boss session` uses `[roles.boss]` by default and still
+  refuses an ACP runner with `acp_session_unsupported`.
+- `boss finish` closes the `review-<change>` tab in addition to the apply tab,
+  for a base checkout and a worktree finish.
+- A stalled prompt is verified against the pane output and the agent state.
+  Every submission carries a one-off tag; only a documented `agent_blocked`
+  rejection is retried. A stall or timeout without the tag reports
+  `prompt_delivery_unknown`, keeps the tab open and is not resent.
+- `boss plan start` drops `--selector` and `--agent`; `--runner` replaces them.
+  `[jobs]` and `boss job` remain for compatibility and are no longer used by the
+  skill for plan or review. The live `boss.toml` stays operator-owned.
+
+### Fixed
+
+- Engine and transport validation now runs before a plan/review tab or
+  workspace is created; an unsupported engine or an explicit ACP transport
+  starts nothing.
+- OpenCode reviews use the `boss-review` profile; the review prompt asks the
+  reviewer not to edit code, but the runtime does not enforce a write policy.
+- A reused review tab reports the runner and vendor it actually started with
+  (sidecar state), refuses a conflicting `--runner`, and never labels an
+  unverified reused session independent. A replaced pane/tab or a missing or
+  changed session is a visible gap and sends no prompt.
+- Review cleanup closes only the tab recorded for the project/change, excludes
+  the whole caller tab, and keeps the ownership record when a close fails.
+- Prompt delivery is tied to the current submission by a one-off tag; a stall
+  or timeout without the tag is ambiguous and is not resent. An unknown
+  delivery keeps a native dispatch's tab, worktree, branch and state.
+- Review independence uses the apply's confirmed model, the ACP actual model on
+  a mismatch, and the reviewer model stored at start; stale or missing model
+  identity is an unknown gap.
+- A worktree finish excludes the whole verified caller tab and refuses to
+  remove a workspace that hosts it; a failed pane listing closes nothing.
+- Finish resolves the caller tab once before any close and refuses with
+  `caller_tab_unverified`; the recorded-tab fallback never guesses an empty id.
+- Manual dispatch reads a `runner:` mission bullet; a fresh generated config
+  sets the DeepSeek apply role; the tab fields (`variant`/`model#variant`,
+  `agent`, `permission_mode`, `settings`) are documented.
+- A custom planning prompt is wrapped in the runtime-owned explore →
+  settle → propose envelope; the wrong engine's command is rejected.
+- The suite locates the change design in the active or archived directory, and
+  the vision charter/main spec now name `[roles]` while the job API keeps
+  `[jobs]`.
+- The installer is documented as a merged-base step; it is not run from an
+  unmerged change worktree.
+
 ## 1.6.3
 
 ### Fixed

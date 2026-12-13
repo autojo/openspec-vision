@@ -347,7 +347,7 @@ cmd_session() {
   done
 
   local runner project workspace_id agent_name kind start
-  runner="$(resolve_runner "$runner_name")" || exit 1
+  runner="$(resolve_role_runner boss "$runner_name")" || exit 1
   start="$(runner_start_of "$runner")"
   project="$(resolve_project "$project_name")" || exit 1
   workspace_id="$(ensure_workspace "$project" "$(basename "$project")")"
@@ -403,9 +403,10 @@ cmd_session() {
 
   printf '%s\n' "$(jq -n \
     --arg project "$project" --arg workspace_id "$workspace_id" --arg agent "$agent_name" \
+    --arg runner "$(printf '%s' "$runner" | jq -r '.name')" \
     --arg pane_id "$pane_id" --arg tab_id "$tab_id" --arg status "started" \
     --argjson mode "$mode_json" \
-    '{project: $project, workspace_id: $workspace_id, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, status: $status, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode}')"
+    '{project: $project, workspace_id: $workspace_id, agent: $agent, runner: $runner, pane_id: $pane_id, tab_id: $tab_id, status: $status, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode}')"
 }
 
 # ------------------------------------------------------ workspace mapping ---
@@ -614,29 +615,106 @@ await_runner_ready() {
   fi
 }
 
-# send_prompt <agent> <text> -- deliver a prompt and verify it took effect:
-# herdr reports agent_prompt_stalled when the input did not lead to a working
-# agent (e.g. the TUI was still booting); retry with backoff until the budget
-# BOSS_AGENT_PROMPT_TIMEOUT_MS is used up.
+# prompt_marker <text> -- a short marker from the prompt's first line.
+prompt_marker() {
+  local first
+  first="${1%%$'\n'*}"
+  [ "${#first}" -le 48 ] || first="$(printf '%s' "$first" | cut -c1-48)"
+  printf '%s\n' "$first"
+}
+
+# pane_snapshot <target> <marker> -- bounded probe returning "<count> <hash>":
+# the marker occurrences in the visible pane and a fingerprint of the visible
+# text. A hash change without the request's marker is ambiguous, not delivery.
+pane_snapshot() {
+  local target="$1" marker="$2" pane visible count hash
+  pane="$(run_with_deadline 2 herdr agent get "$target" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+  [ -n "$pane" ] || pane="$target"
+  visible="$(run_with_deadline 2 herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
+  count=0
+  if [ -n "$visible" ] && [ -n "$marker" ]; then
+    count="$(printf '%s' "$visible" | grep -Fo -- "$marker" 2>/dev/null | wc -l | tr -d ' ')"
+  fi
+  hash="$(sha1_hex "${visible:-empty}")"
+  printf '%s %s\n' "${count:-0}" "$hash"
+}
+
+# send_prompt <agent> <text> -- deliver a prompt and verify it took effect.
+# Every submission carries a unique delivery tag; the pane must show a new
+# occurrence of that tag. Only a documented rejection (agent_blocked, before
+# any input) is retried. A stall or timeout without the tag is ambiguous: a fast
+# turn may have answered without an echo, or the prompt may have been dropped,
+# so report prompt_delivery_unknown and keep the tab instead of sending the
+# prompt twice. A working state is accepted only when it did not predate the
+# submission. All probes are bounded and the RPC timeout is recomputed
+# immediately before sending.
 send_prompt() {
-  local agent="$1" text="$2" out rc code deadline wait_s now
+  local agent="$1" text="$2" out rc code deadline wait_s now remaining rpc_timeout
+  local before after before_count after_count after_hash state before_state nonce send_text
+  local probe
+  nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
+  send_text="$text
+
+Delivery tag (ignore): $nonce"
+  probe="$nonce"
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
-  wait_s=2
+  wait_s="$BOSS_AGENT_PROMPT_RETRY_S"
   while :; do
-    out="$(herdr agent prompt "$agent" "$text" --wait --until working --timeout 30000 2>&1)"
+    now="$(now_ms)"
+    remaining=$(( deadline - now ))
+    [ "$remaining" -gt 0 ] || break
+    before="$(pane_snapshot "$agent" "$probe")"
+    before_count="${before%% *}"
+    before_state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+    now="$(now_ms)"
+    remaining=$(( deadline - now ))
+    [ "$remaining" -gt 0 ] || break
+    rpc_timeout=$remaining
+    [ "$rpc_timeout" -le 30000 ] || rpc_timeout=30000
+    out="$(herdr agent prompt "$agent" "$send_text" --wait --until working --timeout "$rpc_timeout" 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
       return 0
     fi
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     case "$code" in
-      agent_prompt_stalled|timeout)
+      agent_blocked)
+        # Documented rejection before any input: the only safe retry.
         now="$(now_ms)"
-        [ "$now" -lt "$deadline" ] || break
-        log "prompt did not take effect yet ($code); retrying in ${wait_s}s"
-        sleep "$wait_s"
+        remaining=$(( deadline - now ))
+        [ "$remaining" -gt 0 ] || break
+        [ "$wait_s" -gt 0 ] || wait_s=1
+        if [ $(( wait_s * 1000 )) -gt "$remaining" ]; then
+          wait_s=$(( remaining / 1000 ))
+        fi
+        log "prompt was rejected before input ($code); retrying in ${wait_s}s"
+        [ "$wait_s" -gt 0 ] && sleep "$wait_s"
         wait_s=$(( wait_s * 2 ))
         [ "$wait_s" -gt 15 ] && wait_s=15
+        ;;
+      agent_prompt_stalled|timeout)
+        after="$(pane_snapshot "$agent" "$probe")"
+        after_count="${after%% *}"
+        after_hash="${after#* }"
+        if [ "$after_count" -gt "$before_count" ] 2>/dev/null; then
+          log "prompt reported $code but this submission was delivered; not resending"
+          return 0
+        fi
+        state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+        case "$state" in
+          working|blocked|done)
+            case "$before_state" in
+              idle|done)
+                log "prompt reported $code but the agent moved from '$before_state' to '$state'; treating it as accepted"
+                return 0
+                ;;
+            esac
+            ;;
+        esac
+        BOSS_KEEP_FAILED_TAB=1
+        die_json "prompt_delivery_unknown" "prompt delivery for $agent is unknown: no submission tag appeared and the agent did not leave its pre-submission state ($code); not resending" \
+          "$(jq -nc --arg a "$agent" --arg c "$code" --arg b "$before_state" --arg s "$state" --arg h "$after_hash" \
+            '{agent: $a, prompt_error: $c, before_state: $b, after_state: $s, pane_hash: $h}')"
         ;;
       *)
         die_json "prompt_failed" "sending prompt to $agent failed: $code"
@@ -856,8 +934,11 @@ cmd_dispatch() {
   ensure_config
 
   local runner project wt_mode want_worktree max_parallel touches_json='[]' declared=false
-  runner="$(resolve_runner "$runner_name")" || exit 1
   project="$(resolve_project "$project_name")" || exit 1
+  # Manual dispatch also honors the change's mission bullet. The explicit
+  # --runner is still first; change_runner_bullet returns empty when none.
+  [ -n "$runner_name" ] || runner_name="$(change_runner_bullet "$project" "$change")"
+  runner="$(resolve_role_runner apply "$runner_name")" || exit 1
   max_parallel="$(mission_max_parallel)" || exit 1
   wt_mode="$(mission_worktree_mode)" || exit 1
   want_worktree="$(resolve_worktree_flag "$wt_mode" "$wt_flag" "$no_wt_flag" "$max_parallel")" || exit 1
