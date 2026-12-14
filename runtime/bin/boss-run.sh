@@ -265,11 +265,12 @@ cmd_journal() {
 
 # doctor_check_json <id> <status> <hint> -- one doctor check as compact JSON.
 cmd_retrigger() {
-  local change="" project_name="" note="" note_given=0 as_target="" arg
+  local change="" project_name="" note="" note_given=0 as_target="" profile_explicit="" arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       --note) note="$(one_line "${1:-}")"; note_given=1; shift ;;
       --as) as_target="${1:-}"; shift ;;
       -h|--help) usage ;;
@@ -303,7 +304,7 @@ cmd_retrigger() {
     runner_yield="$(jq -r '.yield' "$state_file")"
   else
     # State files from before the yield field: derive it from the runner config.
-    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$(jq -r '.runner // empty' "$state_file")")")"
+    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$(jq -r '.runner // empty' "$state_file")" "$profile_explicit")")"
   fi
   if jq -e 'has("lessons")' "$state_file" >/dev/null 2>&1; then
     # The dispatch froze the block in the state; resend exactly that.
@@ -371,7 +372,7 @@ cmd_retrigger() {
     # No supervisor: an explicit retrigger starts a new session (never a silent
     # fallback). A recorded worktree is reused so the work stays isolated.
     retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-    retrigger_runner="$(resolve_role_runner apply "$retrigger_runner")" || exit 1
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_runner" "$profile_explicit")" || exit 1
     log "retrigger: ACP supervisor for $change is gone; starting a new session"
     if [ -n "$retrigger_worktree" ]; then
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
@@ -388,7 +389,7 @@ cmd_retrigger() {
       [ -d "$retrigger_worktree" ] \
         || die_json "worktree_missing" "the recorded worktree $retrigger_worktree for '$change' is missing; do not fall back to the base checkout"
       retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-      retrigger_runner="$(resolve_role_runner apply "$retrigger_runner")" || exit 1
+      retrigger_runner="$(resolve_role_runner apply "$retrigger_runner" "$profile_explicit")" || exit 1
       log "retrigger: agent $agent is gone; starting a new agent in $retrigger_worktree"
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
       return 0
@@ -1110,11 +1111,12 @@ cmd_park() {
 # and make the change selectable again. Without a live apply this starts a
 # fresh dispatch with the note, so the human's result is in the new context.
 cmd_resume() {
-  local change="" project_name="" note="" note_given=0 as_target="" arg
+  local change="" project_name="" note="" note_given=0 as_target="" profile_explicit="" arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       --note) note="$(one_line "${1:-}")"; note_given=1; shift ;;
       --as) as_target="${1:-}"; shift ;;
       -h|--help) usage ;;
@@ -1168,7 +1170,7 @@ cmd_resume() {
       # resume is the same explicit fresh start as a resume without an apply.
       local runner want_worktree=0
       [ -n "$resume_worktree" ] && want_worktree=1
-      runner="$(resolve_role_runner apply "$state_runner")" || exit 1
+      runner="$(resolve_role_runner apply "$state_runner" "$profile_explicit")" || exit 1
       dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
       return 0
     fi
@@ -1216,7 +1218,7 @@ cmd_resume() {
   # the configured default. A removed/renamed runner is an explicit error.
   local runner want_worktree=0
   [ -n "$resume_worktree" ] && want_worktree=1
-  runner="$(resolve_role_runner apply "$state_runner")" || exit 1
+  runner="$(resolve_role_runner apply "$state_runner" "$profile_explicit")" || exit 1
   dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
 }
 

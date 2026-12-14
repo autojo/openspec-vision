@@ -325,29 +325,33 @@ ensure_boss_claim() {
 
 # ---------------------------------------------------------------- session ---
 
-# cmd_session [--project <name|path>] [--runner <name>] -- start a boss tab in
-# the target project's Herdr workspace with the runner's scoped env and register
-# the new pane as that workspace's boss. The calling pane is left untouched.
+# cmd_session [--project <name|path>] [--runner <name>] [--profile <name>] --
+# start a boss tab in the target project's Herdr workspace with the runner's
+# scoped env and register the new pane as that workspace's boss. The selected
+# profile is exported as BOSS_PROFILE to the new session tab. The calling pane
+# is left untouched.
 cmd_session() {
   if [ "${HERDR_ENV:-}" != "1" ]; then
     die_json "not_in_herdr" "boss session requires a Herdr pane (HERDR_ENV is not set)"
   fi
   ensure_config
 
-  local project_name="" runner_name="" arg
+  local project_name="" runner_name="" profile_explicit="" arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --runner) runner_name="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       -h|--help) usage ;;
       --*) usage_error "unknown option: $arg" ;;
       *) usage_error "unexpected argument: $arg" ;;
     esac
   done
 
-  local runner project workspace_id agent_name kind start
-  runner="$(resolve_role_runner boss "$runner_name")" || exit 1
+  local runner project workspace_id agent_name kind start selected_profile
+  runner="$(resolve_role_runner boss "$runner_name" "$profile_explicit")" || exit 1
+  selected_profile="$(profile_name_for "$profile_explicit")"
   start="$(runner_start_of "$runner")"
   project="$(resolve_project "$project_name")" || exit 1
   workspace_id="$(ensure_workspace "$project" "$(basename "$project")")"
@@ -368,6 +372,7 @@ cmd_session() {
   while IFS= read -r a; do agent_args+=("$a"); done < <(runner_args_of "$runner" 0)
   local -a env_args=()
   while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$runner")
+  [ -n "$selected_profile" ] && env_args+=(--env "BOSS_PROFILE=$selected_profile")
 
   local created pane_id tab_id
   if [ "${#env_args[@]}" -gt 0 ]; then
@@ -399,14 +404,15 @@ cmd_session() {
   agent_name="$(printf '%s' "$claim" | jq -r '.agent // empty')"
   BOSS_FAILED_TAB=""
 
-  log "session: project=$project runner=$(printf '%s' "$runner" | jq -r '.name') agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
+  log "session: project=$project runner=$(printf '%s' "$runner" | jq -r '.name')${selected_profile:+ profile=$selected_profile} agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
 
   printf '%s\n' "$(jq -n \
     --arg project "$project" --arg workspace_id "$workspace_id" --arg agent "$agent_name" \
     --arg runner "$(printf '%s' "$runner" | jq -r '.name')" \
+    --arg profile "$selected_profile" \
     --arg pane_id "$pane_id" --arg tab_id "$tab_id" --arg status "started" \
     --argjson mode "$mode_json" \
-    '{project: $project, workspace_id: $workspace_id, agent: $agent, runner: $runner, pane_id: $pane_id, tab_id: $tab_id, status: $status, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode}')"
+    '{project: $project, workspace_id: $workspace_id, agent: $agent, runner: $runner, profile: (if $profile == "" then null else $profile end), pane_id: $pane_id, tab_id: $tab_id, status: $status, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode}')"
 }
 
 # ------------------------------------------------------ workspace mapping ---
@@ -909,13 +915,14 @@ parse_touches_value() {
 }
 
 cmd_dispatch() {
-  local change="" project_name="" runner_name="" note="" as_target="" arg
+  local change="" project_name="" runner_name="" profile_explicit="" note="" as_target="" arg
   local wt_flag="" no_wt_flag="" touches_raw="" touches_given=0
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --runner) runner_name="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       --note) note="$(one_line "${1:-}")"; shift ;;
       --worktree) wt_flag=1 ;;
       --no-worktree) no_wt_flag=1 ;;
@@ -926,7 +933,7 @@ cmd_dispatch() {
       *) if [ -z "$change" ]; then change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
-  [ -n "$change" ] || usage_error "usage: boss dispatch <change> [--project <name|path>] [--runner <name>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]"
+  [ -n "$change" ] || usage_error "usage: boss dispatch <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]"
 
   # The identity is resolved before any claim or state write.
   boss_use_caller "$as_target"
@@ -938,7 +945,7 @@ cmd_dispatch() {
   # Manual dispatch also honors the change's mission bullet. The explicit
   # --runner is still first; change_runner_bullet returns empty when none.
   [ -n "$runner_name" ] || runner_name="$(change_runner_bullet "$project" "$change")"
-  runner="$(resolve_role_runner apply "$runner_name")" || exit 1
+  runner="$(resolve_role_runner apply "$runner_name" "$profile_explicit")" || exit 1
   max_parallel="$(mission_max_parallel)" || exit 1
   wt_mode="$(mission_worktree_mode)" || exit 1
   want_worktree="$(resolve_worktree_flag "$wt_mode" "$wt_flag" "$no_wt_flag" "$max_parallel")" || exit 1

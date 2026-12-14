@@ -314,9 +314,9 @@ before a tab, worktree or state file is created.
 ### Role runners
 
 `[roles]` selects one runner per role. Resolution order is the explicit
-`--runner`, then the role default from `[roles]`, then the global `default`.
-The apply role additionally reads a `runner:` bullet in the change or mission
-before its role default; plan, review and boss ignore it.
+`--runner`, then the selected profile's named agent for the role, then the role
+default from `[roles]`, then the global `default`. The apply role additionally reads a `runner:` bullet in the change or mission before the profile agent and
+its role default; plan, review and boss ignore it.
 
 ```toml
 [roles]
@@ -326,13 +326,66 @@ review = "review-gpt"       # opencode mini, boss-review
 boss = "opencode"           # native, cheap model for `boss session`
 ```
 
+#### Named agents and profiles
+
+Named agents let several runners coexist for one role without editing the
+shared `[roles]` table. `[agents.<role>.<name>]` accepts `plan`, `apply` and
+`review`; each names a `runner` and may set `tag` (default: the agent name)
+and `agent` (the OpenCode/Claude agent profile used in the tab). A profile in
+`[profiles.<name>]` maps roles to named agents; select it per command with
+`--profile <name>`, per session with `BOSS_PROFILE=<name>`, or when starting a
+session with `boss session --profile <name>` (which exports `BOSS_PROFILE` to
+the tab it starts). `boss.toml` is shared by every session: never edit global
+`[roles]` for one session, select a profile instead. `boss status --json`
+reports `profile`, `agents` (name, runner, tag, agent for each role) and
+`roles` (the resolved runner per role).
+
+The DeepSeek-only profile is the reference example:
+
+```toml
+[agents.plan.deepseek]
+runner = "plan-deepseek-tab"
+
+[agents.plan.gpt]
+runner = "plan-gpt"
+
+[agents.apply.deepseek]
+runner = "opencode-deepseek"
+
+[agents.review.deepseek]
+runner = "review-deepseek-tab"
+
+[agents.review.claude]
+runner = "review-claude"
+
+[profiles.deepseek]
+plan = "deepseek"
+review = "deepseek"
+apply = "deepseek"
+```
+
+`--runner` still wins over the profile and a change/mission `runner:` bullet
+still wins for apply. A named agent's tag keys its identities so two planners
+can plan the same scope and two reviewers can review the same change side by
+side: plan tab label, agent name and sidecar use `plan-<tag>-<scope>`, review
+tab label, agent name and sidecar use `review-<tag>-<change>`, and review files
+become `reviews/<sha>-independent-<tag>.json`/`.md`. An explicit `--runner`
+without a profile uses the runner name as its tag. A start without a tag keeps
+the old untagged names and report paths (`plan-<scope>`, `review-<change>`,
+`reviews/<sha>-independent.json`/`.md`), and existing untagged state stays
+readable. An unknown profile or a profile naming an undefined agent fails with
+a config error before a tab or state is created.
+
 The Explorer runs on the cheap `[roles.boss]` runner. Planning and the
 independent review run in their own Herdr tabs, never in the Explorer seat:
 `boss plan start` creates a `plan-<scope>` tab in the Explorer's workspace and
 sends the explore-then-propose prompt, while `boss review start <change>`
-creates or reuses `review-<change>` in the apply or worktree workspace. Apply
-tabs keep their current workspace. A plan tab next to the boss is not an
-executer, so it never blocks a dispatch and `max_parallel = 4` still works.
+creates or reuses `review-<change>` in the apply or worktree workspace. A
+tagged planner or reviewer keeps the same shape with its tag in the name
+(`plan-<tag>-<scope>` and `review-<tag>-<change>`), so two reviewers of one
+change keep separate tabs, sidecars, wakes and report files. Apply tabs keep
+their current workspace. A plan tab next to the boss is not an executer, so it
+never blocks a dispatch and `max_parallel = 4` still works.
 
 A Claude Code runner can host either tab: set `kind = "claude"` with `model`,
 `effort` and an optional `permission_mode`/`settings`. Claude Opus runs on the
@@ -680,8 +733,8 @@ boss job start <change> --role apply|review [--project <name|path>] [--prompt <t
 boss job status <change> [--role apply|review] [--project <name|path>] [--json]
 boss job collect <change> --role apply|review [--project <name|path>]
 boss job cancel <change> --role apply|review [--project <name|path>]
-boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
-boss review start <change> [--project <name|path>] [--runner <name>] [--json]
+boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--profile <name>] [--json]
+boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--json]
 ```
 
 The OpenCode job roles live under `[jobs]` in `boss.toml`; each value is a full
@@ -746,14 +799,17 @@ retried with backoff while the result stays readable.
 is rejected by `collect`. `cancel` stops the turn and waiter but keeps the
 session, worktree and state.
 
-`boss plan start` opens a `plan-<scope>` tab in the Explorer's workspace with
-the `[roles.plan]` runner; it creates no worktree, no state file and no waiter.
+`boss plan start` opens a `plan-<scope>` tab (or `plan-<tag>-<scope>` for a
+tagged agent) in the Explorer's workspace with the resolved plan runner; it
+creates no worktree, no apply state file and no waiter, only a plan sidecar at
+`$BOSS_STATE_DIR/plans/<project-hash>-plan-<identity>.json`.
 The prompt begins with the engine's explore command and names the propose
 command only for the step after the exploration. Planning may write
 `openspec/`, but not code. `boss review start <change>` opens or reuses
-`review-<change>` in the apply or worktree workspace with the `[roles.review]`
-runner and keeps that session for the fix round. The additive `boss job` command
-remains for compatibility; the skill no longer uses it for plan or review.
+`review-<change>` (or its tagged identity) in the apply or worktree workspace
+with the resolved review runner and keeps that session for the fix round. The
+additive `boss job` command remains for compatibility; the skill no longer uses
+it for plan or review.
 
 ## Test gate
 

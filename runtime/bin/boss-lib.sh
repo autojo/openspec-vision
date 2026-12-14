@@ -20,6 +20,9 @@ BOSS_MODELS_DIR="$BOSS_STATE_DIR/models"
 # Sidecar state for the live review tab: the runner and vendor that the tab
 # actually started with, so a later reuse cannot relabel it from configuration.
 BOSS_REVIEWS_DIR="$BOSS_STATE_DIR/reviews"
+# Sidecar state for plan tabs: the identity (scope and agent tag), runner and
+# tab/pane that a plan start created.
+BOSS_PLANS_DIR="$BOSS_STATE_DIR/plans"
 
 # cpu_count -- number of online CPUs, or 1 when it cannot be determined.
 cpu_count() {
@@ -123,7 +126,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.7.0"
+BOSS_VERSION="1.8.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -439,12 +442,34 @@ apply_agent_name() {
   printf 'apply-%s-%s\n' "$head" "$hash"
 }
 
-# role_agent_name <role> <scope> -- herdr agent name for a role tab. The plain
-# "<role>-<scope>" is used when it fits; an over-long scope keeps the first
-# 19 characters and a short hash so two long names stay distinct.
+# role_agent_name <role> <scope> [<tag>] -- herdr agent name for a role tab.
+# The plain "<role>-<scope>" (or "<role>-<tag>-<scope>" with an agent tag) is
+# used when it fits; an over-long name keeps a prefix and a short hash so two
+# long names or two tags for the same scope stay distinct.
 role_agent_name() {
-  local role="$1" norm full head hash max_head
+  local role="$1" norm tag="${3:-}" tag_norm prefix full head hash max_head
   norm="$(normalize_name "$2")"
+  if [ -n "$tag" ]; then
+    tag_norm="$(normalize_name "$tag")"
+    prefix="$role-$tag_norm"
+    full="$prefix-$norm"
+    if [ "${#full}" -le 32 ]; then
+      printf '%s\n' "$full"
+      return 0
+    fi
+    hash="$(sha1_hex "$full" | cut -c1-6)"
+    # prefix + '-' + head + '-' + 6 hash characters must fit Herdr's 32.
+    max_head=$((24 - ${#prefix}))
+    if [ "$max_head" -lt 1 ]; then
+      head="$(printf '%s' "$prefix" | cut -c1-19 | sed -e 's/[-_]*$//')"
+      printf '%s-%s\n' "$head" "$hash"
+      return 0
+    fi
+    head="$(printf '%s' "$norm" | cut -c1-"$max_head" | sed -e 's/[-_]*$//')"
+    [ -n "$head" ] || head="$(printf '%s' "$prefix" | cut -c1-19 | sed -e 's/[-_]*$//')"
+    printf '%s-%s-%s\n' "$prefix" "$head" "$hash"
+    return 0
+  fi
   full="$role-$norm"
   if [ "${#full}" -le 32 ]; then
     printf '%s\n' "$full"
@@ -458,10 +483,11 @@ role_agent_name() {
   printf '%s-%s-%s\n' "$role" "$head" "$hash"
 }
 
-# plan_agent_name <scope> / review_agent_name <change> -- the tab agent names
-# the plan and review starts create. Both follow the same Herdr length rule.
-plan_agent_name() { role_agent_name plan "$1"; }
-review_agent_name() { role_agent_name review "$1"; }
+# plan_agent_name <scope> [<tag>] / review_agent_name <change> [<tag>] -- the
+# tab agent names the plan and review starts create. Both follow the same
+# Herdr length rule; without a tag they keep the old untagged names.
+plan_agent_name() { role_agent_name plan "$1" "${2:-}"; }
+review_agent_name() { role_agent_name review "$1" "${2:-}"; }
 
 # worktree_path_for <base-project> <change> -- state-owned worktree path. Kept
 # outside the project tree on purpose: an in-tree path would match
@@ -658,22 +684,22 @@ herdr_caller_tab_id() {
   printf '%s\n' "$tab"
 }
 
-# herdr_close_review_tab <project> <change> [<caller-tab>] -- close only the
-# review tab recorded for this project/change. The ownership sidecar is the
-# authority: an unrecorded same-label tab, a nested checkout or another
-# project's reviewer is never closed. The entire caller tab is excluded, not
-# just its first pane. A failed pane listing while a caller is known is not
-# treated as an empty list: it returns 1 and keeps the record.
+# herdr_close_review_tab <project> <change> [<caller-tab>] -- close every review
+# tab recorded for this project/change, including tagged reviewers. The
+# ownership sidecars are the authority: an unrecorded same-label tab, a nested
+# checkout or another project's reviewer is never closed. The entire caller tab
+# is excluded, not just its first pane. A failed pane listing while a caller is
+# known is not treated as an empty list: it returns 1 and keeps the records.
 herdr_close_review_tab() {
-  local project="$1" change="$2" caller_tab="${3:-}" state tab pane caller panes
-  state="$(review_state_file_for "$project" "$change")"
-  [ -f "$state" ] || return 0
-  [ "$(jq -r '.project // ""' "$state" 2>/dev/null || true)" = "$project" ] || return 0
-  [ "$(jq -r '.change // ""' "$state" 2>/dev/null || true)" = "$change" ] || return 0
-  tab="$(jq -r '.tab_id // empty' "$state" 2>/dev/null || true)"
-  pane="$(jq -r '.pane_id // empty' "$state" 2>/dev/null || true)"
-  panes="$(herdr pane list 2>/dev/null)" || panes=""
+  local project="$1" change="$2" caller_tab="${3:-}" caller panes rc=0
+  local state tab pane closed_any=0
+  local -a states=()
+  while IFS= read -r state; do
+    [ -n "$state" ] && states+=("$state")
+  done < <(review_state_files_for "$project" "$change")
+  [ "${#states[@]}" -gt 0 ] || return 0
   caller="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  panes="$(herdr pane list 2>/dev/null)" || panes=""
   if [ -n "$caller" ] && [ -z "$caller_tab" ]; then
     [ -n "$panes" ] || return 1
     caller_tab="$(printf '%s' "$panes" | jq -r --arg p "$caller" \
@@ -681,17 +707,27 @@ herdr_close_review_tab() {
     [ -n "$caller_tab" ] || return 1
   fi
   [ -n "$panes" ] || panes='{}'
-  if [ -z "$tab" ] && [ -n "$pane" ]; then
-    tab="$(printf '%s' "$panes" | jq -r --arg p "$pane" \
-      '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
-  fi
-  [ -n "$tab" ] || return 0
-  [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ] && return 0
-  if herdr tab close "$tab" >/dev/null 2>&1; then
-    printf '%s\n' "$tab"
-    return 0
-  fi
-  return 1
+  for state in "${states[@]}"; do
+    [ -f "$state" ] || continue
+    tab="$(jq -r '.tab_id // empty' "$state" 2>/dev/null || true)"
+    pane="$(jq -r '.pane_id // empty' "$state" 2>/dev/null || true)"
+    if [ -z "$tab" ] && [ -n "$pane" ]; then
+      tab="$(printf '%s' "$panes" | jq -r --arg p "$pane" \
+        '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
+    fi
+    [ -n "$tab" ] || continue
+    if [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ]; then
+      continue
+    fi
+    if herdr tab close "$tab" >/dev/null 2>&1; then
+      printf '%s\n' "$tab"
+      closed_any=1
+    else
+      rc=1
+    fi
+  done
+  [ "$closed_any" -eq 1 ] || [ "$rc" -eq 0 ] || return 1
+  return "$rc"
 }
 
 # worktree_cleanup_failed -- undo a half-created worktree dispatch. Removes the
@@ -860,16 +896,46 @@ engine_command() {
   esac
 }
 
-# review_state_file_for <project> <change> -- the review tab sidecar path.
+# review_state_file_for <project> <change> [<tag>] -- the review tab sidecar
+# path. A tag selects a named reviewer's own sidecar; without a tag the old
+# untagged path stays in use so existing state reads unchanged.
 review_state_file_for() {
-  printf '%s/%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$1")" "$(normalize_name "$2")"
+  local project="$1" change="$2" tag="${3:-}"
+  if [ -n "$tag" ]; then
+    printf '%s/%s-%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$project")" \
+      "$(normalize_name "$change")" "$(normalize_name "$tag")"
+  else
+    printf '%s/%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$project")" "$(normalize_name "$change")"
+  fi
 }
 
-# review_state_remove <project> <change> -- drop the sidecar after finish/park.
+# review_state_files_for <project> <change> -- every sidecar (untagged and
+# tagged) belonging to this project and change.
+review_state_files_for() {
+  local project="$1" change="$2" dir prefix f
+  dir="$BOSS_REVIEWS_DIR"
+  [ -d "$dir" ] || return 0
+  prefix="$dir/$(sha1_hex "$project")-"
+  for f in "$prefix"*.json; do
+    [ -f "$f" ] || continue
+    [ "$(jq -r '.project // ""' "$f" 2>/dev/null || true)" = "$project" ] || continue
+    [ "$(jq -r '.change // ""' "$f" 2>/dev/null || true)" = "$change" ] || continue
+    printf '%s\n' "$f"
+  done
+}
+
+# review_state_remove <project> <change> [<tag>] -- drop the sidecar after
+# finish/park. Without a tag every reviewer sidecar for the change is removed.
 review_state_remove() {
-  local file
-  file="$(review_state_file_for "$1" "$2")"
-  rm -f "$file" 2>/dev/null || true
+  local project="$1" change="$2" tag="${3:-}" file
+  if [ -n "$tag" ]; then
+    file="$(review_state_file_for "$project" "$change" "$tag")"
+    rm -f "$file" 2>/dev/null || true
+    return 0
+  fi
+  while IFS= read -r file; do
+    [ -n "$file" ] && rm -f "$file" 2>/dev/null || true
+  done < <(review_state_files_for "$project" "$change")
 }
 
 # review_state_write <file> <json> -- atomically persist the review tab state.
@@ -882,6 +948,32 @@ review_state_write() {
   else
     rm -f "$tmp"
     die_json "state_write" "cannot write the review state $file"
+  fi
+}
+
+# plan_state_file_for <project> <scope> [<tag>] -- the plan tab sidecar path.
+# A tag selects the named planner's own sidecar (plan-<tag>-<scope>); without a
+# tag the plain untagged identity plan-<scope> stays in use.
+plan_state_file_for() {
+  local project="$1" scope="$2" tag="${3:-}" label
+  if [ -n "$tag" ]; then
+    label="plan-$(normalize_name "$tag")-$(normalize_name "$scope")"
+  else
+    label="plan-$(normalize_name "$scope")"
+  fi
+  printf '%s/%s-%s.json\n' "$BOSS_PLANS_DIR" "$(sha1_hex "$project")" "$label"
+}
+
+# plan_state_write <file> <json> -- atomically persist the plan tab state.
+plan_state_write() {
+  local file="$1" json="$2" tmp
+  mkdir -p "$(dirname "$file")" 2>/dev/null || true
+  tmp="$file.$$.tmp"
+  if printf '%s\n' "$json" | jq -c . >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$file"
+  else
+    rm -f "$tmp"
+    die_json "state_write" "cannot write the plan state $file"
   fi
 }
 
@@ -2289,10 +2381,72 @@ model_policy_json() {
        confirm_timeout_s: ($p.confirm_timeout_s // 120)}'
 }
 
+# role_config_validate <config-json> -- die with a specific config error when
+# [agents] or [profiles] is malformed: unknown role, missing runner, unknown
+# runner, bad tag/agent field, or a profile that names an agent not defined for
+# that role.
+role_config_validate() {
+  local cfg="$1" bad first code msg
+  bad="$(printf '%s' "$cfg" | jq -r '
+    . as $c
+    | def bad($code; $msg): $code + "\t" + $msg;
+    def role_known: IN("plan", "apply", "review");
+    ( if has("agents") and ((.agents | type) != "object") then
+        bad("invalid_agents"; "agents must be a table of roles")
+      else empty end )
+    , ( (.agents // {}) | to_entries[]
+      | .key as $role | .value as $role_table
+      | if ($role | role_known | not) then
+          bad("invalid_agent_role"; "unknown agent role \($role); use plan, apply or review")
+        elif ($role_table | type) != "object" then
+          bad("invalid_agent"; "agents.\($role) must be a table of named agents")
+        else
+          ($role_table | to_entries[]
+            | .key as $name | .value as $v
+            | if ($v | type) != "object" then
+                bad("invalid_agent"; "agents.\($role).\($name) must be a table with runner")
+              elif ($v.runner == null) or (($v.runner | type) != "string") or ($v.runner == "") then
+                bad("invalid_agent"; "agents.\($role).\($name) names no runner")
+              elif ((($c.runners // {}) | has($v.runner)) | not) then
+                bad("invalid_agent_runner"; "agent \($role).\($name) names unknown runner \($v.runner)")
+              elif ($v.tag != null) and ((($v.tag | type) != "string") or ($v.tag == "")) then
+                bad("invalid_agent_tag"; "agent \($role).\($name) tag must be a non-empty string")
+              elif ($v.agent != null) and ((($v.agent | type) != "string") or ($v.agent == "")) then
+                bad("invalid_agent_agent"; "agent \($role).\($name) agent must be a non-empty string")
+              else empty end)
+        end )
+    , ( if has("profiles") and ((.profiles | type) != "object") then
+        bad("invalid_profiles"; "profiles must be a table of named profiles")
+      else empty end )
+    , ( (.profiles // {}) | to_entries[]
+      | .key as $p | .value as $profile
+      | if ($profile | type) != "object" then
+          bad("invalid_profile"; "profile \($p) must be a table mapping roles to agents")
+        else
+          ($profile | to_entries[]
+            | .key as $role | .value as $a
+            | if ($role | role_known | not) then
+                bad("invalid_profile_role"; "profile \($p) names unknown role \($role); use plan, apply or review")
+              elif ($a | type) != "string" or $a == "" then
+                bad("invalid_profile_agent"; "profile \($p) role \($role) must name an agent")
+              elif (((($c.agents // {})[$role] // {}) | type) != "object")
+                or (((($c.agents // {})[$role] // {}) | has($a)) | not) then
+                bad("unknown_profile_agent"; "profile \($p) role \($role) names unknown agent \($a)")
+              else empty end)
+        end )
+  ' 2>/dev/null || true)"
+  [ -n "$bad" ] || return 0
+  first="$(printf '%s\n' "$bad" | head -n 1)"
+  code="${first%%$'\t'*}"
+  msg="${first#*$'\t'}"
+  die_json "$code" "$msg"
+}
+
 # model_config_validate <config-json> -- die with a specific config error when
-# [models], [model_policy], [model_roles] or [model_providers] is malformed.
-# Validates the billing class, positive limits, the policy values, known runner
-# names in roles and project lists of provider names.
+# [models], [model_policy], [model_roles], [model_providers], [agents] or
+# [profiles] is malformed. Validates the billing class, positive limits, the
+# policy values, known runner names in roles and project lists of provider
+# names, and the named role agents and profiles.
 model_config_validate() {
   local cfg="$1" bad first code msg
   bad="$(printf '%s' "$cfg" | jq -r '
@@ -2337,11 +2491,13 @@ model_config_validate() {
           bad("invalid_model_providers"; "model_providers.\($p) must be a list of provider names")
         else empty end )
   ' 2>/dev/null || true)"
-  [ -n "$bad" ] || return 0
-  first="$(printf '%s\n' "$bad" | head -n 1)"
-  code="${first%%$'\t'*}"
-  msg="${first#*$'\t'}"
-  die_json "$code" "$msg"
+  if [ -n "$bad" ]; then
+    first="$(printf '%s\n' "$bad" | head -n 1)"
+    code="${first%%$'\t'*}"
+    msg="${first#*$'\t'}"
+    die_json "$code" "$msg"
+  fi
+  role_config_validate "$cfg"
 }
 
 # model_project_key <config-json> <project-path> -- the [model_providers] key

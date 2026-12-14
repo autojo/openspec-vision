@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.8.0
+
+### Added
+
+- Named role agents `[agents.plan.<name>]`, `[agents.apply.<name>]` and
+  `[agents.review.<name>]` reference a runner and may carry a `tag` (default:
+  the agent name) and an `agent` tab override. `[profiles.<name>]` maps the
+  roles to named agents; select one with `--profile <name>`, `BOSS_PROFILE`,
+  or `boss session --profile <name>` (which exports `BOSS_PROFILE` to the tab).
+  Resolution order is explicit `--runner`, change/mission `runner:` bullet,
+  profile agent, `[roles]`, then `default`; `[roles]` is never modified.
+- Unknown roles, agents, runners and profiles fail with a clear config error
+  before a tab or state is created.
+- `boss status --json` reports the active `profile`, the resolved `agents`
+  (name, runner, tag, agent) and `roles` for the session.
+- Tagged plan and review identities: a named agent's tag keys the plan tab,
+  agent and sidecar as `plan-<tag>-<scope>` and the review tab, agent and
+  sidecar as `review-<tag>-<change>`, with review reports written to
+  `reviews/<sha>-independent-<tag>.json`/`.md`. Several planners on one scope
+  and several reviewers on one change keep separate tabs, sidecars, wakes and
+  report files; finish/park close every reviewer sidecar for the change. An
+  explicit `--runner` uses the runner name as its tag.
+- `--profile` on `boss dispatch`, `plan start`, `review start`, `mission next`,
+  `retrigger`, `resume` and `status`, plus `boss session --profile`.
+- README and the shared vision/boss run procedure document named agents,
+  profiles, the DeepSeek-only example and multiple reviewers.
+
+### Compatibility
+
+- `[roles]`, existing runner names, `--runner` and configs without `[agents]`
+  or `[profiles]` keep working. Starts without a tag keep the old untagged
+  identities, sidecar paths and `reviews/<sha>-independent.json`/`.md` report
+  paths; existing untagged state stays readable.
+
 ## 1.7.0
 
 ### Added

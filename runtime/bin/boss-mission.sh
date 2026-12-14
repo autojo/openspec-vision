@@ -536,7 +536,7 @@ mission_dep_satisfied() {
 # done nor human-ok are skipped; if only parked work remains, the result is the
 # non-error handoff waiting_human.
 cmd_mission_next() {
-  local slug="$1" project_name="$2" as_target="${3:-}" dry_run="${4:-0}" skip_reconcile="${5:-0}" want_worktree="${6:-0}"
+  local slug="$1" project_name="$2" as_target="${3:-}" dry_run="${4:-0}" skip_reconcile="${5:-0}" want_worktree="${6:-0}" profile_explicit="${7:-}"
   if [ "$dry_run" -ne 1 ]; then
     boss_use_caller "$as_target"
     ensure_boss_claim dispatch
@@ -715,7 +715,7 @@ cmd_mission_next() {
   target_spec="$(printf '%s' "$specs_json" | jq -c --arg n "$target" \
     'map(select(.name == $n))[0] // {name: $n, runner: "", touches: [], declared: false}')"
   target_runner="$(printf '%s' "$target_spec" | jq -r '.runner // empty')"
-  runner="$(resolve_role_runner apply "$target_runner")" || exit 1
+  runner="$(resolve_role_runner apply "$target_runner" "$profile_explicit")" || exit 1
 
   # Reconcile gate: after a mission boundary (finish/park), the target change
   # needs a fresh reconcile_done marker. A dry run reports the same state but
@@ -837,12 +837,13 @@ cmd_mission_rm() {
 # subcommands and reject a slug that would escape the missions directory.
 cmd_mission() {
   local action="" slug="" change="" project_name="" as_target="" dry_run=0 skip_reconcile=0 arg
-  local wt_flag="" no_wt_flag=""
+  local wt_flag="" no_wt_flag="" profile_explicit=""
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --as) as_target="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       --dry-run) dry_run=1 ;;
       --skip-reconcile) skip_reconcile=1 ;;
       --worktree) wt_flag=1 ;;
@@ -874,7 +875,7 @@ cmd_mission() {
   case "$action" in
     start) cmd_mission_start "$slug" "$project_name" ;;
     status) cmd_mission_status "$slug" "$project_name" ;;
-    next) cmd_mission_next "$slug" "$project_name" "$as_target" "$dry_run" "$skip_reconcile" "$want_worktree" ;;
+    next) cmd_mission_next "$slug" "$project_name" "$as_target" "$dry_run" "$skip_reconcile" "$want_worktree" "$profile_explicit" ;;
     add)
       [ -n "$change" ] || usage_error "usage: boss mission add <slug> <change> [--project <name|path>]"
       cmd_mission_add "$slug" "$change" "$project_name" ;;

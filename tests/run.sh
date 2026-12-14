@@ -5883,7 +5883,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.7.0" "1.7.0" "$out"
+check_contains "runtime: --version names 1.8.0" "1.8.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -6773,7 +6773,10 @@ check_eq "review reuse changed model: vendor" "deepseek" "$(printf '%s' "$out" |
 check_eq "review reuse changed model: gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
 check_eq "review reuse changed model: independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
 # A conflicting --runner is refused instead of mislabelling the live session.
-err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_AGENTS" HERDR_LIVE_PANES=pane-review-job-apply \
+# An explicit --runner uses the runner name as its tag, so the live reviewer
+# with that tag is the one that conflicts.
+REV_CONFLICT_AGENTS="[{\"name\":\"review-review-claude-job-apply\",\"pane_id\":\"pane-review-claude\",\"tab_id\":\"tab-review-claude\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\",\"agent_session\":{\"value\":\"ses-review-claude\"}}]"
+err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_CONFLICT_AGENTS" HERDR_LIVE_PANES=pane-review-claude \
   run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json 2>&1)"
 check_contains "review reuse: conflicting runner refused" "review_runner_conflict" "$err"
 # A replacement pane with the same name is not certified by the old sidecar.
@@ -7371,6 +7374,300 @@ check_not_contains "triangle: proposal no third vendor" "third vendor" "$triangl
 triangle_boss_spec="$(cat "$(change_artifact_path "$ROOT" plan-model-triangle specs/boss-skill/spec.md)")"
 check_contains "triangle boss spec: review vs apply" "another vendor than the" "$triangle_boss_spec"
 check_not_contains "triangle boss spec: no third vendor" "third vendor" "$triangle_boss_spec"
+
+# Role agents and session profiles (boss-role-agents change).
+# Config parsing, validation, resolution order, status, session profile, and
+# tagged plan/review identities with untagged compatibility.
+P_PROF="$TMP/project-profile"
+make_git_project "$P_PROF"
+for pc in prof-a prof-b prof-c prof-d prof-bullet; do
+  make_change "$P_PROF" "$pc" '- [ ] 1.1 Code.'
+done
+make_mission "$P_PROF" prof-mission '- prof-bullet (runner: legacy-default)'
+plan_commit "$P_PROF" prof-bullet >/dev/null
+PCONF="$TMP/role-agents.toml"
+{
+  cat "$TCONF"
+  cat <<'EOF'
+
+[agents.plan.deepseek]
+runner = "plan-gpt"
+
+[agents.plan.gpt]
+runner = "plan-gpt"
+tag = "gpt-agent"
+agent = "custom-plan"
+
+[agents.plan.claude]
+runner = "plan-claude"
+tag = "opus"
+
+[agents.apply.deepseek]
+runner = "apply-deepseek"
+
+[agents.apply.native]
+runner = "opencode"
+
+[agents.review.claude]
+runner = "review-claude"
+
+[agents.review.deepseek]
+runner = "review-gpt"
+
+[agents.review.alt]
+runner = "review-gpt-alt"
+tag = "second"
+
+[profiles.deepseek]
+plan = "deepseek"
+apply = "deepseek"
+review = "deepseek"
+
+[profiles.claude]
+plan = "claude"
+apply = "native"
+review = "claude"
+
+[profiles.gpt]
+plan = "gpt"
+apply = "deepseek"
+review = "alt"
+EOF
+} >"$PCONF"
+PCONF_HASH="$(sha1sum "$PCONF" | cut -d' ' -f1)"
+
+# Unknown role/agent/profile/runner are clear config errors before any tab.
+PATTAB="$TMP/profile-attempt-tab.log"; : >"$PATTAB"
+PCONF_BADROLE="$TMP/role-agents-badrole.toml"
+{ cat "$PCONF"; printf '\n[agents.bogus.x]\nrunner = "opencode"\n'; } >"$PCONF_BADROLE"
+err="$(BOSS_CONFIG="$PCONF_BADROLE" HERDR_TAB_CREATE_LOG="$PATTAB" \
+  run_boss_fail_state "$TMP/prof-badrole-state" plan start "bad role" --project "$P_PROF" --json 2>&1)"
+check_contains "agents: unknown role rejected" "invalid_agent_role" "$err"
+check_eq "agents: unknown role creates no tab" "" "$(cat "$PATTAB")"
+PCONF_BADAGENT="$TMP/role-agents-badagent.toml"
+{ cat "$PCONF"; printf '\n[profiles.broken]\nplan = "missing"\n'; } >"$PCONF_BADAGENT"
+err="$(BOSS_CONFIG="$PCONF_BADAGENT" HERDR_TAB_CREATE_LOG="$PATTAB" \
+  run_boss_fail_state "$TMP/prof-badagent-state" plan start "bad agent" --project "$P_PROF" --profile broken --json 2>&1)"
+check_contains "agents: unknown profile agent rejected" "unknown_profile_agent" "$err"
+check_contains "agents: unknown profile agent names the name" "missing" "$err"
+check_eq "agents: unknown profile agent creates no tab" "" "$(cat "$PATTAB")"
+err="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PATTAB" \
+  run_boss_fail_state "$TMP/prof-badprofile-state" plan start "bad profile" --project "$P_PROF" --profile nope --json 2>&1)"
+check_contains "agents: unknown profile rejected" "unknown_profile" "$err"
+check_eq "agents: unknown profile creates no tab" "" "$(cat "$PATTAB")"
+PCONF_BADRUNNER="$TMP/role-agents-badrunner.toml"
+{ cat "$PCONF"; printf '\n[agents.plan.bad]\nrunner = "missing-runner"\n'; } >"$PCONF_BADRUNNER"
+err="$(BOSS_CONFIG="$PCONF_BADRUNNER" HERDR_TAB_CREATE_LOG="$PATTAB" \
+  run_boss_fail_state "$TMP/prof-badrunner-state" dispatch prof-bullet --project "$P_PROF" 2>&1)"
+check_contains "agents: unknown agent runner rejected" "invalid_agent_runner" "$err"
+check_eq "agents: unknown agent runner creates no tab" "" "$(cat "$PATTAB")"
+
+# Resolution order: explicit --runner > bullet > profile agent > [roles] > default.
+PRSTATE_A="$TMP/prof-res-a"; mkdir -p "$PRSTATE_A"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PRSTATE_A" dispatch prof-a --project "$P_PROF" --profile claude --runner native-boss --worktree)"
+check_eq "profile: explicit --runner wins over profile" "native-boss" "$(printf '%s' "$out" | jq -r '.runner')"
+PRSTATE_B="$TMP/prof-res-b"; mkdir -p "$PRSTATE_B"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PRSTATE_B" dispatch prof-b --project "$P_PROF" --profile claude --worktree)"
+check_eq "profile: profile agent wins over [roles]" "opencode" "$(printf '%s' "$out" | jq -r '.runner')"
+PRSTATE_C="$TMP/prof-res-c"; mkdir -p "$PRSTATE_C"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PRSTATE_C" dispatch prof-c --project "$P_PROF" --worktree)"
+check_eq "profile: [roles] without profile" "apply-deepseek" "$(printf '%s' "$out" | jq -r '.runner')"
+PRSTATE_D="$TMP/prof-res-d"; mkdir -p "$PRSTATE_D"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PRSTATE_D" mission next prof-mission --project "$P_PROF" --profile deepseek --skip-reconcile --worktree)"
+check_eq "profile: bullet wins over profile" "legacy-default" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "profile: config stays unmodified" "$PCONF_HASH" "$(sha1sum "$PCONF" | cut -d' ' -f1)"
+
+# Status reports the active profile and resolved agent per role.
+PSTATUS="$TMP/prof-status-state"; mkdir -p "$PSTATUS"
+make_review_state "$PSTATUS" "$P_PROF" prof-status
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status prof-status --project "$P_PROF" --profile deepseek --json)"
+check_eq "profile status: profile" "deepseek" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "profile status: plan agent name" "deepseek" "$(printf '%s' "$out" | jq -r '.agents.plan.name')"
+check_eq "profile status: plan runner" "plan-gpt" "$(printf '%s' "$out" | jq -r '.agents.plan.runner')"
+check_eq "profile status: plan tag" "deepseek" "$(printf '%s' "$out" | jq -r '.agents.plan.tag')"
+check_eq "profile status: apply runner" "apply-deepseek" "$(printf '%s' "$out" | jq -r '.agents.apply.runner')"
+check_eq "profile status: review runner" "review-gpt" "$(printf '%s' "$out" | jq -r '.agents.review.runner')"
+check_eq "profile status: roles map" "plan-gpt" "$(printf '%s' "$out" | jq -r '.roles.plan')"
+check_eq "profile status: resolved_agents alias" "deepseek" "$(printf '%s' "$out" | jq -r '.resolved_agents.review.name')"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status prof-status --project "$P_PROF" --json)"
+check_eq "profile status: no profile is null" "null" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "profile status: no profile agent is null" "null" "$(printf '%s' "$out" | jq -r '.agents.plan.name')"
+check_eq "profile status: no profile uses [roles]" "plan-gpt" "$(printf '%s' "$out" | jq -r '.roles.plan')"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status prof-status --project "$P_PROF" --profile claude --json)"
+check_eq "profile status claude: apply runner" "opencode" "$(printf '%s' "$out" | jq -r '.agents.apply.runner')"
+check_eq "profile status claude: plan tag" "opus" "$(printf '%s' "$out" | jq -r '.agents.plan.tag')"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status --project "$P_PROF" --profile claude --json)"
+check_eq "profile status aggregate: profile" "claude" "$(printf '%s' "$out" | jq -r '.[0].profile')"
+check_eq "profile status aggregate: plan runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.[0].agents.plan.runner')"
+
+# boss session --profile exports BOSS_PROFILE to the new tab.
+PSLOG="$TMP/profile-session-tab.log"; : >"$PSLOG"
+PSSTATE="$TMP/prof-session-state"; mkdir -p "$PSSTATE"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PSLOG" \
+  run_boss_state "$PSSTATE" session --project "$P_PROF" --profile deepseek)"
+check_eq "profile session: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "profile session: profile recorded" "deepseek" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "profile session: boss role unchanged" "native-boss" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "profile session: env exported" "--env BOSS_PROFILE=deepseek" "$(cat "$PSLOG")"
+
+# Tagged plan identities: two planners on one scope get distinct tabs, agents
+# and sidecars; explicit --runner uses the runner name as tag.
+PLAB="$TMP/profile-plan-tab.log"; PLSTART="$TMP/profile-plan-start.log"
+PLPROMPT="$TMP/profile-plan-prompt.log"; : >"$PLAB"; : >"$PLSTART"; : >"$PLPROMPT"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="$PLSTART" \
+  HERDR_PROMPT_LOG="$PLPROMPT" \
+  run_boss_state "$TMP/prof-plan-state" plan start "shared scope" --project "$P_PROF" --profile deepseek --json)"
+check_eq "tagged plan: tag" "deepseek" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "tagged plan: agent" "plan-deepseek-shared-scope" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged plan: tab label" "plan-deepseek-shared-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
+PLAN_SIDE_1="$(printf '%s' "$out" | jq -r '.sidecar')"
+check_eq "tagged plan: sidecar exists" "1" "$([ -f "$PLAN_SIDE_1" ] && printf 1 || printf 0)"
+check_eq "tagged plan: sidecar tag" "deepseek" "$(jq -r '.tag' "$PLAN_SIDE_1")"
+check_contains "tagged plan: tab create label" "--label plan-deepseek-shared-scope" "$(cat "$PLAB")"
+: >"$PLAB"; : >"$PLSTART"; : >"$PLPROMPT"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="$PLSTART" \
+  HERDR_PROMPT_LOG="$PLPROMPT" \
+  run_boss_state "$TMP/prof-plan-state" plan start "shared scope" --project "$P_PROF" --profile gpt --json)"
+check_eq "tagged plan second: tag" "gpt-agent" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "tagged plan second: agent" "plan-gpt-agent-shared-scope" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged plan second: tab label" "plan-gpt-agent-shared-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
+check_contains "tagged plan second: agent override" "--agent custom-plan" "$(cat "$PLSTART")"
+PLAN_SIDE_2="$(printf '%s' "$out" | jq -r '.sidecar')"
+check_eq "tagged plan second: distinct sidecar" "1" "$([ "$PLAN_SIDE_1" != "$PLAN_SIDE_2" ] && [ -f "$PLAN_SIDE_2" ] && printf 1 || printf 0)"
+: >"$PLAB"; : >"$PLSTART"; : >"$PLPROMPT"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="$PLSTART" \
+  HERDR_PROMPT_LOG="$PLPROMPT" \
+  run_boss_state "$TMP/prof-plan-state" plan start "shared scope" --project "$P_PROF" --runner plan-claude --json)"
+check_eq "tagged plan explicit: tag is runner name" "plan-claude" "$(printf '%s' "$out" | jq -r '.tag')"
+check_contains "tagged plan explicit: distinct label" "--label plan-plan-claude-shared-scope" "$(cat "$PLAB")"
+: >"$PLAB"; : >"$PLSTART"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="$PLSTART" \
+  run_boss_state "$TMP/prof-plan-state" plan start "plain scope" --project "$P_PROF" --json)"
+check_eq "untagged plan: tag null" "null" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "untagged plan: old agent name" "plan-plain-scope" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "untagged plan: old tab label" "plan-plain-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
+check_contains "untagged plan: old label used" "--label plan-plain-scope" "$(cat "$PLAB")"
+
+# Tagged review identities: two reviewers of one change keep separate tabs,
+# sidecars, wakes and report files; untagged starts keep the old paths.
+PRTAG="$TMP/prof-review-state"; mkdir -p "$PRTAG"
+make_review_state "$PRTAG" "$P_PROF" tag-change
+PRAPPLY="$PRTAG/applies/$(run_lib sha1_hex "$P_PROF")-tag-change.json"
+jq '. + {model:{status:"confirmed",declared:"deepseek/deepseek-flash",confirmed:"deepseek/deepseek-flash",provider:"deepseek"}}' "$PRAPPLY" >"$PRAPPLY.tmp" && mv "$PRAPPLY.tmp" "$PRAPPLY"
+PRSHA="$(git -C "$P_PROF" rev-parse HEAD)"
+RTAB1="$TMP/prof-review-tab1.log"; RSTART1="$TMP/prof-review-start1.log"; RPROMPT1="$TMP/prof-review-prompt1.log"
+: >"$RTAB1"; : >"$RSTART1"; : >"$RPROMPT1"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$RTAB1" HERDR_AGENT_START_LOG="$RSTART1" \
+  HERDR_PROMPT_LOG="$RPROMPT1" HERDR_AGENT_SESSION_ID=ses-prof-claude \
+  HERDR_LIVE_PANES=pane-review-claude-tag-change \
+  run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile claude --json)"
+check_eq "tagged review claude: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "tagged review claude: tag" "claude" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "tagged review claude: runner" "review-claude" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "tagged review claude: agent" "review-claude-tag-change" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged review claude: tab label" "review-claude-tag-change" "$(printf '%s' "$out" | jq -r '.tab_label')"
+check_eq "tagged review claude: report file" "reviews/${PRSHA}-independent-claude.json" "$(printf '%s' "$out" | jq -r '.review_file')"
+check_eq "tagged review claude: report md" "reviews/${PRSHA}-independent-claude.md" "$(printf '%s' "$out" | jq -r '.review_md')"
+RSIDE_CLAUDE="$(printf '%s' "$out" | jq -r '.sidecar')"
+check_eq "tagged review claude: sidecar tag" "claude" "$(jq -r '.tag' "$RSIDE_CLAUDE")"
+check_contains "tagged review claude: prompt names tagged files" "reviews/${PRSHA}-independent-claude.md" "$(cat "$RPROMPT1")"
+check_contains "tagged review claude: tab label" "--label review-claude-tag-change" "$(cat "$RTAB1")"
+RTAB2="$TMP/prof-review-tab2.log"; RSTART2="$TMP/prof-review-start2.log"; RPROMPT2="$TMP/prof-review-prompt2.log"
+: >"$RTAB2"; : >"$RSTART2"; : >"$RPROMPT2"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$RTAB2" HERDR_AGENT_START_LOG="$RSTART2" \
+  HERDR_PROMPT_LOG="$RPROMPT2" HERDR_AGENT_SESSION_ID=ses-prof-deepseek \
+  HERDR_LIVE_PANES=pane-review-deepseek-tag-change \
+  run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile deepseek --json)"
+check_eq "tagged review deepseek: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "tagged review deepseek: tag" "deepseek" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "tagged review deepseek: runner" "review-gpt" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "tagged review deepseek: agent" "review-deepseek-tag-change" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged review deepseek: distinct report file" "reviews/${PRSHA}-independent-deepseek.json" "$(printf '%s' "$out" | jq -r '.review_file')"
+RSIDE_DEEPSEEK="$(printf '%s' "$out" | jq -r '.sidecar')"
+check_eq "tagged review deepseek: distinct sidecar" "1" "$([ "$RSIDE_CLAUDE" != "$RSIDE_DEEPSEEK" ] && [ -f "$RSIDE_DEEPSEEK" ] && printf 1 || printf 0)"
+check_contains "tagged review deepseek: prompt names tagged files" "reviews/${PRSHA}-independent-deepseek.json" "$(cat "$RPROMPT2")"
+check_contains "tagged review deepseek: tab label" "--label review-deepseek-tag-change" "$(cat "$RTAB2")"
+# Each reviewer wakes only its own pane on reuse.
+PRBOTH="[{\"name\":\"review-claude-tag-change\",\"pane_id\":\"pane-review-claude-tag-change\",\"tab_id\":\"tab-review-claude-tag-change\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_PROF\",\"agent_session\":{\"value\":\"ses-prof-claude\"}},{\"name\":\"review-deepseek-tag-change\",\"pane_id\":\"pane-review-deepseek-tag-change\",\"tab_id\":\"tab-review-deepseek-tag-change\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_PROF\",\"agent_session\":{\"value\":\"ses-prof-deepseek\"}}]"
+: >"$RPROMPT1"
+out="$(BOSS_CONFIG="$PCONF" HERDR_AGENTS_JSON="$PRBOTH" HERDR_LIVE_PANES="pane-review-claude-tag-change pane-review-deepseek-tag-change" \
+  HERDR_PROMPT_LOG="$RPROMPT1" run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile claude --json)"
+check_eq "tagged review reuse claude: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "tagged review reuse claude: pane" "pane-review-claude-tag-change" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_contains "tagged review reuse claude: wakes claude pane" "pane-review-claude-tag-change" "$(cat "$RPROMPT1")"
+check_not_contains "tagged review reuse claude: not deepseek pane" "pane-review-deepseek-tag-change" "$(cat "$RPROMPT1")"
+: >"$RPROMPT2"
+out="$(BOSS_CONFIG="$PCONF" HERDR_AGENTS_JSON="$PRBOTH" HERDR_LIVE_PANES="pane-review-claude-tag-change pane-review-deepseek-tag-change" \
+  HERDR_PROMPT_LOG="$RPROMPT2" run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile deepseek --json)"
+check_eq "tagged review reuse deepseek: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "tagged review reuse deepseek: pane" "pane-review-deepseek-tag-change" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_contains "tagged review reuse deepseek: wakes deepseek pane" "pane-review-deepseek-tag-change" "$(cat "$RPROMPT2")"
+check_not_contains "tagged review reuse deepseek: not claude pane" "pane-review-claude-tag-change" "$(cat "$RPROMPT2")"
+# Untagged review keeps the old agent name, tab label, sidecar and report path.
+PRUN="$TMP/prof-review-untagged-state"; mkdir -p "$PRUN"
+make_review_state "$PRUN" "$P_PROF" plain-review
+PRUNAPPLY="$PRUN/applies/$(run_lib sha1_hex "$P_PROF")-plain-review.json"
+jq '. + {model:{status:"confirmed",declared:"deepseek/deepseek-flash",confirmed:"deepseek/deepseek-flash",provider:"deepseek"}}' "$PRUNAPPLY" >"$PRUNAPPLY.tmp" && mv "$PRUNAPPLY.tmp" "$PRUNAPPLY"
+RUTAB="$TMP/prof-review-untagged-tab.log"; RUPROMPT="$TMP/prof-review-untagged-prompt.log"
+: >"$RUTAB"; : >"$RUPROMPT"
+out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$RUTAB" HERDR_PROMPT_LOG="$RUPROMPT" \
+  HERDR_AGENT_SESSION_ID=ses-prof-plain HERDR_LIVE_PANES=pane-review-plain-review \
+  run_boss_state "$PRUN" review start plain-review --project "$P_PROF" --json)"
+check_eq "untagged review: tag null" "null" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "untagged review: old agent name" "review-plain-review" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "untagged review: old report file" "reviews/${PRSHA}-independent.json" "$(printf '%s' "$out" | jq -r '.review_file')"
+check_eq "untagged review: old report md" "reviews/${PRSHA}-independent.md" "$(printf '%s' "$out" | jq -r '.review_md')"
+check_eq "untagged review: old sidecar path" "$PRUN/reviews/$(run_lib sha1_hex "$P_PROF")-plain-review.json" "$(printf '%s' "$out" | jq -r '.sidecar')"
+check_eq "untagged review: old sidecar exists" "1" "$([ -f "$(printf '%s' "$out" | jq -r '.sidecar')" ] && printf 1 || printf 0)"
+check_contains "untagged review: prompt names old file" "reviews/${PRSHA}-independent.md" "$(cat "$RUPROMPT")"
+# Cleanup closes every tagged and untagged reviewer sidecar for the change.
+CLOSE_ALL="$TMP/prof-close-all.log"; : >"$CLOSE_ALL"
+CLOSE_ST="$TMP/prof-close-state"; mkdir -p "$CLOSE_ST/reviews"
+jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r1",agent:"review-multi-review"}' \
+  >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review.json"
+jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r2",agent:"review-deepseek-multi-review",tag:"deepseek"}' \
+  >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review-deepseek.json"
+HERDR_PANE_ID='' HERDR_TAB_CLOSE_LOG="$CLOSE_ALL" BOSS_CONFIG="$PCONF" \
+  run_lib_state "$CLOSE_ST" herdr_close_review_tab "$P_PROF" multi-review >/dev/null
+check_contains "review cleanup: tagged tab closed" "tab-r2" "$(cat "$CLOSE_ALL")"
+check_contains "review cleanup: untagged tab closed" "tab-r1" "$(cat "$CLOSE_ALL")"
+HERDR_PANE_ID='' BOSS_CONFIG="$PCONF" \
+  run_lib_state "$CLOSE_ST" review_state_remove "$P_PROF" multi-review >/dev/null
+check_eq "review cleanup: all sidecars removed" "0" "$(find "$CLOSE_ST/reviews" -name '*.json' | wc -l | tr -d ' ')"
+
+# Documentation: README and both skills describe named agents, profiles and the
+# DeepSeek-only example, and the README TOML snippet parses.
+readme_prof="$(cat "$ROOT/README.md")"
+check_contains "profiles doc: README example" "[profiles.deepseek]" "$readme_prof"
+check_contains "profiles doc: README named agents" "[agents.plan.deepseek]" "$readme_prof"
+check_contains "profiles doc: README session profile" "boss session --profile" "$readme_prof"
+check_contains "profiles doc: README BOSS_PROFILE" "BOSS_PROFILE" "$readme_prof"
+check_contains "profiles doc: README shared config" "never edit global" "$readme_prof"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "profiles doc ($name): named agents" "Named agents and session profiles" "$doc"
+  check_contains "profiles doc ($name): profile flag" "--profile <name>" "$doc"
+  check_contains "profiles doc ($name): BOSS_PROFILE" "BOSS_PROFILE" "$doc"
+  check_contains "profiles doc ($name): shared config not edited" "must not be edited" "$doc"
+  check_contains "profiles doc ($name): multiple reviewers" "Several planners or reviewers" "$doc"
+  check_contains "profiles doc ($name): tagged report" "reviews/<sha>-independent-<tag>.json" "$doc"
+  check_contains "profiles doc ($name): deepseek profile" "[profiles.deepseek]" "$doc"
+done
+if python3 - "$ROOT/README.md" <<'PY'
+import re, sys, tomllib
+text = open(sys.argv[1], encoding="utf-8").read()
+blocks = re.findall(r"```toml\n(.*?)```", text, re.S)
+match = [b for b in blocks if "[profiles.deepseek]" in b]
+if not match:
+    sys.exit("no profile toml block")
+data = tomllib.loads(match[0])
+assert data["profiles"]["deepseek"]["plan"] == "deepseek"
+assert data["profiles"]["deepseek"]["review"] == "deepseek"
+assert data["profiles"]["deepseek"]["apply"] == "deepseek"
+assert data["agents"]["plan"]["deepseek"]["runner"]
+PY
+then ok; else bad "profiles doc: README snippet does not parse"; fi
 
 # --------------------------------------------------------------- result ---
 

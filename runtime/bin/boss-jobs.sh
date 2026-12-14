@@ -19,14 +19,14 @@ usage:
   boss job status <change> [--role apply|review] [--project <name|path>] [--json]
   boss job collect <change> --role apply|review [--project <name|path>]
   boss job cancel <change> --role apply|review [--project <name|path>]
-  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
+  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--profile <name>] [--json]
 EOF
 }
 
 plan_usage() {
   cat >&2 <<'EOF'
 usage:
-  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--json]
+  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--profile <name>] [--json]
 EOF
 }
 
@@ -559,13 +559,14 @@ cmd_job_cancel() {
 # -------------------------------------------------------------------- plan ---
 
 cmd_plan_start() {
-  local scope="" project_name="" prompt="" runner_name="" json_only=0 arg
+  local scope="" project_name="" prompt="" runner_name="" profile_explicit="" json_only=0 arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --prompt) prompt="${1:-}"; shift ;;
       --runner) runner_name="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       --json) json_only=1 ;;
       -h|--help) plan_usage; exit 2 ;;
       --*) usage_error "unknown option: $arg" ;;
@@ -583,9 +584,11 @@ cmd_plan_start() {
   boss_use_caller ""
   ensure_config
 
-  local project runner kind workspace_id agent_name tab_label
+  local project runner kind workspace_id agent_name tab_label tag selected_profile
   project="$(resolve_project "$project_name")" || exit 1
-  runner="$(resolve_role_runner plan "$runner_name")" || exit 1
+  runner="$(resolve_role_runner plan "$runner_name" "$profile_explicit")" || exit 1
+  tag="$(printf '%s' "$runner" | jq -r '.tag // empty')"
+  selected_profile="$(profile_name_for "$profile_explicit")"
   if [ "$(printf '%s' "$runner" | jq -r '.start // "herdr"')" = "acp" ]; then
     die_json "role_tab_acp_unsupported" "the plan tab needs a Herdr-native runner; runner '$(printf '%s' "$runner" | jq -r '.name')' uses start = \"acp\"" \
       "$(jq -nc --arg n "$(printf '%s' "$runner" | jq -r '.name')" '{role: "plan", runner: $n}')"
@@ -593,8 +596,12 @@ cmd_plan_start() {
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   workspace_id="${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
   [ -n "$workspace_id" ] || die_json "not_in_herdr" "cannot determine the Explorer workspace for the plan tab"
-  agent_name="$(plan_agent_name "$scope")"
-  tab_label="plan-$(normalize_name "$scope")"
+  agent_name="$(plan_agent_name "$scope" "$tag")"
+  if [ -n "$tag" ]; then
+    tab_label="plan-$(normalize_name "$tag")-$(normalize_name "$scope")"
+  else
+    tab_label="plan-$(normalize_name "$scope")"
+  fi
 
   prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")" || exit 1
   [ -n "$prompt" ] || die_json "plan_prompt_empty" "the plan prompt is empty"
@@ -625,17 +632,37 @@ cmd_plan_start() {
   start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
   await_runner_ready "$agent_name" "$pane_id" "$runner"
   send_prompt "$agent_name" "$prompt"
+  local plan_state
+  plan_state="$(plan_state_file_for "$project" "$scope" "$tag")"
+  plan_state_write "$plan_state" "$(jq -nc --arg project "$project" --arg scope "$scope" \
+    --arg tag "$tag" --arg profile "$selected_profile" --arg agent "$agent_name" \
+    --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg engine "$kind" \
+    --arg pane "$pane_id" --arg tab "$tab_id" --arg ws "$workspace_id" \
+    --arg label "$tab_label" \
+    '{project: $project, scope: $scope,
+      tag: (if $tag == "" then null else $tag end),
+      profile: (if $profile == "" then null else $profile end),
+      agent: $agent, tab_label: $label,
+      runner: (if $runner == "" then null else $runner end),
+      engine: (if $engine == "" then null else $engine end),
+      pane_id: $pane, tab_id: $tab, workspace_id: $ws,
+      created_at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
   BOSS_FAILED_TAB=""
 
-  log "plan: scope=$scope project=$project runner=$(printf '%s' "$runner" | jq -r '.name') agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
+  log "plan: scope=$scope project=$project runner=$(printf '%s' "$runner" | jq -r '.name')${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile} agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
 
   if [ "$json_only" -eq 1 ]; then
     printf '%s\n' "$(jq -n --arg scope "$scope" --arg project "$project" \
       --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
       --arg agent "$agent_name" --arg pane_id "$pane_id" --arg tab_id "$tab_id" \
       --arg workspace_id "$workspace_id" --arg status "started" \
+      --arg tag "$tag" --arg profile "$selected_profile" --arg label "$tab_label" \
+      --arg sidecar "$plan_state" \
       '{scope: $scope, project: $project, status: $status, runner: $runner,
         engine: (if $kind == "" then null else $kind end), agent: $agent,
+        tag: (if $tag == "" then null else $tag end),
+        profile: (if $profile == "" then null else $profile end),
+        tab_label: $label, sidecar: $sidecar,
         pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id}')"
   else
     printf 'plan tab for %s started: agent %s (runner %s, tab %s)\n' \

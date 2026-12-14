@@ -238,14 +238,15 @@ changed_files_of() {
   return 0
 }
 
-# find_review_agent <change> <review-root> <workspace> -- compact JSON
-# {pane_id,tab_id,workspace_id} of a living review-<change> agent that belongs
-# to this checkout: its cwd must be the review root or below it, and when a
-# workspace is known it must match too. A same-named agent in another project
-# is never reused. The calling pane is never reused.
+# find_review_agent <change> <review-root> <workspace> [<tag>] -- compact JSON
+# {pane_id,tab_id,workspace_id} of a living review-<tag>-<change> (or untagged
+# review-<change>) agent that belongs to this checkout: its cwd must be the
+# review root or below it, and when a workspace is known it must match too. A
+# same-named agent in another project is never reused. The calling pane is
+# never reused.
 find_review_agent() {
-  local change="$1" root="$2" ws="$3" name agents
-  name="$(review_agent_name "$change")"
+  local change="$1" root="$2" ws="$3" tag="${4:-}" name agents
+  name="$(review_agent_name "$change" "$tag")"
   agents="$(herdr_json agent list)" || exit 1
   printf '%s' "$agents" | jq -c \
     --arg n "$name" --arg p "$root" --arg ps "$root/" --arg w "$ws" \
@@ -263,20 +264,23 @@ find_review_agent() {
 review_start_usage() {
   cat >&2 <<'EOF'
 usage:
-  boss review start <change> [--project <name|path>] [--runner <name>] [--json]
+  boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--json]
 EOF
 }
 
-# cmd_review_start <change> [--project <name|path>] [--runner <name>] [--json]
-# -- open (or re-prompt) the independent review tab in the apply's workspace.
-# The tab is the review session: no job state and no boss job is created.
+# cmd_review_start <change> [--project <name|path>] [--runner <name>]
+# [--profile <name>] [--json] -- open (or re-prompt) the independent review tab
+# in the apply's workspace. The tab is the review session: no job state and no
+# boss job is created. A named agent tags its tab, sidecar, wakes and report
+# files so several reviewers can review one change side by side.
 cmd_review_start() {
-  local change="" project_name="" runner_name="" json_only=0 arg
+  local change="" project_name="" runner_name="" profile_explicit="" json_only=0 arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --runner) runner_name="${1:-}"; shift ;;
+      --profile) profile_explicit="${1:-}"; shift ;;
       --json) json_only=1 ;;
       -h|--help) review_start_usage; exit 2 ;;
       --*) usage_error "unknown option: $arg" ;;
@@ -317,18 +321,36 @@ cmd_review_start() {
   local review_runner kind requested_model requested_vendor independence independent gap
   independence="null"; independent="null"; gap="null"
 
+  review_runner="$(resolve_role_runner review "$runner_name" "$profile_explicit")" || exit 1
+  local tag selected_profile tag_norm tab_label
+  tag="$(printf '%s' "$review_runner" | jq -r '.tag // empty')"
+  selected_profile="$(profile_name_for "$profile_explicit")"
+  if [ -n "$tag" ]; then
+    tag_norm="$(normalize_name "$tag")"
+    tab_label="review-${tag_norm}-$(normalize_name "$change")"
+  else
+    tag_norm=""
+    tab_label="review-$(normalize_name "$change")"
+  fi
+
   local reviewed_sha review_json review_md
   reviewed_sha="$(git -C "$review_root" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$reviewed_sha" ] || reviewed_sha="unknown"
-  review_json="reviews/${reviewed_sha}-independent.json"
-  review_md="reviews/${reviewed_sha}-independent.md"
+  if [ -n "$tag_norm" ]; then
+    review_json="reviews/${reviewed_sha}-independent-${tag_norm}.json"
+    review_md="reviews/${reviewed_sha}-independent-${tag_norm}.md"
+  else
+    review_json="reviews/${reviewed_sha}-independent.json"
+    review_md="reviews/${reviewed_sha}-independent.md"
+  fi
   local prompt
   prompt="$(review_prompt_for "$change" "$review_root" "$review_root/$review_json" "$review_root/$review_md")"
 
   local agent_name existing pane_id tab_id status runner_out engine_out
-  local review_vendor_out apply_vendor_out
-  agent_name="$(review_agent_name "$change")"
-  existing="$(find_review_agent "$change" "$review_root" "$workspace_id")"
+  local review_vendor_out apply_vendor_out rs_sidecar
+  agent_name="$(review_agent_name "$change" "$tag")"
+  rs_sidecar="$(review_state_file_for "$project" "$change" "$tag")"
+  existing="$(find_review_agent "$change" "$review_root" "$workspace_id" "$tag")"
   if [ -n "$existing" ] && [ "$existing" != "null" ]; then
     if [ -n "$runner_name" ]; then
       die_json "review_runner_conflict" "a review-<change> tab is already open for '$change'; it keeps its runner. Close it or reuse it without --runner" \
@@ -339,7 +361,7 @@ cmd_review_start() {
     workspace_id="$(printf '%s' "$existing" | jq -r '.workspace_id // empty')"
     # The result must describe the live session, not the requested config.
     local rs_file rs_json
-    rs_file="$(review_state_file_for "$project" "$change")"
+    rs_file="$rs_sidecar"
     if [ -f "$rs_file" ]; then
       rs_json="$(jq -c '.' "$rs_file" 2>/dev/null || printf null)"
     else
@@ -394,9 +416,8 @@ cmd_review_start() {
       independent="null"
       status="unverified"
     fi
-    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=$status runner=${runner_out:-unknown}${gap:+ gap=$gap}"
+    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=$status runner=${runner_out:-unknown}${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile}${gap:+ gap=$gap}"
   else
-    review_runner="$(resolve_role_runner review "$runner_name")" || exit 1
     kind="$(printf '%s' "$review_runner" | jq -r '.kind // empty')"
     requested_model="$(printf '%s' "$review_runner" | jq -r '.model // empty')"
     requested_vendor="$(vendor_for_model "$requested_model" "$(config_json)")"
@@ -420,9 +441,9 @@ cmd_review_start() {
 
     local created
     if [ "${#env_args[@]}" -gt 0 ]; then
-      created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$review_root" --label "review-$(normalize_name "$change")" --no-focus "${env_args[@]}")" || exit 1
+      created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$review_root" --label "$tab_label" --no-focus "${env_args[@]}")" || exit 1
     else
-      created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$review_root" --label "review-$(normalize_name "$change")" --no-focus)" || exit 1
+      created="$(herdr_json tab create --workspace "$workspace_id" --cwd "$review_root" --label "$tab_label" --no-focus)" || exit 1
     fi
     pane_id="$(printf '%s' "$created" | jq -r '.root_pane.pane_id // empty')"
     tab_id="$(printf '%s' "$created" | jq -r '.tab.tab_id // .root_pane.tab_id // empty')"
@@ -444,26 +465,32 @@ cmd_review_start() {
     independence="$(review_independence_vendors "$review_vendor_out" "$apply_vendor_out")"
     independent="$(printf '%s' "$independence" | jq -c '.independent')"
     gap="$(printf '%s' "$independence" | jq -c '.gap')"
-    review_state_write "$(review_state_file_for "$project" "$change")" \
+    review_state_write "$rs_sidecar" \
       "$(jq -nc --arg change "$change" --arg project "$project" \
         --arg workspace "$workspace_id" --arg agent "$agent_name" \
         --arg pane "$pane_id" --arg tab "$tab_id" \
         --arg runner "$runner_out" --arg engine "$engine_out" \
+        --arg tag "$tag" --arg profile "$selected_profile" \
+        --arg label "$tab_label" --arg rj "$review_json" --arg rmd "$review_md" \
         --arg rm "$requested_model" --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
         --arg am "$apply_model" --arg sha "$reviewed_sha" --arg sid "$started_session" \
         --argjson independent "$independent" --argjson gap "$gap" \
         '{change: $change, project: $project, workspace_id: $workspace,
           agent: $agent, pane_id: $pane, tab_id: $tab,
+          tag: (if $tag == "" then null else $tag end),
+          profile: (if $profile == "" then null else $profile end),
+          tab_label: $label,
           runner: (if $runner == "" then null else $runner end),
           engine: (if $engine == "" then null else $engine end),
           review_model: (if $rm == "" then null else $rm end),
           review_vendor: (if $rv == "" then null else $rv end),
           apply_vendor: (if $av == "" then null else $av end),
           apply_model: (if $am == "" then null else $am end),
+          review_file: $rj, review_md: $rmd,
           session_id: (if $sid == "" then null else $sid end),
           reviewed_sha: $sha, independent: $independent, gap: $gap,
           created_at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-    log "review: change=$change project=$project runner=$runner_out agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id"
+    log "review: change=$change project=$project runner=$runner_out agent=$agent_name${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile} tab=$tab_id pane=$pane_id workspace=$workspace_id"
   fi
 
   if [ "$independent" = "false" ] && [ "$gap" = '"same_vendor"' ]; then
@@ -477,13 +504,19 @@ cmd_review_start() {
       --arg pane_id "$pane_id" --arg tab_id "$tab_id" --arg workspace_id "$workspace_id" \
       --arg status "$status" --arg reviewed "$reviewed_sha" \
       --arg review_json "$review_json" --arg review_md "$review_md" \
+      --arg tag "$tag" --arg profile "$selected_profile" --arg label "$tab_label" \
+      --arg sidecar "$rs_sidecar" \
       --arg apply_model "$apply_model" \
       --argjson independent "$independent" --argjson gap "$gap" \
       --argjson vendors "$independence" \
       '{change: $change, project: $project, status: $status,
         runner: (if $runner == "" then null else $runner end),
         engine: (if $engine == "" then null else $engine end),
-        agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id,
+        agent: $agent,
+        tag: (if $tag == "" then null else $tag end),
+        profile: (if $profile == "" then null else $profile end),
+        tab_label: $label, sidecar: $sidecar,
+        pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id,
         worktree: (if $worktree == "" then null else $worktree end),
         review_root: $review_root, reviewed_sha: $reviewed,
         apply_model: (if $apply_model == "" then null else $apply_model end),

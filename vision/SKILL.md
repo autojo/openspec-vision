@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.7.0"
+  version: "1.8.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -430,6 +430,42 @@ boss doctor --project <name|path>  # read-only preflight; --fix only safe repair
 Then check the mission charter with `boss mission status <slug> --project <p>`.
 If it reports `charter_open`, do not dispatch: resolve the charter first, and
 only then continue.
+
+### Named agents and session profiles
+
+Planner, apply and review agents are named in `[agents.<role>.<name>]` and a
+profile in `[profiles.<name>]` maps each role to one named agent. The global
+`boss.toml` is shared by every session and must not be edited to pin one
+session's model set; select a profile with `--profile <name>` or
+`BOSS_PROFILE=<name>` instead (and `boss session --profile <name>` exports it
+to the tab it starts). Resolution order is explicit `--runner`, change/mission
+`runner:` bullet, the profile agent, `[roles]`, then `default`; selecting a
+profile never modifies `[roles]`. `boss status --json` reports the active
+`profile` and the resolved agent for each role.
+
+Several planners or reviewers can run for the same scope or change. A named
+agent's tag (default: its key) keys the identities: plan tab, agent and sidecar
+use `plan-<tag>-<scope>`, review tab, agent and sidecar use
+`review-<tag>-<change>`, and review reports are
+`reviews/<sha>-independent-<tag>.json` and `.md`. Start each reviewer with its
+named agent (`--profile <name>`) and read each tagged report file; a start
+without a tag keeps the old untagged names and report paths.
+
+```toml
+[agents.plan.deepseek]
+runner = "plan-deepseek-tab"
+
+[agents.review.deepseek]
+runner = "review-deepseek-tab"
+
+[agents.apply.deepseek]
+runner = "opencode-deepseek"
+
+[profiles.deepseek]
+plan = "deepseek"
+review = "deepseek"
+apply = "deepseek"
+```
 
 ### OpenCode V1 and V2
 
@@ -1067,7 +1103,11 @@ Explorer session and never start a fresh dispatch. Commit the fix and ask the
 same session again, so it sees its own earlier findings and the new commit;
 finish and deploy only when it reports nothing left. Name the other
 model in your reply - which model, what for, what it found - and report a gap
-rather than call a same-vendor review independent.
+rather than call a same-vendor review independent. When several reviewers
+review the same change, start each with its named agent (`--profile <name>` or
+another tagged agent) and read each tagged report file
+`reviews/<sha>-independent-<tag>.md`/`.json`; the untagged reviewer keeps the
+untagged file path. Report every reviewer's findings, not only the last one.
 
 Answer three questions in the review:
 
