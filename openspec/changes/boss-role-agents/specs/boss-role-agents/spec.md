@@ -1,0 +1,90 @@
+# Spec Delta
+
+## Purpose
+
+Defines named plan, apply and review agents and per-session profiles so several
+agents can coexist and a session can select a model set without editing the
+global configuration.
+
+## ADDED Requirements
+
+### Requirement: Named agents per role
+
+The configuration SHALL accept `[agents.<role>.<name>]` entries for `plan`,
+`apply` and `review`, each naming a runner and an optional tag and agent. Two
+agents of the same role SHALL be able to reference different runners.
+
+#### Scenario: Two planners and two reviewers configured
+
+- **WHEN** the config defines `plan.deepseek`, `plan.gpt`, `review.claude` and
+  `review.deepseek`
+- **THEN** each resolves to its own runner, tag and optional agent
+
+#### Scenario: Unknown agent name
+
+- **WHEN** a profile names an agent that is not defined for that role
+- **THEN** the command fails with a clear error before creating a tab or state
+
+### Requirement: A session selects a profile without editing boss.toml
+
+`[profiles.<name>]` SHALL map roles to named agents. A session SHALL select a
+profile via `--profile`, `BOSS_PROFILE`, or `boss session --profile`; the
+resolution order SHALL be explicit `--runner`, change/mission bullet, profile
+agent, `[roles]`, then `default`.
+
+#### Scenario: DeepSeek-only session
+
+- **WHEN** a session selects `--profile deepseek` with plan, apply and review
+  mapped to DeepSeek agents
+- **THEN** every role resolves to DeepSeek and the global `[roles]` stays
+  unchanged for other sessions
+
+#### Scenario: Explicit runner still wins
+
+- **WHEN** a profile is active and `--runner` names another runner
+- **THEN** the explicit runner is used for that command
+
+#### Scenario: Status shows the profile
+
+- **WHEN** `boss status --json` runs in a profiled session
+- **THEN** it reports the profile and the resolved agent for each role
+
+### Requirement: Tagged planner identities
+
+A plan start with a tagged agent SHALL use the agent tag in the tab label,
+agent name and plan sidecar (`plan-<tag>-<scope>`), so two planners for the same
+scope keep separate tabs and can run concurrently.
+
+#### Scenario: Two planners on one scope
+
+- **WHEN** two different plan agents start the same scope
+- **THEN** they create two distinct tabs and no agent name collision
+
+### Requirement: Tagged reviewer identities and report files
+
+A review start with a tagged agent SHALL key its tab, sidecar, wake and report
+files by the tag (`review-<tag>-<change>`,
+`reviews/<sha>-independent-<tag>.json`/`.md`), so two reviewers of the same
+change do not overwrite each other.
+
+#### Scenario: Two reviewers on one change
+
+- **WHEN** `review.claude` and `review.deepseek` both review the same change
+- **THEN** each has its own tab, sidecar, wake and report files
+
+#### Scenario: Untagged compatibility
+
+- **WHEN** a start has no agent tag
+- **THEN** the previous untagged names remain in use and existing state reads
+  unchanged
+
+### Requirement: Existing roles and runners remain compatible
+
+The change SHALL keep `[roles]`, existing runner names and `--runner` working;
+selecting a profile SHALL NOT modify the global configuration or the
+`[roles]` defaults.
+
+#### Scenario: Existing session unaffected
+
+- **WHEN** another session runs without a profile while this session uses one
+- **THEN** the other session resolves the unchanged `[roles]` and default
