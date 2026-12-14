@@ -1,0 +1,62 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 345,
+      "title": "Changed-model retrigger replaces the whole model object and erases accumulated usage, seen models and warning state",
+      "description": "When the runner model differs from `.model.declared`, lines 322-335 build a fresh gate object from `model_gate_dispatch` (boss-lib.sh:2747-2764 sets `confirmed`/`effort_confirmed` null, `seen: []`, `cost_usd: null`, `tokens: null`), and line 345 assigns `.model = $gate` instead of updating only the declaration fields the spec requires (`declared`/`expect` with `status = pending`, specs/boss-waiter/spec.md:28-31; design decision 2 says `update declared/expect/status=pending`). A probe of a state with `model:{cost_usd:0.37,tokens:1234,seen:[...],warning_80:true,status:mismatch,mismatch_reported:true}` retriggered against a runner whose model changed from `claude-opus-4-1` to `opus` produced `cost_usd:null, tokens:null, seen:[], warning_80` absent. This contradicts README.md:655-656 ('a retrigger or resume counts against the same limit'), resets metered budget enforcement and the 80% warning, and loses helper history. Merge the gate's declaration/catalog fields into the existing `.model` object and preserve usage fields (`cost_usd`, `tokens`, `seen`, `warning_80`, warnings/usage timestamps), clearing only `mismatch_reported`/`stop_reason` as specified; add a test asserting usage survives a changed-model retrigger."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 326,
+      "title": "Changed-model retrigger does not reach a live ACP supervisor and is overwritten on the next prompt",
+      "description": "The new gate block runs for every state with a `.model` object, including ACP (`transport = \"acp\"`), and only rewrites `.model` in the state file (boss-run.sh:322-346). The live ACP branch then sends a prompt to the existing supervisor (386-415) without updating `.acp.model` or restarting it. The supervisor loaded `model_wanted`/`effort_wanted` from `.acp` once in `__init__` (boss_acp.py:595-608); before the next prompt `guard_model`/`confirm_config` applies and confirms the old `model_wanted` (922-925), and `model_update(declared=model, confirmed=model_confirmed, status=\"confirmed\", ...)` writes the old declaration and status back into the state (1019-1030). So the spec scenario 'next turn is confirmed against the new declared model' (specs/boss-waiter/spec.md:33-37) fails for live ACP applies, and the state is left inconsistent (`.model.declared`/`.expect` new, `.acp.model` and the running session old). Existing ACP retrigger tests use an unchanged model and the new test 84 is native Claude. Either restrict the changed-model gate update to native applies (returning an explicit error or the new-dispatch guidance for live ACP), or update `.acp.model` and reconfigure/restart the supervisor as part of retrigger; add a live ACP changed-model test."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2177,
+      "title": "Nameless Explorer pane fallback still misses worktree applies because the registry is looked up under the apply workspace",
+      "description": "`boss_wakeup_check` now falls back to the pane behind the registry entry, but it still finds the registry with the passed workspace id (`boss_registry_file_for \"$workspace_id\"`, boss-lib.sh:2176-2181). `boss status` passes the apply's `.workspace_id` (boss-status.sh:189) and `boss review` is assigned `.workspace_id` (boss-review.sh:579,583). For a worktree apply that is the worktree workspace (`workspace_id=\"$worktree_workspace\"`, boss-apply.sh:1178-1179,1296), while the Explorer registry is keyed by the boss/dispatcher workspace stored in `.boss_workspace` (boss-apply.sh:1296-1297). Probe: registry `bosses/ws-base.json` with nameless pane `p-boss`, state in worktree workspace `ws-wt`; `boss_wakeup_check ws-wt boss-base` returned `{\"state\":\"not_reachable\",\"boss\":null,\"boss_pane\":null,\"boss_reachable\":false,...}`, while `boss_wakeup_check ws-base boss-base` returned `boss_reachable:true` and `boss_pane:p-boss`. `boss doctor`'s new legacy fallback repeats the wrong lookup by reading `.workspace_id` (boss-doctor.sh:560,570-580) instead of `.boss_workspace // .workspace_id`. Thus status/review still report a nameless Explorer as unreachable in worktree applies and the doctor fallback misses the registry. Pass the boss workspace (or the recorded `.boss_pane`) to `boss_wakeup_check`, fix the doctor fallback key, and test a worktree state."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 624,
+      "title": "README, shared skill and CHANGELOG contradict the new changed-model retrigger behaviour",
+      "description": "README.md:624-627, the shared skill block in boss/SKILL.md:407-411 and vision/SKILL.md:736-740, and CHANGELOG.md:24-25 state that a `boss.toml` change does not reach a running apply, that the running apply keeps its frozen declaration, and that 'a corrected runner model needs a new dispatch' (or 'requires a new dispatch'), while their own parenthetical says retrigger re-evaluates the gate when the runner model changed. The implementation and the new spec requirement (specs/boss-waiter/spec.md:28-37, tests/run.sh:8560-8562) do replace `.model.declared`/`.expect`/status on a changed-model retrigger without a dispatch, so the declaration is not frozen and a new dispatch is not required for that path (for live ACP the update is instead overwritten, see the ACP finding). Reword the user-visible text to state exactly what retrigger changes (the declared/model gate for the same apply) versus what still needs a new dispatch (changing the running agent process's actual model), and align the boss-skill delta wording (specs/boss-skill/spec.md:11-12,25-29)."
+    },
+    {
+      "severity": "P3",
+      "file": "boss/SKILL.md",
+      "line": 7,
+      "title": "Skill metadata version stays 1.8.0 while the runtime, CHANGELOG and test are 1.8.1",
+      "description": "`runtime/bin/boss-lib.sh:129` and CHANGELOG.md:3 are 1.8.1 and tests/run.sh:5901 asserts `boss --version` names 1.8.1, but both `boss/SKILL.md:7` and `vision/SKILL.md:7` still declare `metadata.version: \"1.8.0\"`. Earlier releases bumped both skill frontmatter versions together with `BOSS_VERSION` (for example 26810b6 changed 1.7.0 to 1.8.0; earlier commits bumped 1.6.2/1.6.3/1.7.0). Update both skill metadata versions to 1.8.1 and add a check that the skill version matches `BOSS_VERSION` (or at least the changelog version)."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 8580,
+      "title": "Retrigger-unchanged and same-turn duplicate tests cannot fail for the regressions they name; usage and live ACP uncovered",
+      "description": "(a) `retrigger-same` seeds `model.declared:\"opus\"` and `model.expect:[\"claude-opus-*\"]` identical to `WM_CONF` (tests/run.sh:8530-8582), and assertions 8589-8593 check only declared/expect/report/stop_reason. An implementation that re-runs `model_gate_dispatch` on every retrigger still passes all five checks because it would produce the same declared/expect and clear the report/stop_reason (while changing status to pending and confirmed to null, neither asserted); use a distinct recorded expect/confirmed/status and assert they are preserved when the runner model is unchanged. (b) `waiter mute: second settle wakes (no duplicate same turn)` uses statuses `idle,idle,idle,idle,working,idle` (8421-8429); the working phase clears `mismatch_reported` before any repeat settle, so removing the `reported = true && status != pending` guard at boss-waiter:286-288 still produces wakes `mismatch,idle` and passes. Add a same-turn settle sequence without `working` to exercise the guard. (c) No test checks that a changed-model retrigger preserves cost_usd/tokens/seen/warning_80 or exercises a live ACP changed-model retrigger or a worktree nameless wake check."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-waiter-mute/specs/boss-waiter/spec.md",
+      "line": 102,
+      "title": "Spec scenario names `project: null`; implementation and test use `name: null`, and delivery through the pane is untested",
+      "description": "The scenario says the wake event is valid JSON 'with `project: null` fields and the wake is delivered through the pane' (spec.md:101-103). `boss_record_wake_event` (boss-lib.sh:3081-3084) keeps `project: $p` and emits `name: null`; the test checks `.name == null and .pane == \"p-boss\"` (tests/run.sh:8613-8616), not project null. Correct the scenario wording to `name: null` (project remains the project path). Also no test drives `boss_wake_plan`/`boss_deliver` for a nameless target: the new test calls `boss_record_wake_event` directly and `boss_wakeup_check`, so the spec's 'wake is delivered through the pane' path is not exercised; add a nameless wake-plan/delivery test asserting the prompt target is the pane."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_model.py",
+      "line": 151,
+      "title": "Session-bound Claude transcript lookup scans every transcript on every confirmation poll",
+      "description": "`claude_candidates` drops the `since` filter whenever a session id is present (line 144) and builds the result with a non-short-circuiting list comprehension (line 151), invoking `claude_transcript_matches` for every `*.jsonl` under the whole `~/.claude/projects` tree even after the matching transcript was found; `claude_transcript_matches` opens and scans each non-filename-matching file line by line (159-173). `model_confirm_native` retries `model_native_confirm` every 1-2 seconds until the confirm timeout (boss-waiter:297-305), so when the session transcript is missing or appears late each poll re-walks and re-reads every transcript. Prefer a filename-stem match first and stop at the first match (or restrict to the relevant project/session index), keeping the newest-since fallback unchanged; add a test ensuring unrelated transcripts are not read."
+    }
+  ],
+  "reviewed_sha": "93f3d73f005ce78367e17fdbb191df1fa3441beb"
+}

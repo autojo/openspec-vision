@@ -1,0 +1,83 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 345,
+      "title": "Changed-model retrigger replaces the whole model object and erases accumulated usage, seen models and warning state",
+      "description": "When the runner model differs from `.model.declared`, lines 322-335 build a fresh gate object from `model_gate_dispatch`, and line 345 assigns `.model = $gate` instead of updating only the declaration fields required by the spec (`declared`/`expect` with `status = pending`; specs/boss-waiter/spec.md:28-31; design decision 2 says `update declared/expect/status=pending`). The gate object sets `confirmed`/`effort_confirmed` null, `seen: []`, `cost_usd: null`, `tokens: null` and drops `warning_80`, `warning`, `usage_at` and `stop_at` (runtime/bin/boss-lib.sh:2747-2764). A probe with `model:{cost_usd:0.37,tokens:1234,seen:[\"claude-opus-5-5\"],warning_80:true,status:\"mismatch\",mismatch_reported:true}` retriggered against a changed runner produced `cost_usd:null, tokens:null, seen:[], warning_80` absent. This contradicts README.md:655-656 ('a retrigger or resume counts against the same limit'), resets metered budget enforcement and the 80% warning, and loses helper history. Merge the gate's declaration/catalog fields into the existing `.model` object and preserve usage fields (`cost_usd`, `tokens`, `seen`, `warning_80`, warning/usage timestamps), clearing only `mismatch_reported`/`stop_reason` as specified; add a test asserting usage survives a changed-model retrigger."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 323,
+      "title": "Changed-model retrigger does not reach a live agent or ACP supervisor and breaks the spec scenario",
+      "description": "The gate block runs for both transports and only rewrites `.model` in the state file (boss-run.sh:322-346). For a live native apply, retrigger merely prompts the existing tab (boss-run.sh:442-444); its process keeps the old runner model arguments, so the next turn runs the old model while the state declares the new one and will mismatch again. For a live ACP apply, the branch prompts the existing supervisor (boss-run.sh:389-415) without updating `.acp.model` or restarting it: the supervisor cached `model_wanted`/`effort_wanted`/`model_state` at startup (boss_acp.py:595-608), and on the next prompt `confirm_config`/`guard_model` applies and re-confirms the old model, then `model_update(declared=model, confirmed=model_confirmed, status=\"confirmed\", ...)` writes the old declaration and status back into the state (boss_acp.py:922-925,1019-1030). This violates the spec scenario 'Retrigger after a corrected boss.toml ... the next turn is confirmed against the new declared model' (specs/boss-waiter/spec.md:33-37) and design.md:33-36 ('so a corrected boss.toml reaches the next turn'), and leaves the ACP state inconsistent between `.model` and `.acp.model`. Only the dead-supervisor/gone-pane branches actually start with the new runner (boss-run.sh:416-437). Either restrict the changed-model gate update to native applies and return explicit new-dispatch guidance for live ACP (or reconfigure/restart the supervisor), and for native clarify/implement how the new model reaches the agent; test a live ACP changed-model retrigger and a real native next turn."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/lib/boss_model.py",
+      "line": 147,
+      "title": "Session-bound transcript selection can pick a newer subagent/sidechain transcript with the same sessionId",
+      "description": "`claude_candidates` drops the `since` filter whenever a session id is given and sorts every matching file by mtime (boss_model.py:137-151); `claude_transcript_matches` accepts any `.jsonl` whose filename stem or any record's `sessionId`/`session_id` equals the id (154-176). Claude stores subagent/sidechain transcripts under the session directory (often with the same `sessionId`) and they can be newer than the main `<session-id>.jsonl`; the reader returns the first matching file's model without aggregating. Probe: files `x/ses-main.jsonl` (claude-opus-5-5, older mtime) and `x/subagents/agent-1.jsonl` (`sessionId: ses-main`, `isSidechain: true`, claude-haiku-3-5, newer mtime) returned `model: claude-haiku-3-5` and `confirm` -> `mismatch` for declared `opus` with `expect: [\"claude-opus-*\"]`. This reintroduces false `model_mismatch` wakes for Claude applies that spawn subagents/helpers, and because `since` is dropped each confirmation poll also scans every `.jsonl` file line by line (boss-waiter:297-305). Prefer the exact `<session-id>.jsonl`/non-sidechain transcript (skip `isSidechain`/subagent paths), skip the scanning for non-matching filenames once the main file is found, or aggregate models across matching files; add a multiple-match/sidechain fixture."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 560,
+      "title": "Nameless Explorer fallback looks up the registry under the apply/worktree workspace instead of the boss workspace",
+      "description": "The new nameless-Explorer fallback in doctor reads `.workspace_id` (boss-doctor.sh:560,572-573) to find the workspace registry, but for a worktree apply `.workspace_id` is the worktree workspace (`workspace_id=\"$worktree_workspace\"`, boss-apply.sh:1178-1179,1296) while the Explorer registry is keyed by the dispatcher/boss workspace stored in `.boss_workspace` (boss-apply.sh:1296-1297). The same lookup appears in `boss_wakeup_check` (`boss_registry_file_for \"$workspace_id\"`, boss-lib.sh:2176-2181), and its callers pass the apply's `.workspace_id` (boss-status.sh:95,189; boss-review.sh:579,583). Thus for worktree applies the new fallback does not find the nameless registry pane: `boss_wakeup_check` reports not reachable/boss_pane null and `boss doctor` misses the nameless warning, even though the requirement says `boss_wakeup_check` falls back to the pane behind the registry and doctor reports a nameless Explorer (specs/boss-waiter/spec.md:92-108). Pass the boss/dispatcher workspace (`.boss_workspace // .workspace_id`) or the recorded `.boss_pane` to the lookup and add a worktree-state test."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 72,
+      "title": "`boss wait` never clears the muted flag for parked applies and clears it after starting a waiter",
+      "description": "`cmd_wait` returns on a parked apply before the clear (boss-run.sh:72-76, compare 86-89 and 101-104) while still reporting `muted: true`, and `cmd_wait_all` explicitly skips `status == parked` at line 165. This contradicts the spec requirement 'boss wait <change> SHALL clear the flag' (specs/boss-waiter/spec.md:78-90) and the status hint 'boss wait <change> clears it' (boss-status.sh:343); repeated `boss wait` on a parked muted apply leaves the state muted. In the native branch the clear also happens after `ensure_waiter` (boss-run.sh:100-104), so when wait starts a missing waiter the waiter can process a settle against the still-true flag before the clear and go muted waiting for activity. Clear before `ensure_waiter` and in the parked path (or report that the flag stays), and test parked and fresh-waiter cases."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-status.sh",
+      "line": 110,
+      "title": "Muted status hides a dead or missing waiter's liveness",
+      "description": "`status_one` computes `waiter_state` from `effective_waiter_alive` (boss-status.sh:100-109) and then unconditionally overwrites it with `muted` when the flag is set (110-111). The text output prints only `waiter: muted (pid %s) -- ...` with no DEAD/none warning (342-343), even if `waiter_alive` is false or `waiter_pid` is null. `status_all` likewise takes the muted branch before the alive/DEAD branches (518-523). A stale `mismatch_reported` from a waiter that died (or a muted state with no waiter) therefore hides that the apply is unwatched. Report `muted` alongside liveness (for example `waiter: muted (pid X, DEAD)` or keep the DEAD warning) and add muted+dead/no-waiter tests."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 624,
+      "title": "User-visible docs contradict the implemented retrigger model handling",
+      "description": "README.md:605-606 says 'the declared value is never overwritten', and README.md:624-627, the shared skill block in boss/SKILL.md:407-411 / vision/SKILL.md:736-740, and CHANGELOG.md:22-25 say a `boss.toml` change does not reach a running apply, the running apply keeps its frozen declaration, and a corrected runner model needs a new dispatch (with a parenthetical that retrigger re-evaluates the gate when the runner model changed). The implementation replaces `.model` (declared/expect/status) on a changed-model retrigger without a dispatch (boss-run.sh:328-346), so the declaration is overwritten on retrigger; for a live apply the running agent still keeps its old model (see the P2 finding above). The parenthetical also reads as if the report is only cleared when the runner model changed, while clearing happens for every retrigger. Reword to state exactly what retrigger changes in state versus what requires a new dispatch for the running process, and remove the absolute 'declared value is never overwritten'."
+    },
+    {
+      "severity": "P3",
+      "file": "boss/SKILL.md",
+      "line": 7,
+      "title": "Skill metadata version remains 1.8.0 while runtime, CHANGELOG and test are 1.8.1",
+      "description": "`runtime/bin/boss-lib.sh:129` and CHANGELOG.md:3 are 1.8.1 and tests/run.sh:5901 asserts `boss --version` names 1.8.1, but both `boss/SKILL.md:7` and `vision/SKILL.md:7` still declare `metadata.version: \"1.8.0\"`. Previous releases bumped the skill frontmatter versions together with `BOSS_VERSION` (for example 26810b6 bumped both from 1.7.0 to 1.8.0). Update both skill metadata versions to 1.8.1 (and ideally check they match the runtime/changelog version)."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 8425,
+      "title": "New waiter tests use tight wall-clock deadlines and fail under load",
+      "description": "The new waiter tests run `boss-waiter` under `deadline 3` (tests/run.sh:8425,8448) and `deadline 2` (8495) while the waiter performs multiple `herdr` calls, a Python model-confirmation subprocess, prompt delivery and a second settle. In an isolated run of the new block (67 checks) while another test suite was running, three assertions failed ('waiter mute: second settle wakes', 'waiter mute: two wakes total', 'muted wait: next settle wakes') because the deadline killed the waiter before the second wake; five subsequent unloaded runs passed 67/67. This makes the added coverage flaky on slow or loaded machines/CI. Raise the deadlines or synchronize on the expected event instead of fixed wall-clock kills (for example wait for the wake count with a bounded retry), and avoid tying the second wake to a 2-second kill."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 8580,
+      "title": "Several new assertions cannot fail for the regressions they name; key paths are untested",
+      "description": "(a) 'No duplicate wake for the same turn' (tests/run.sh:8421-8429) uses statuses `idle,idle,idle,idle,working,idle`; the working phase clears `mismatch_reported` before any repeat settle, so removing the `reported = true && status != pending` guard at boss-waiter:285-287 still yields wakes `mismatch,idle` and passes. Add a same-turn settle sequence without `working`. (b) `retrigger-same` seeds declared `opus` and expect `[\"claude-opus-*\"]` identical to `WM_CONF` (tests/run.sh:8573-8593) and checks only declared/expect/report/stop_reason; re-running the gate on every retrigger still passes all five checks (status becomes pending/confirmed null, neither asserted). Use a distinct recorded expect/confirmed/status and assert they are preserved. (c) No test asserts changed-model retrigger preserves `cost_usd`/`tokens`/`seen`/`warning_80`, exercises a live ACP changed-model retrigger, tests a worktree nameless wake check, or covers multiple session-matching Claude transcripts."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-waiter-mute/specs/boss-waiter/spec.md",
+      "line": 102,
+      "title": "Spec scenario names `project: null`; implementation and test use `name: null` and do not exercise delivery through the pane",
+      "description": "The scenario says the wake event is valid JSON 'with `project: null` fields and the wake is delivered through the pane' (spec.md:101-103). `boss_record_wake_event` keeps `project: $p` and emits `name: null` (runtime/bin/boss-lib.sh:3081-3084); the test checks only `.name == null and .pane == \"p-boss\"` (tests/run.sh:8612-8616) and never asserts project or delivery. Also no test drives `boss_wake_plan`/`boss_deliver` for a nameless target; test 85 calls `boss_record_wake_event` and `boss_wakeup_check` directly, so the 'delivered through the pane' path is unverified. Correct the scenario wording to `name: null` (project remains the project path) and add a nameless wake-plan/delivery test asserting the prompt target is the pane."
+    }
+  ],
+  "reviewed_sha": "93f3d73f005ce78367e17fdbb191df1fa3441beb"
+}
