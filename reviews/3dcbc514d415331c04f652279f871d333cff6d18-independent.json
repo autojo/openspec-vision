@@ -1,0 +1,55 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "README.md",
+      "line": 372,
+      "title": "The published DeepSeek-only example does not pin DeepSeek for apply",
+      "description": "README.md:372-377, boss/SKILL.md:150-155 and vision/SKILL.md:479-484 define `[runners.deepseek-apply]` as `kind = \"opencode\"` with `model = \"deepseek/deepseek-flash\"`, `variant = \"max\"` and `agent = \"boss-apply\"`, and the text calls this the self-contained DeepSeek-only reference example. Native OpenCode apply dispatch cannot pass a model at start: `model_runner_pinned` explicitly refuses to count a model on native OpenCode (runtime/bin/boss-lib.sh:2589-2601), and `runner_args_of` only emits `--model`/`--effort` for `kind = \"claude\"` (boss-lib.sh:848-863). A probe dispatching a change with the published block produced `runner=deepseek-apply`, `.model.status = \"unpinned\"`, warning \"runner 'deepseek-apply' is unpinned; the agent's own default model may be used\", and start args `--auto --agent boss-apply` with no `--model`; `variant` is ignored too. Copying the example therefore lets apply run OpenCode's default model, not necessarily DeepSeek, and `apply_vendor_from_state` returns empty so a review reports `unknown_vendor`. The generated config pins DeepSeek apply through an ACP runner (README.md:516-521), and the README's own runner table says `model` applies only to native Claude and ACP (README.md:297). The doc test at tests/run.sh:7688-7709 only parses the block and runs `model_config_validate`; it never resolves or dispatches the apply runner. Use an ACP or otherwise pinned apply runner in the example (or state that OpenCode's own config must pin the model), and test the published apply runner through `resolve_runner`/dispatch so `.model.status` is not `unpinned`."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 757,
+      "title": "One failed review-tab close still keeps every review sidecar and blocks cleanup",
+      "description": "`herdr_close_review_tab` iterates over all review sidecars for the change and sets `rc=1` when any `herdr tab close` fails (boss-lib.sh:721-758). The new `closed_any` guard does not change the result: line 757 falls through to `return \"$rc\"`, so a partial success still returns 1. Both finish paths call `review_state_remove` and log success only when the helper returns 0 (boss-run.sh:481-488, 873-880). With two reviewers, a dead or manually closed tab makes finish close the other tab but report failure and retain all sidecars, including the one whose tab is already gone; every later finish/park warns again and the records never clear. Remove or mark each closed/dead sidecar individually (and distinguish permanent tab-gone failures), and add a partial-close-failure fixture; the current cleanup test at tests/run.sh:7636-7652 only exercises successful closes."
+    },
+    {
+      "severity": "P3",
+      "file": "boss/SKILL.md",
+      "line": 1100,
+      "title": "Documentation still contradicts the new profile resolution, tags and review identities",
+      "description": "boss/SKILL.md:1100-1105 (outside the shared block) still says the tab roles resolve as explicit `--runner`, role default, global `default`, and describes only `plan-<scope>` and `review-<change>` tabs, omitting profile agents, the `runner:` bullet precedence in the new order, and tagged identities documented at boss/SKILL.md:105-135. README.md:276-286 likewise says apply without a bullet uses `[roles.apply]` then `default`, and `boss plan start`/`boss review start` use `[roles.plan]`/`[roles.review]`, ignoring profiles; README.md:403 and design.md:78 say an explicit `--runner` \"without a profile\" uses the runner name as its tag while `role_resolution_json` (runtime/bin/boss:364-366) does so whenever `--runner` is given, with or without a profile. README.md:162-170 and boss/SKILL.md:794 / vision/SKILL.md:1123 still describe only one untagged `reviews/<sha>-independent.md` / `review-<change>` tab. Update these stale paragraphs so the docs match the implemented resolution, tags and multiple-reviewer behavior."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-mission.sh",
+      "line": 849,
+      "title": "`--profile` is accepted and silently ignored on non-next mission actions",
+      "description": "`cmd_mission` parses `--profile` for every action (boss-mission.sh:849) and only forwards it to `cmd_mission_next` (line 881). It rejects `--dry-run`, `--skip-reconcile`, `--worktree` and `--no-worktree` on non-next actions at lines 868-871 but has no such check for `--profile`. Probes with an unknown profile succeeded: `boss mission status m1 --profile nope`, `boss mission add ... --profile nope` and `boss mission start ... --profile nope` all returned success instead of rejecting the flag or reporting `unknown_profile`. The top-level usage and design assign `--profile` to `mission next` only. Reject `--profile` on non-next mission actions (or validate and use it consistently) and add a usage test."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-status.sh",
+      "line": 260,
+      "title": "Text status still labels runner names as \"resolved agents\"",
+      "description": "status_one (boss-status.sh:260-263) and status_all (boss-status.sh:435-438) print `resolved agents: plan=<runner> apply=<runner> review=<runner>` using `.agents.<role>.runner`. With a profile such as the README example, the resolved agent name is `deepseek` while the runner is `plan-deepseek-tab`; printing the runner under \"resolved agents\" is inaccurate against design.md:97 (\"boss status shows the active profile and resolved role agents\") and the JSON output which exposes both `name`, `tag`, `runner` and `agent`. The new test at tests/run.sh:8055-8056 locks in the runner names. Print the resolved name/tag (and runner where useful) accurately, e.g. `plan=deepseek(plan-deepseek-tab)`, and update that assertion."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss",
+      "line": 364,
+      "title": "Explicit `--runner` tags bypass canonical/unique tag validation and can collide after normalization",
+      "description": "`role_resolution_json` uses the raw explicit runner name as the tag (runtime/bin/boss:364-366), and `role_identity_label` / `review_state_file_for` / `review_agent_name` normalize it later (boss-lib.sh:456-471, 934-943). Runner names are not validated as canonical tags by `role_config_validate` (boss-lib.sh:2425-2510 only validates agent tags), so two configured runners differing in case or punctuation (e.g. `plan-gpt` and `Plan.GPT`) normalize to the same tag and share the plan/review identity, sidecar and report file; an explicit runner name equal to another agent's tag similarly collides. This contradicts design.md:75-79 and README.md:399-403, which promise canonical unique tags prevent such merges. Validate or canonicalize the effective `--runner` tag and check uniqueness against role agents (or hash the raw runner name), and add a collision test."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 1484,
+      "title": "One inline mission-next test still inherits an ambient BOSS_PROFILE",
+      "description": "The change makes `BOSS_PROFILE` select a profile globally, and the run_boss*/run_lib helpers were updated to set `BOSS_PROFILE=\"${BOSS_TEST_PROFILE-}\"`. The inline invocation at tests/run.sh:1484 does not set or clear `BOSS_PROFILE`, unlike the other inline calls at lines 1592-1600 that were updated. With an exported `BOSS_PROFILE` (for example a profile not present in the test config), the handoff test fails `unknown_profile` before reaching the waiting_human early return. Set or clear `BOSS_PROFILE` on that invocation too (and audit the remaining direct env invocations) so the suite is isolated from the caller's environment."
+    }
+  ],
+  "reviewed_sha": "3dcbc514d415331c04f652279f871d333cff6d18"
+}
