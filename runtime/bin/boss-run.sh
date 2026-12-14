@@ -310,15 +310,18 @@ cmd_retrigger() {
   # Validate the profile against the recorded apply runner before any claim,
   # state mutation or event write. A conflict is refused, never ignored.
   retrigger_explicit="$(recorded_runner_for_apply retrigger "$recorded_runner" "$profile_explicit")" || exit 1
-  ensure_boss_claim retrigger
   agent="$(jq -r '.agent' "$state_file")"
   pane_id="$(jq -r '.pane_id' "$state_file")"
   apply_cmd="$(jq -r '.apply_cmd' "$state_file")"
   project="$(jq -r '.project' "$state_file")"
 
-  # Re-evaluate the model gate when the runner configuration now names a
-  # different model than the state's frozen declaration. Compute it before
-  # mutating the state so a refused gate leaves the state untouched.
+  # Re-evaluate the model gate for a native apply when the runner
+  # configuration now names a different model than the state's declaration.
+  # A live ACP apply cannot reconfigure its running supervisor; refuse with
+  # explicit new-dispatch guidance instead of rewriting only the state. The
+  # gate is computed before any claim or state mutation so a refusal leaves
+  # the state untouched. ACP with a dead supervisor starts a new session via
+  # dispatch_change below, which runs its own gate.
   local model_gate_json=""
   if jq -e '(.model | type) == "object"' "$state_file" >/dev/null 2>&1; then
     local state_declared retrigger_runner retrigger_model model_cfg model_gate_tmp
@@ -326,23 +329,42 @@ cmd_retrigger() {
     retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
     retrigger_model="$(printf '%s' "$retrigger_runner" | jq -r '.model // empty')"
     if [ "$retrigger_model" != "$state_declared" ]; then
-      model_cfg="$(config_json)" || exit 1
-      model_gate_tmp="$(mktemp)"
-      model_gate_dispatch "$retrigger_runner" "$project" "$model_cfg" >"$model_gate_tmp"
-      model_gate_json="$(cat "$model_gate_tmp")"
-      rm -f "$model_gate_tmp"
+      if acp_is_acp "$state_file"; then
+        local acp_live_pid
+        acp_live_pid="$(acp_supervisor_pid "$state_file")"
+        if acp_pid_alive "$acp_live_pid"; then
+          die_json "model_change_requires_dispatch" "the live ACP apply '$change' keeps its running supervisor on model '$state_declared'; changed runner model '$retrigger_model' requires a new dispatch: finish this apply and run 'boss dispatch $change'" \
+            "$(jq -nc --arg c "$change" --arg r "$state_declared" --arg n "$retrigger_model" \
+              '{change: $c, recorded_model: $r, runner_model: $n, command: ("boss dispatch " + $c)}')"
+        fi
+      else
+        model_cfg="$(config_json)" || exit 1
+        model_gate_tmp="$(mktemp)"
+        model_gate_dispatch "$retrigger_runner" "$project" "$model_cfg" >"$model_gate_tmp"
+        model_gate_json="$(cat "$model_gate_tmp")"
+        rm -f "$model_gate_tmp"
+      fi
     fi
   fi
+  ensure_boss_claim retrigger
 
   # A retrigger is the explicit resume after an interrupt; the next settle is
   # a normal completion again. Clear the mismatch report, reset the last state
-  # to retriggered, and replace the frozen model declaration with the new gate
-  # result (status pending) when the runner model changed.
+  # to retriggered, and merge the new declaration/catalog fields (status
+  # pending) when the runner model changed, preserving accumulated usage,
+  # seen models and warning state.
   acp_update_state "$state_file" '
     del(.interrupted, .interrupted_at, .interrupt_keys)
     | .last_state = "retriggered" | .last_state_at = $at
     | (if (.model | type) == "object" then .model |= del(.mismatch_reported, .stop_reason) else . end)
-    | (if $gate != null then .model = $gate else . end)
+    | (if $gate != null then
+         ((.model // {}) as $old
+          | ((.model // {}) + $gate) as $merged
+          | .model = ($merged
+              | if ($old | has("cost_usd")) then .cost_usd = $old.cost_usd else . end
+              | if ($old | has("tokens")) then .tokens = $old.tokens else . end
+              | if ($old | has("seen")) then .seen = $old.seen else . end))
+       else . end)
   ' --arg at "$(now_iso)" --argjson gate "${model_gate_json:-null}"
   if jq -e 'has("yield")' "$state_file" >/dev/null 2>&1; then
     runner_yield="$(jq -r '.yield' "$state_file")"

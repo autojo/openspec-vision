@@ -574,13 +574,14 @@ cmd_review() {
     model_json="$(model_state_json "$state_file")"
   fi
 
-  local boss_workspace="" boss_dispatcher=""
+  local boss_workspace="" boss_dispatcher="" boss_recorded_pane=""
   if [ -n "$state_file" ] && [ -f "$state_file" ]; then
-    boss_workspace="$(jq -r '.workspace_id // empty' "$state_file")"
+    boss_workspace="$(jq -r '.boss_workspace // .workspace_id // empty' "$state_file")"
     boss_dispatcher="$(jq -r '.boss // empty' "$state_file")"
+    boss_recorded_pane="$(jq -r '.boss_pane // empty' "$state_file")"
   fi
   local boss_wakeup boss boss_pane boss_reachable boss_name_ok boss_state
-  boss_wakeup="$(boss_wakeup_check "$boss_workspace" "$boss_dispatcher")"
+  boss_wakeup="$(boss_wakeup_check "$boss_workspace" "$boss_dispatcher" "$boss_recorded_pane")"
   boss="$(printf '%s' "$boss_wakeup" | jq -r '.boss // ""')"
   boss_pane="$(printf '%s' "$boss_wakeup" | jq -r '.boss_pane // ""')"
   boss_reachable="$(printf '%s' "$boss_wakeup" | jq -r '.boss_reachable')"

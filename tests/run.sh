@@ -8546,7 +8546,9 @@ jq -n --arg p "$WM_P3" '{change:"retrigger-model",project:$p,agent:"apply-retrig
   started_at:(now|strftime("%Y-%m-%dT%H:%M:%S%z")),
   model:{declared:"claude-opus-4-1",effort_declared:null,expect:[],status:"mismatch",
     mismatch_reported:true,stop_reason:"model_mismatch",confirmed:"claude-opus-4-1",
-    billing:"quota",provider:"anthropic"}}' >"$WM_SF3"
+    cost_usd:0.37,tokens:1234,seen:["claude-opus-4-1"],warning_80:true,
+    warning:"cost 0.37 USD of 0.46 USD",usage_at:"2026-01-01T00:00:00+0000",
+    stop_at:"2026-01-02T00:00:00+0000",billing:"quota",provider:"anthropic"}}' >"$WM_SF3"
 bash -c 'exec -a boss-waiter sleep 30' &
 WM_DUMMY3=$!
 jq --argjson pid "$WM_DUMMY3" '.waiter_pid = $pid' "$WM_SF3" >"$WM_SF3.tmp" && mv "$WM_SF3.tmp" "$WM_SF3"
@@ -8560,6 +8562,13 @@ check_eq "retrigger model: stop_reason cleared" "" "$(jq -r '.model.stop_reason 
 check_eq "retrigger model: new declared" "opus" "$(jq -r '.model.declared' "$WM_SF3")"
 check_eq "retrigger model: new expect" '["claude-opus-*"]' "$(jq -c '.model.expect' "$WM_SF3")"
 check_eq "retrigger model: pending confirmation" "pending" "$(jq -r '.model.status' "$WM_SF3")"
+check_eq "retrigger model: cost preserved" "0.37" "$(jq -r '.model.cost_usd' "$WM_SF3")"
+check_eq "retrigger model: tokens preserved" "1234" "$(jq -r '.model.tokens' "$WM_SF3")"
+check_eq "retrigger model: seen preserved" '["claude-opus-4-1"]' "$(jq -c '.model.seen' "$WM_SF3")"
+check_eq "retrigger model: warning_80 preserved" "true" "$(jq -r '.model.warning_80' "$WM_SF3")"
+check_eq "retrigger model: warning preserved" "cost 0.37 USD of 0.46 USD" "$(jq -r '.model.warning' "$WM_SF3")"
+check_eq "retrigger model: usage timestamp preserved" "2026-01-01T00:00:00+0000" "$(jq -r '.model.usage_at' "$WM_SF3")"
+check_eq "retrigger model: stop timestamp preserved" "2026-01-02T00:00:00+0000" "$(jq -r '.model.stop_at' "$WM_SF3")"
 kill "$WM_DUMMY3" 2>/dev/null; wait "$WM_DUMMY3" 2>/dev/null || true
 WM_RTPROJ="$TMP/wm-retrigger-claude"; mkdir -p "$WM_RTPROJ/x"
 cat >"$WM_RTPROJ/x/r.jsonl" <<'EOF'
@@ -8673,6 +8682,85 @@ then ok; else bad "waiter mute docs: model snippet does not parse"; fi
 WM_DOC_CFG="$(BOSS_CONFIG="$WM_DOC_TOML" run_boss config-json 2>/dev/null)"
 check_eq "waiter mute docs: model snippet validates" "" \
   "$(BOSS_CONFIG="$WM_DOC_TOML" run_lib model_config_validate "$WM_DOC_CFG" 2>&1)"
+
+# 87. P2 review fixes: changed-model usage merge, live ACP refusal with
+# new-dispatch guidance, and the worktree nameless Explorer fallback.
+WM_WTP="$TMP/wm-project-wt-nameless"; make_git_project "$WM_WTP"
+make_change "$WM_WTP" wt-nameless '- [ ] 1.1 Code.'
+WM_WTREE="$TMP/wm-wt-nameless"; mkdir -p "$WM_WTREE"
+make_change "$WM_WTREE" wt-nameless '- [ ] 1.1 Code.'
+WM_WTST="$TMP/wm-state-wt-nameless"; mkdir -p "$WM_WTST/applies" "$WM_WTST/bosses" "$WM_WTST/cycles"
+jq -n '{workspace_id:"ws-base",pane_id:"p-boss",agent:"boss-base"}' >"$WM_WTST/bosses/ws-base.json"
+WM_SFW="$WM_WTST/applies/$(run_lib sha1_hex "$WM_WTP")-wt-nameless.json"
+jq -n --arg p "$WM_WTP" --arg wt "$WM_WTREE" '{change:"wt-nameless",project:$p,agent:"apply-wt-nameless",
+  pane_id:"p-apply-wt",tab_id:"t-apply-wt",workspace_id:"ws-wt",
+  worktree:$wt,branch:"boss/wt-nameless",
+  worktree_workspace:"ws-wt",transport:"herdr",boss:"boss-base",
+  boss_pane:"p-boss",boss_workspace:"ws-base",boss_cwd:$p,
+  boss_cross_workspace:true,boss_cross_project:false,parked:false,waiter_pid:null}' >"$WM_SFW"
+WM_WTAG="$(jq -nc --arg p "$WM_WTP" '[{pane_id:"p-boss",workspace_id:"ws-base",cwd:$p}]')"
+out="$(HERDR_AGENTS_JSON="$WM_WTAG" run_lib_state "$WM_WTST" boss_wakeup_check ws-wt boss-base p-boss)"
+check_eq "worktree nameless wakeup: reachable" "true" "$(printf '%s' "$out" | jq -r '.boss_reachable')"
+check_eq "worktree nameless wakeup: pane" "p-boss" "$(printf '%s' "$out" | jq -r '.boss_pane')"
+out="$(HERDR_AGENTS_JSON="$WM_WTAG" run_lib_state "$WM_WTST" boss_wakeup_check ws-wt boss-base)"
+check_eq "worktree nameless wakeup: registry by dispatcher" "true" "$(printf '%s' "$out" | jq -r '.boss_reachable')"
+out="$(HERDR_AGENTS_JSON="$WM_WTAG" HERDR_PANES_JSON="$PANES_MATCH" BOSS_CONFIG="$WM_CONF" \
+  run_boss_state "$WM_WTST" status wt-nameless --project "$WM_WTP" --json 2>/dev/null)"
+check_eq "worktree nameless status: reachable" "true" "$(printf '%s' "$out" | jq -r '.boss_reachable')"
+check_eq "worktree nameless status: pane" "p-boss" "$(printf '%s' "$out" | jq -r '.boss_pane')"
+out="$(HERDR_AGENTS_JSON="$WM_WTAG" HERDR_PANES_JSON="$PANES_MATCH" BOSS_CONFIG="$WM_CONF" \
+  run_boss_state "$WM_WTST" review wt-nameless --project "$WM_WTP" --json 2>/dev/null)"
+check_eq "worktree nameless review: reachable" "true" "$(printf '%s' "$out" | jq -r '.boss_reachable')"
+check_eq "worktree nameless review: pane" "p-boss" "$(printf '%s' "$out" | jq -r '.boss_pane')"
+
+# Doctor's legacy fallback without a recorded boss_pane must use the boss
+# workspace (.boss_workspace), not the worktree .workspace_id.
+WM_WTSTD="$TMP/wm-state-wt-nameless-doctor"; mkdir -p "$WM_WTSTD/applies" "$WM_WTSTD/bosses" "$WM_WTSTD/cycles"
+jq -n '{workspace_id:"ws-base",pane_id:"p-boss",agent:"boss-base"}' >"$WM_WTSTD/bosses/ws-base.json"
+jq -n --arg p "$WM_WTP" --arg wt "$WM_WTREE" '{change:"wt-nameless-doc",project:$p,agent:"apply-wt-nameless",
+  pane_id:"p-apply-wt",tab_id:"t-apply-wt",workspace_id:"ws-wt",
+  worktree:$wt,branch:"boss/wt-nameless",
+  worktree_workspace:"ws-wt",transport:"herdr",boss:"boss-base",
+  boss_pane:null,boss_workspace:"ws-base",boss_cwd:$p,
+  boss_cross_workspace:true,boss_cross_project:false,parked:false,waiter_pid:null}' \
+  >"$WM_WTSTD/applies/$(run_lib sha1_hex "$WM_WTP")-wt-nameless-doc.json"
+doctor="$(HERDR_AGENTS_JSON="$WM_WTAG" HERDR_PANES_JSON="$PANES_MATCH" BOSS_CONFIG="$WM_CONF" \
+  run_boss_state "$WM_WTSTD" doctor --project "$WM_WTP" --json 2>/dev/null)"
+check_eq "worktree nameless doctor: wake target warns" "warn" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="wake_target") | .status')"
+check_contains "worktree nameless doctor: hint names nameless" "nameless" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="wake_target") | .hint')"
+check_not_contains "worktree nameless doctor: not called unreachable" "not unreachable" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="wake_target") | .hint')"
+
+# Live ACP changed-model retrigger refuses with explicit new-dispatch
+# guidance and leaves the running supervisor and state declaration untouched.
+WM_APP="$TMP/wm-acp-model-project"; make_project "$WM_APP"
+make_change "$WM_APP" acp-model-change '- [ ] 1.1 Code.'
+WM_APCONF="$TMP/wm-acp-model.toml"; acp_config "$WM_APCONF" "$WM_APP"
+WM_APCONF_B="$TMP/wm-acp-model-b.toml"
+sed 's/model = "model-a"/model = "model-b"/' "$WM_APCONF" >"$WM_APCONF_B"
+WM_APST="$TMP/wm-acp-model-state"; mkdir -p "$WM_APST"
+FAKE_ACP_MODE=allow HERDR_AGENTS_JSON="$ACP_AGENTS" BOSS_CONFIG="$WM_APCONF" \
+  run_boss_state "$WM_APST" dispatch acp-model-change --project acp-test --runner opencode-acp >/dev/null
+WM_APSF="$(acp_state "$WM_APST" "$WM_APP" acp-model-change)"
+acp_wait_stop "$WM_APSF" || bad "acp changed model: dispatch did not settle"
+acp_wait_phase "$WM_APSF" idle || true
+WM_APEV="$(acp_events_file "$WM_APST" "$WM_APP" acp-model-change)"
+WM_APPROMPTS="$(acp_count "$WM_APEV" acp_prompt)"
+WM_AP_BEFORE="$(jq -c '{model:.model,acp_model:.acp.model,last_state:.last_state,status:.acp.phase}' "$WM_APSF")"
+err="$(FAKE_ACP_MODE=allow HERDR_AGENTS_JSON="$ACP_AGENTS" BOSS_CONFIG="$WM_APCONF_B" \
+  run_boss_fail_state "$WM_APST" retrigger acp-model-change --project acp-test 2>&1)"
+check_contains "acp changed model: refusal code" "model_change_requires_dispatch" "$err"
+check_contains "acp changed model: new dispatch guidance" "new dispatch" "$err"
+check_contains "acp changed model: dispatch command" "boss dispatch acp-model-change" "$err"
+check_eq "acp changed model: state unchanged" "$WM_AP_BEFORE" \
+  "$(jq -c '{model:.model,acp_model:.acp.model,last_state:.last_state,status:.acp.phase}' "$WM_APSF")"
+sleep 0.3
+check_eq "acp changed model: no extra prompt" "$WM_APPROMPTS" "$(acp_count "$WM_APEV" acp_prompt)"
+HERDR_AGENTS_JSON="$ACP_AGENTS" BOSS_CONFIG="$WM_APCONF" \
+  run_boss_state "$WM_APST" finish acp-model-change --project acp-test >/dev/null 2>&1 || true
+kill_acp_supervisor "$WM_APSF" 2>/dev/null || true
 
 
 # --------------------------------------------------------------- result ---

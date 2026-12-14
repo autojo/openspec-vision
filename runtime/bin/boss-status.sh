@@ -186,7 +186,10 @@ status_one() {
   fi
 
   local boss_wakeup boss boss_pane boss_reachable boss_name_ok boss_state
-  boss_wakeup="$(boss_wakeup_check "$workspace_id" "$(jq -r '.boss // empty' "$state_file")")"
+  local boss_workspace_state boss_pane_state
+  boss_workspace_state="$(jq -r '.boss_workspace // .workspace_id // empty' "$state_file" 2>/dev/null || true)"
+  boss_pane_state="$(jq -r '.boss_pane // empty' "$state_file" 2>/dev/null || true)"
+  boss_wakeup="$(boss_wakeup_check "$boss_workspace_state" "$(jq -r '.boss // empty' "$state_file")" "$boss_pane_state")"
   boss="$(printf '%s' "$boss_wakeup" | jq -r '.boss // ""')"
   boss_pane="$(printf '%s' "$boss_wakeup" | jq -r '.boss_pane // ""')"
   boss_reachable="$(printf '%s' "$boss_wakeup" | jq -r '.boss_reachable')"

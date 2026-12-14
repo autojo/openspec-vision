@@ -42,3 +42,30 @@
       the release note name the step
 - [x] 4.3 Run `./tests/run.sh` and `openspec validate --all --strict`; verify
       all tests pass and the manifest matches
+
+## 6. Review findings (P2 only)
+
+- [x] 6.1 P2: a changed-model retrigger must merge declaration/catalog fields into
+      the existing `.model` object and preserve `cost_usd`, `tokens`, `seen`,
+      `warning_80` and warning timestamps; test that usage survives a changed
+      model retrigger
+- [x] 6.2 P2: for a live ACP apply, a changed-model retrigger must not pretend
+      to change the supervisor model. Restrict the gate update to native applies
+      and return explicit new-dispatch guidance for live ACP (or reconfigure the
+      supervisor); test a live ACP changed-model retrigger
+- [x] 6.3 P2: the nameless Explorer fallback must use the boss/dispatcher
+      workspace (or the recorded `.boss_pane`), not the worktree workspace;
+      fix the doctor fallback key and test a worktree state
+
+## Accepted gaps (P3)
+
+- README, shared skill and CHANGELOG wording for the changed-model retrigger
+  remains slightly stale.
+- The skill frontmatter version stays 1.8.0 while the runtime is 1.8.1; a
+  packaging version bump follows with the next release.
+- Some retrigger tests do not fail for the exact usage/live-ACP regressions;
+  the P2 tests in group 6 cover the new behaviour.
+- The spec scenario says `project: null` while the implementation uses
+  `name: null`.
+- The session-bound Claude transcript lookup scans all transcripts per poll; it
+  is dormant because no Claude runner is configured.

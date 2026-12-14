@@ -2153,18 +2153,21 @@ boss_resolve_agent() {
   boss_wake_plan "$1" | jq -r '.candidates[].target'
 }
 
-# boss_wakeup_check <workspace-id> [<dispatcher-name>] -- visible state of the
-# wake path for a workspace's apply, as compact JSON: 'state' is one of
-# ok/name_stale/not_reachable, 'boss' the registered name, 'boss_pane' the
-# registered pane, 'boss_reachable' true when any candidate (workspace boss,
-# dispatcher, global) is alive and 'boss_name_ok' false when the living boss
-# pane no longer carries the registered name. A missing workspace id, or an
-# unreachable Herdr, makes no claim: state 'ok' and boss_reachable true, so a
-# finished apply's review stays silent.
+# boss_wakeup_check <workspace-id> [<dispatcher-name>] [<recorded-boss-pane>]
+# -- visible state of the wake path for a workspace's apply, as compact JSON:
+# 'state' is one of ok/name_stale/not_reachable, 'boss' the registered name,
+# 'boss_pane' the registered pane, 'boss_reachable' true when any candidate
+# (workspace boss, dispatcher, global) is alive and 'boss_name_ok' false when
+# the living boss pane no longer carries the registered name. The recorded
+# boss pane is a fallback when the registry has no pane, and the registry may
+# be found by dispatcher when a worktree apply passes its worktree workspace
+# instead of the boss workspace. A missing workspace id, or an unreachable
+# Herdr, makes no claim: state 'ok' and boss_reachable true, so a finished
+# apply's review stays silent.
 boss_wakeup_check() {
-  local workspace_id="${1:-}" dispatcher="${2:-}"
+  local workspace_id="${1:-}" dispatcher="${2:-}" recorded_pane="${3:-}"
   local out agents reg reg_agent="" reg_pane="" real="" reachable=false name_ok=true state="ok"
-  local meta pane_from_meta=""
+  local meta pane_from_meta="" candidate
 
   out="$(herdr agent list 2>/dev/null || true)"
   if ! printf '%s' "$out" | jq -e '(.result.agents // .agents) | type == "array"' >/dev/null 2>&1; then
@@ -2175,9 +2178,23 @@ boss_wakeup_check() {
 
   if [ -n "$workspace_id" ]; then
     reg="$(boss_registry_file_for "$workspace_id")"
+    if [ ! -f "$reg" ] && [ -n "$dispatcher" ]; then
+      for candidate in "$BOSS_BOSSES_DIR"/*.json; do
+        [ -f "$candidate" ] || continue
+        if [ "$(jq -r '.agent // empty' "$candidate" 2>/dev/null || true)" = "$dispatcher" ] \
+           || [ "$(jq -r '.pane_id // empty' "$candidate" 2>/dev/null || true)" = "$dispatcher" ]; then
+          reg="$candidate"
+          break
+        fi
+      done
+    fi
     if [ -f "$reg" ]; then
       reg_agent="$(jq -r '.agent // empty' "$reg" 2>/dev/null || true)"
       reg_pane="$(jq -r '.pane_id // empty' "$reg" 2>/dev/null || true)"
+    fi
+    if [ -z "$reg_pane" ] && [ -n "$recorded_pane" ]; then
+      reg_pane="$recorded_pane"
+      [ -n "$reg_agent" ] || reg_agent="$dispatcher"
     fi
     # Prefer the pane behind the registry entry: a nameless Explorer still
     # sits on the pane and can be reached there even when its Herdr name is

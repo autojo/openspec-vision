@@ -548,7 +548,7 @@ cmd_doctor() {
 
   # Each open apply needs a dispatcher that a wake may safely use.
   local wake_warn="" wake_nameless="" wake_f wake_ch wake_plan wake_reason wake_boss wake_pane wake_real
-  local wake_ws wake_nameless_pane wake_reg wake_reg_pane
+  local wake_ws wake_nameless_pane wake_reg wake_reg_pane wake_wf
   if [ -d "$BOSS_APPLIES_DIR" ]; then
     for wake_f in "$BOSS_APPLIES_DIR"/*.json; do
       [ -f "$wake_f" ] || continue
@@ -557,7 +557,7 @@ cmd_doctor() {
       wake_ch="$(jq -r '.change // empty' "$wake_f" 2>/dev/null || true)"
       wake_boss="$(jq -r '.boss // empty' "$wake_f" 2>/dev/null || true)"
       wake_pane="$(jq -r '.boss_pane // empty' "$wake_f" 2>/dev/null || true)"
-      wake_ws="$(jq -r '.workspace_id // empty' "$wake_f" 2>/dev/null || true)"
+      wake_ws="$(jq -r '.boss_workspace // .workspace_id // empty' "$wake_f" 2>/dev/null || true)"
       if [ -z "$wake_boss" ] && [ -z "$wake_pane" ]; then
         wake_warn="$wake_warn $wake_ch:no dispatcher recorded"
         continue
@@ -568,9 +568,20 @@ cmd_doctor() {
         [ -z "$wake_real" ] && wake_nameless_pane="$wake_pane"
       fi
       # Legacy state without a recorded boss_pane: fall back to the pane
-      # behind the workspace registry entry before calling the target dead.
+      # behind the boss-workspace registry entry before calling the target
+      # dead. A worktree apply's own .workspace_id is the worktree workspace,
+      # so prefer .boss_workspace above.
       if [ -z "$wake_nameless_pane" ] && [ -n "$wake_ws" ]; then
         wake_reg="$(boss_registry_file_for "$wake_ws")"
+        if [ ! -f "$wake_reg" ] && [ -n "$wake_boss" ]; then
+          for wake_wf in "$BOSS_BOSSES_DIR"/*.json; do
+            [ -f "$wake_wf" ] || continue
+            if [ "$(jq -r '.agent // empty' "$wake_wf" 2>/dev/null || true)" = "$wake_boss" ]; then
+              wake_reg="$wake_wf"
+              break
+            fi
+          done
+        fi
         if [ -f "$wake_reg" ]; then
           wake_reg_pane="$(jq -r '.pane_id // empty' "$wake_reg" 2>/dev/null || true)"
           if [ -n "$wake_reg_pane" ] && boss_agent_alive_pane "$reg_agents" "$wake_reg_pane"; then
