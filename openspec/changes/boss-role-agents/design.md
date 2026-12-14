@@ -75,9 +75,10 @@ tag `foo` with scope `bar` is `plan-foo--bar`, never untagged `plan-foo-bar`.
 Tags are validated as canonical and unique per role, so case and punctuation
 variants cannot merge two reviewers' sidecars or report files. Two agents of
 one role can therefore work on the same change concurrently; `/opsx-*` prompts
-and wake sidecars carry the tag. `--runner` without a profile uses the runner
-name as the tag. Existing untagged state keys stay readable; a start without a
-tag keeps the old names.
+and wake sidecars carry the tag. An explicit `--runner` always uses the runner
+name as its tag; that tag must be canonical and must not equal another
+configured agent tag for the role. Existing untagged state keys stay readable;
+a start without a tag keeps the old names.
 
 *Alternative rejected:* one review tab per change and overwriting the report;
 the operator asked for multiple reviewers, and the earlier Claude/DeepSeek pair
@@ -95,9 +96,13 @@ a parallel apply.
 `boss session --profile <name>` records the profile in the session environment
 (`BOSS_PROFILE`) for the tab it starts; ordinary commands accept `--profile` or
 the environment. `boss status` shows the active profile and resolved role
-agents. The aggregate `boss status --json` is a top-level object with the role
+agents by name, tag and runner in text and JSON. The aggregate
+`boss status --json` is a top-level object with the role
 status (`profile`, `agents`, `roles`, ...) and an `applies` array, so the
-profile and resolved agents are reported even when no apply exists. A profile
+profile and resolved agents are reported even when no apply exists. During
+finish/park each reviewer sidecar is handled independently: a closed or dead
+tab drops its own sidecar while only an unclosed tab keeps its ownership
+record. A profile
 name that is not defined, or a malformed config, fails with a clear error
 before any claim, journal write, state write or early return on dispatch,
 retrigger, resume and mission next. Retrigger and resume keep the recorded

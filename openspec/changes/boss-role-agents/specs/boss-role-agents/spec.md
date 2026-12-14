@@ -40,6 +40,12 @@ be canonical and unique within the role.
 - **WHEN** an OpenCode review requests an agent other than `boss-review`
 - **THEN** the start is refused with `review_agent_invalid`
 
+#### Scenario: Explicit runner tag validation
+
+- **WHEN** an explicit `--runner` names a non-canonical tag or a tag already
+  used by a configured agent of that role
+- **THEN** plan or review start fails before creating a tab or sidecar
+
 ### Requirement: A session selects a profile without editing boss.toml
 
 `[profiles.<name>]` SHALL map roles to named agents. A session SHALL select a
@@ -60,6 +66,11 @@ any claim, journal or state write.
 - **WHEN** a profile is active and `--runner` names another runner
 - **THEN** the explicit runner is used for that command
 
+#### Scenario: Mission profile flag scope
+
+- **WHEN** `--profile` is passed to a `boss mission` action other than `next`
+- **THEN** the command fails with a usage error naming `boss mission next`
+
 #### Scenario: Explicit profile wins over the environment
 
 - **WHEN** `--profile` and `BOSS_PROFILE` name different profiles
@@ -69,6 +80,8 @@ any claim, journal or state write.
 
 - **WHEN** `boss status --json` runs in a profiled session
 - **THEN** it reports the profile and the resolved agent for each role
+- **WHEN** text `boss status` runs in a profiled session
+- **THEN** it prints each resolved agent name, tag when distinct, and runner
 
 #### Scenario: Status with no applies
 
@@ -121,6 +134,13 @@ change do not overwrite each other.
 
 - **WHEN** `review.claude` and `review.deepseek` both review the same change
 - **THEN** each has its own tab, sidecar, wake and report files
+
+#### Scenario: Partial review-tab close failure
+
+- **WHEN** finish or park closes two reviewer tabs and one close fails while
+  its tab still exists
+- **THEN** the closed tab's sidecar is removed and only the unclosed tab keeps
+  its sidecar; a verifiably dead tab also drops its sidecar
 
 #### Scenario: Untagged compatibility
 

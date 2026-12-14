@@ -30,12 +30,17 @@
   keeps tagged identities distinct from untagged ones, and canonical unique
   tags prevent punctuation/case collisions. Several planners on one scope and
   several reviewers on one change keep separate tabs, sidecars, wakes and
-  report files; finish/park close every reviewer sidecar for the change. An
-  explicit `--runner` uses the runner name as its tag.
+  report files; finish/park handle each reviewer sidecar independently, closing
+  or dropping dead records and keeping only an unclosed tab. An explicit
+  `--runner` uses the runner name as its tag; that tag must be canonical and
+  must not collide with a configured agent tag for the role. Text status names
+  the resolved agent and tag with its runner.
 - `--profile` on `boss dispatch`, `plan start`, `review start`, `mission next`,
   `retrigger`, `resume` and `status`, plus `boss session --profile`.
 - README and the shared vision/boss run procedure document named agents,
-  profiles, the self-contained DeepSeek-only example and multiple reviewers.
+  profiles, the self-contained DeepSeek-only example (its ACP apply runner
+  pins DeepSeek) and multiple reviewers. Mission actions other than `next`
+  reject `--profile`.
 
 ### Compatibility
 

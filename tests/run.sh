@@ -389,6 +389,9 @@ case "${1:-} ${2:-}" in
     case " ${HERDR_DEAD_TABS:-} " in
       *" $id "*) exit 1 ;;
     esac
+    case " ${HERDR_CLOSE_FAIL_TABS:-} " in
+      *" $id "*) exit 1 ;;
+    esac
     printf '%s\n' '{"result":{}}'
     ;;
   "worktree create"|"worktree open"|"worktree list"|"worktree remove")
@@ -501,9 +504,9 @@ if MODE_FILE:
     except OSError:
         pass
 SESSION = "sess-fake"
-MODELS = ["model-a", "model-b"]
+MODELS = [m.strip() for m in os.environ.get("FAKE_ACP_MODELS", "model-a,model-b").split(",") if m.strip()]
 MODES = ["auto", "approve", "smart_approve", "chat"]
-EFFORTS = ["low", "medium", "high", "xhigh"]
+EFFORTS = [e.strip() for e in os.environ.get("FAKE_ACP_EFFORTS", "low,medium,high,xhigh").split(",") if e.strip()]
 
 
 def out(obj):
@@ -1481,7 +1484,7 @@ make_project "$P"
 make_change "$P" parked $'- [ ] 2.1 [Nutzer] Konto verknüpfen. Prüfen: Konto ist verknüpft.\n- [ ] 2.2 [human] Kaufen. Prüfen: Beleg liegt vor.'
 make_mission "$P" v1 "- parked"
 run_boss park parked --project "$P" >/dev/null
-out="$(env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$STATE" HERDR_ENV=1 HERDR_PANE_ID=p-boss HERDR_WORKSPACE_ID=ws-1 HERDR_SOCKET_PATH="$SOCKET" bash "$ROOT/runtime/bin/boss" mission next v1 --project "$P" 2>/dev/null)"
+out="$(env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$STATE" BOSS_PROFILE="${BOSS_TEST_PROFILE-}" HERDR_ENV=1 HERDR_PANE_ID=p-boss HERDR_WORKSPACE_ID=ws-1 HERDR_SOCKET_PATH="$SOCKET" bash "$ROOT/runtime/bin/boss" mission next v1 --project "$P" 2>/dev/null)"
 check_eq "handoff: status" "waiting_human" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "handoff: change" "parked" "$(printf '%s' "$out" | jq -r '.handoff[0].change')"
 check_eq "handoff: tasks" "2" "$(printf '%s' "$out" | jq -r '.handoff[0].tasks | length')"
@@ -1517,7 +1520,7 @@ make_project "$P"
 make_change "$P" quiet $'- [ ] 1.1 [Nutzer] Konto verknüpfen.'
 run_boss park quiet --project "$P" >/dev/null
 state_file="$STATE/applies/$(run_lib sha1_hex "$P")-quiet.json"
-if "$BIN/deadline" 3 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$STATE" bash "$ROOT/runtime/bin/boss-waiter" "$state_file" >/dev/null 2>&1; then
+if "$BIN/deadline" 3 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$STATE" BOSS_PROFILE="${BOSS_TEST_PROFILE-}" bash "$ROOT/runtime/bin/boss-waiter" "$state_file" >/dev/null 2>&1; then
   ok
 else
   bad "waiter: parked change did not exit quietly"
@@ -6178,6 +6181,7 @@ cat >"$TMP/.claude/projects/x/s1.jsonl" <<'EOF'
 {"type":"assistant","message":{"model":"claude-opus-4-1","usage":{"input_tokens":4,"output_tokens":2}}}
 EOF
 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$WSTATE" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-apply HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES="p-apply p-boss" \
   HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
   BOSS_WAITER_SETTLE_GRACE_MS=0 BOSS_MODEL_CONFIRM_TIMEOUT_S=2 \
@@ -6196,6 +6200,7 @@ jq -n --arg p "$WP" '{change:"native-mismatch",project:$p,agent:"apply-native-mi
     confirmed:null,seen:[],cost_usd:null,tokens:null,billing:"quota",provider:"anthropic"}}' >"$WSF2"
 SKLOG="$TMP/model-send-keys.log"; : >"$SKLOG"
 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$WSTATE" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-apply HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES="p-apply p-boss" \
   HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
   HERDR_SEND_KEYS_LOG="$SKLOG" \
@@ -6230,6 +6235,7 @@ done
 CHP="$TMP/model-charter"; make_project "$CHP"; mkdir -p "$CHP/openspec/missions"
 run_mission_lib() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$STATE" \
+    BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     bash -c '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-mission.sh"; shift; "$@"' \
     _ "$ROOT" "$@"
 }
@@ -7018,34 +7024,59 @@ check_contains "finish review tab: apply tab closed" "t-apply-fin" "$(cat "$FCLO
 check_contains "finish review tab: review tab closed" "tab-rev-fin" "$(cat "$FCLOSE")"
 check_not_contains "finish review tab: other project stays open" "tab-rev-other" "$(cat "$FCLOSE")"
 
-# 10.4: cleanup closes only the tab recorded for this project/change.
+# 10.4: cleanup closes only the tab recorded for this project/change and
+# handles every reviewer sidecar independently.
 CLEAN_STATE="$STATE/reviews"; mkdir -p "$CLEAN_STATE"
-CLEAN_SIDE="$CLEAN_STATE/$(run_lib sha1_hex "$P_ROLE")-cleanup-slug.json"
-jq -n --arg p "$P_ROLE" '{change:"cleanup-slug",project:$p,workspace_id:"ws-a",pane_id:"p-a",tab_id:"tab-a",agent:"review-cleanup-slug"}' >"$CLEAN_SIDE"
+CLEAN_HASH="$(run_lib sha1_hex "$P_ROLE")"
+CLEAN_SIDE="$CLEAN_STATE/$CLEAN_HASH-cleanup-slug.json"
+make_cleanup_sidecar() {
+  jq -n --arg p "$P_ROLE" --arg tab "${1:-tab-a}" --arg agent "${2:-review-cleanup-slug}" \
+    '{change:"cleanup-slug",project:$p,workspace_id:"ws-a",pane_id:"p-a",tab_id:$tab,agent:$agent}' \
+    >"$CLEAN_SIDE"
+}
+make_cleanup_sidecar
 CLOSE_DIRECT="$TMP/review-direct-close.log"; : >"$CLOSE_DIRECT"
 closed="$(HERDR_PANE_ID='' HERDR_TAB_CLOSE_LOG="$CLOSE_DIRECT" run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_eq "review cleanup: recorded tab" "tab-a" "$closed"
 check_contains "review cleanup: recorded close logged" "tab-a" "$(cat "$CLOSE_DIRECT")"
+check_eq "review cleanup: closed sidecar removed" "0" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
 # A same-label tab from a nested checkout is not recorded and stays open.
+make_cleanup_sidecar
 NESTED_TABS="[{\"tab_id\":\"tab-a\",\"label\":\"review-cleanup-slug\",\"workspace_id\":\"ws-a\"},{\"tab_id\":\"tab-nested\",\"label\":\"review-cleanup-slug\",\"workspace_id\":\"ws-a\"}]"
 CLOSE_NESTED="$TMP/review-nested-close.log"; : >"$CLOSE_NESTED"
 closed="$(HERDR_PANE_ID='' HERDR_TABS_JSON="$NESTED_TABS" HERDR_TAB_CLOSE_LOG="$CLOSE_NESTED" \
   run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_not_contains "review cleanup: nested checkout untouched" "tab-nested" "$(cat "$CLOSE_NESTED")"
 # The whole caller tab is excluded, even when the caller is in a later pane.
+make_cleanup_sidecar
 CALLER_PANES="[{\"pane_id\":\"p-boss\",\"tab_id\":\"tab-other\",\"workspace_id\":\"ws-a\"},{\"pane_id\":\"p-other\",\"tab_id\":\"tab-a\",\"workspace_id\":\"ws-a\"}]"
 CLOSE_CALLER="$TMP/review-caller-close.log"; : >"$CLOSE_CALLER"
 closed="$(BOSS_CALLER_PANE=p-other HERDR_PANE_ID=p-boss HERDR_PANES_JSON="$CALLER_PANES" HERDR_TAB_CLOSE_LOG="$CLOSE_CALLER" \
   run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
 check_eq "review cleanup: caller tab excluded" "" "$closed"
 check_eq "review cleanup: caller tab not closed" "" "$(cat "$CLOSE_CALLER")"
-# A failed close is not reported and the caller keeps the sidecar.
-DEAD_CLOSE="$TMP/review-dead-close.log"; : >"$DEAD_CLOSE"
-closed="$(HERDR_PANE_ID='' HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
-  run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)"
+check_eq "review cleanup: caller tab sidecar cleared" "0" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
+# A failed close of a tab that still exists is not reported and keeps its sidecar.
+make_cleanup_sidecar
+FAIL_CLOSE="$TMP/review-fail-close.log"; : >"$FAIL_CLOSE"
+EXIST_TAB='[{"tab_id":"tab-a","label":"review-cleanup-slug","workspace_id":"ws-a"}]'
+rc=0
+closed="$(HERDR_PANE_ID='' HERDR_TABS_JSON="$EXIST_TAB" HERDR_CLOSE_FAIL_TABS=tab-a \
+  HERDR_TAB_CLOSE_LOG="$FAIL_CLOSE" run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)" || rc=$?
+check_eq "review cleanup: failed close rc" "1" "$rc"
 check_eq "review cleanup: failed close not reported" "" "$closed"
 check_eq "review cleanup: failed close keeps sidecar" "1" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
+# A tab that is verifiably gone is permanent tab-gone: its dead sidecar drops.
+make_cleanup_sidecar
+DEAD_CLOSE="$TMP/review-dead-close.log"; : >"$DEAD_CLOSE"
+rc=0
+closed="$(HERDR_PANE_ID='' HERDR_TABS_JSON='[]' HERDR_DEAD_TABS=tab-a HERDR_TAB_CLOSE_LOG="$DEAD_CLOSE" \
+  run_lib herdr_close_review_tab "$P_ROLE" cleanup-slug)" || rc=$?
+check_eq "review cleanup: dead tab rc" "0" "$rc"
+check_eq "review cleanup: dead tab not reported" "" "$closed"
+check_eq "review cleanup: dead tab sidecar removed" "0" "$([ -f "$CLEAN_SIDE" ] && printf 1 || printf 0)"
 # A failed pane listing is not an empty list: no close, keep the record.
+make_cleanup_sidecar
 FAIL_RCLOSE="$TMP/review-failed-list-close.log"; : >"$FAIL_RCLOSE"
 rc=0
 closed="$(HERDR_PANE_LIST_FAIL=1 BOSS_CALLER_PANE=p-caller HERDR_TAB_CLOSE_LOG="$FAIL_RCLOSE" \
@@ -7173,7 +7204,8 @@ WKWT="$(jq -r '.worktree // empty' "$WKSTATE" 2>/dev/null || true)"
 check_eq "keep ambiguous: worktree kept" "1" "$([ -n "$WKWT" ] && [ -d "$WKWT" ] && printf 1 || printf 0)"
 check_eq "keep ambiguous: branch kept" "1" \
   "$([ -n "$WKWT" ] && [ -n "$(git -C "$P_WK" branch --list 'boss/keep-wt' 2>/dev/null)" ] && printf 1 || printf 0)"
-# A failed close keeps the ownership record for a later retry.
+# A failed close of a tab that still exists keeps the ownership record for a
+# later retry.
 FINST2="$TMP/finish-review-state2"; mkdir -p "$FINST2/applies"
 jq -n --arg p "$P_ROLE" '{change:"finish-review2",project:$p,workspace_id:"ws-1",
   agent:"apply-finish-review2",pane_id:"p-gone2",tab_id:"t-apply-fin2",
@@ -7182,8 +7214,9 @@ jq -n --arg p "$P_ROLE" '{change:"finish-review2",project:$p,workspace_id:"ws-1"
 FINSIDE="$FINST2/reviews/$(run_lib sha1_hex "$P_ROLE")-finish-review2.json"
 mkdir -p "$(dirname "$FINSIDE")"
 jq -n --arg p "$P_ROLE" '{change:"finish-review2",project:$p,agent:"review-finish-review2",pane_id:"p-rev-fin2",tab_id:"tab-rev-fin2",workspace_id:"ws-1",runner:"review-gpt"}' >"$FINSIDE"
+FIN2_TABS='[{"tab_id":"tab-rev-fin2","label":"review-finish-review2","workspace_id":"ws-1"}]'
 : >"$FCLOSE"
-out="$(HERDR_AGENTS_JSON='[{"name":"review-finish-review2","pane_id":"p-rev-fin2","tab_id":"tab-rev-fin2","workspace_id":"ws-1","cwd":"'"$P_ROLE"'"}]' HERDR_DEAD_TABS=tab-rev-fin2 HERDR_TAB_CLOSE_LOG="$FCLOSE" \
+out="$(HERDR_AGENTS_JSON='[{"name":"review-finish-review2","pane_id":"p-rev-fin2","tab_id":"tab-rev-fin2","workspace_id":"ws-1","cwd":"'"$P_ROLE"'"}]' HERDR_TABS_JSON="$FIN2_TABS" HERDR_CLOSE_FAIL_TABS=tab-rev-fin2 HERDR_TAB_CLOSE_LOG="$FCLOSE" \
   run_boss_state "$FINST2" finish finish-review2 --project "$P_ROLE")"
 check_eq "finish review tab: failed close keeps sidecar" "1" "$([ -f "$FINSIDE" ] && printf 1 || printf 0)"
 # review_locate honors an explicit --project even for a single state.
@@ -7220,11 +7253,11 @@ check_eq "job start: no running job" "failed" "$(jq -r '.phase' "$JSF")"
 # Two concurrent state writers leave a valid, counted document.
 JCONC="$JSTATE/jobs/concurrent.json"; mkdir -p "$(dirname "$JCONC")"
 jq -n '{n:0}' >"$JCONC"
-( BOSS_STATE_DIR="$JSTATE" BOSS_CONFIG="$JCONF" bash -c \
+( BOSS_STATE_DIR="$JSTATE" BOSS_CONFIG="$JCONF" BOSS_PROFILE="${BOSS_TEST_PROFILE-}" bash -c \
   '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-jobs.sh"; job_state_update "$2" ".n += 1"' \
   _ "$ROOT" "$JCONC" ) &
 JOB_P1=$!
-( BOSS_STATE_DIR="$JSTATE" BOSS_CONFIG="$JCONF" bash -c \
+( BOSS_STATE_DIR="$JSTATE" BOSS_CONFIG="$JCONF" BOSS_PROFILE="${BOSS_TEST_PROFILE-}" bash -c \
   '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-jobs.sh"; job_state_update "$2" ".n += 1"' \
   _ "$ROOT" "$JCONC" ) &
 JOB_P2=$!
@@ -7633,20 +7666,33 @@ check_eq "untagged review: old report md" "reviews/${PRSHA}-independent.md" "$(p
 check_eq "untagged review: old sidecar path" "$PRUN/reviews/$(run_lib sha1_hex "$P_PROF")-plain-review.json" "$(printf '%s' "$out" | jq -r '.sidecar')"
 check_eq "untagged review: old sidecar exists" "1" "$([ -f "$(printf '%s' "$out" | jq -r '.sidecar')" ] && printf 1 || printf 0)"
 check_contains "untagged review: prompt names old file" "reviews/${PRSHA}-independent.md" "$(cat "$RUPROMPT")"
-# Cleanup closes every tagged and untagged reviewer sidecar for the change.
+# Cleanup handles each tagged and untagged reviewer sidecar independently; a
+# partial close failure removes only the closed sidecar and keeps the unclosed
+# one, and a retry finishes the remaining one.
 CLOSE_ALL="$TMP/prof-close-all.log"; : >"$CLOSE_ALL"
 CLOSE_ST="$TMP/prof-close-state"; mkdir -p "$CLOSE_ST/reviews"
+MR_HASH="$(run_lib sha1_hex "$P_PROF")"
+MR_UNTAGGED="$CLOSE_ST/reviews/$MR_HASH-multi-review.json"
+MR_TAGGED="$CLOSE_ST/reviews/$MR_HASH-multi-review--deepseek.json"
 jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r1",agent:"review-multi-review"}' \
-  >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review.json"
-jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r2",agent:"review-deepseek-multi-review",tag:"deepseek"}' \
-  >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review--deepseek.json"
-HERDR_PANE_ID='' HERDR_TAB_CLOSE_LOG="$CLOSE_ALL" BOSS_CONFIG="$PCONF" \
-  run_lib_state "$CLOSE_ST" herdr_close_review_tab "$P_PROF" multi-review >/dev/null
-check_contains "review cleanup: tagged tab closed" "tab-r2" "$(cat "$CLOSE_ALL")"
-check_contains "review cleanup: untagged tab closed" "tab-r1" "$(cat "$CLOSE_ALL")"
-HERDR_PANE_ID='' BOSS_CONFIG="$PCONF" \
-  run_lib_state "$CLOSE_ST" review_state_remove "$P_PROF" multi-review >/dev/null
-check_eq "review cleanup: all sidecars removed" "0" "$(find "$CLOSE_ST/reviews" -name '*.json' | wc -l | tr -d ' ')"
+  >"$MR_UNTAGGED"
+jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r2",agent:"review-deepseek--multi-review",tag:"deepseek"}' \
+  >"$MR_TAGGED"
+MR_TABS='[{"tab_id":"tab-r1","label":"review-multi-review","workspace_id":"ws-1"},{"tab_id":"tab-r2","label":"review-deepseek--multi-review","workspace_id":"ws-1"}]'
+rc=0
+closed="$(HERDR_PANE_ID='' HERDR_TABS_JSON="$MR_TABS" HERDR_CLOSE_FAIL_TABS=tab-r2 \
+  HERDR_TAB_CLOSE_LOG="$CLOSE_ALL" BOSS_CONFIG="$PCONF" \
+  run_lib_state "$CLOSE_ST" herdr_close_review_tab "$P_PROF" multi-review 2>/dev/null)" || rc=$?
+check_eq "5.2 partial close: rc" "1" "$rc"
+check_eq "5.2 partial close: only closed tab reported" "tab-r1" "$closed"
+check_contains "5.2 partial close: closed tab attempted" "tab-r1" "$(cat "$CLOSE_ALL")"
+check_eq "5.2 partial close: closed sidecar removed" "0" "$([ -f "$MR_UNTAGGED" ] && printf 1 || printf 0)"
+check_eq "5.2 partial close: unclosed sidecar kept" "1" "$([ -f "$MR_TAGGED" ] && printf 1 || printf 0)"
+CLOSE_RETRY="$TMP/prof-close-retry.log"; : >"$CLOSE_RETRY"
+closed="$(HERDR_PANE_ID='' HERDR_TABS_JSON="$MR_TABS" HERDR_TAB_CLOSE_LOG="$CLOSE_RETRY" BOSS_CONFIG="$PCONF" \
+  run_lib_state "$CLOSE_ST" herdr_close_review_tab "$P_PROF" multi-review 2>/dev/null)"
+check_eq "5.2 partial close retry: remaining tab closed" "tab-r2" "$closed"
+check_eq "5.2 partial close retry: all sidecars removed" "0" "$(find "$CLOSE_ST/reviews" -name '*.json' | wc -l | tr -d ' ')"
 
 # Documentation: README and both skills describe named agents, profiles and the
 # self-contained DeepSeek-only example; the published TOML blocks pass
@@ -8053,7 +8099,7 @@ P45_TEXT="$(BOSS_CONFIG="$PCONF" run_boss_state "$P45_EMPTY" status --project "$
   --profile deepseek 2>/dev/null)"
 check_contains "4.5 empty text profile" "profile: deepseek" "$P45_TEXT"
 check_contains "4.5 empty text resolved agents" \
-  "resolved agents: plan=plan-gpt apply=apply-deepseek review=review-gpt" "$P45_TEXT"
+  "resolved agents: plan=deepseek(plan-gpt) apply=deepseek(apply-deepseek) review=deepseek(review-gpt)" "$P45_TEXT"
 
 # 4.6 BOSS_PROFILE resolution, explicit-over-env precedence, unknown profiles,
 # helper isolation and retrigger/resume/mission next coverage.
@@ -8130,6 +8176,153 @@ out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=deepseek \
   run_boss_state "$R46_RES" resume p46-res --project "$P_R46")"
 check_eq "4.6 resume env profile accepted" "resumed" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "4.6 resume env profile started false" "false" "$(printf '%s' "$out" | jq -r '.started')"
+
+# 5.1 The published DeepSeek-only example uses an ACP apply runner that pins
+# the model; dispatch it through the real path with the test ACP stub.
+DOC_APPLY="$TMP/profile-doc-README.toml"
+DOC_DISPATCH="$TMP/profile-doc-dispatch.toml"
+sed -e 's/^command = "opencode"$/command = "fake-opencode"/' "$DOC_APPLY" >"$DOC_DISPATCH"
+P51="$TMP/project-51"
+make_git_project "$P51"
+make_change "$P51" p51-doc '- [ ] 1.1 Code.'
+plan_commit "$P51" p51-doc >/dev/null
+P51_ST="$TMP/p51-doc-state"; mkdir -p "$P51_ST"
+out="$(FAKE_ACP_MODE=allow FAKE_ACP_MODELS="model-a,model-b,deepseek/deepseek-flash" \
+  FAKE_ACP_EFFORTS="low,medium,high,xhigh,max" HERDR_AGENTS_JSON="$ACP_AGENTS" \
+  BOSS_CONFIG="$DOC_DISPATCH" \
+  run_boss_state "$P51_ST" dispatch p51-doc --project "$P51" --profile deepseek)"
+check_eq "5.1 doc apply runner" "deepseek-apply" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "5.1 doc apply transport" "acp" "$(printf '%s' "$out" | jq -r '.transport')"
+P51_MODEL_STATUS="$(printf '%s' "$out" | jq -r '.model.status // "null"')"
+check_eq "5.1 doc apply model not unpinned" "1" \
+  "$([ "$P51_MODEL_STATUS" != "unpinned" ] && [ "$P51_MODEL_STATUS" != "null" ] && printf 1 || printf 0)"
+check_eq "5.1 doc apply model declared" "deepseek/deepseek-flash" \
+  "$(printf '%s' "$out" | jq -r '.model.declared')"
+P51_LIST="$(BOSS_CONFIG="$DOC_DISPATCH" HERDR_AGENTS_JSON="$ACP_AGENTS" \
+  run_boss_state "$P51_ST" model list --project "$P51" --json)"
+check_eq "5.1 doc apply runner pinned" "true" \
+  "$(printf '%s' "$P51_LIST" | jq -r '.runners[] | select(.runner=="deepseek-apply") | .pinned')"
+P51_SF="$(acp_state "$P51_ST" "$P51" p51-doc)"
+acp_wait_stop "$P51_SF" || bad "5.1 doc apply did not settle"
+BOSS_CONFIG="$DOC_DISPATCH" HERDR_AGENTS_JSON="$ACP_AGENTS" \
+  run_boss_state "$P51_ST" finish p51-doc --project "$P51" >/dev/null 2>&1 || true
+kill_acp_supervisor "$P51_SF" 2>/dev/null || true
+
+# 5.2 Finish handles a partial review-tab close failure per sidecar: the closed
+# tab's sidecar is removed and only the unclosed tab keeps its ownership record.
+P52="$TMP/project-52"
+make_git_project "$P52"
+make_change "$P52" p52-review '- [ ] 1.1 Code.'
+plan_commit "$P52" p52-review >/dev/null
+F52="$TMP/finish-52-state"; mkdir -p "$F52/applies" "$F52/reviews"
+F52_HASH="$(run_lib sha1_hex "$P52")"
+jq -n --arg p "$P52" '{change:"p52-review",project:$p,workspace_id:"ws-1",
+  agent:"apply-p52-review",pane_id:null,tab_id:"tab-apply-52",waiter_pid:null,
+  commit_policy:"explorer",merge_state:"none",merged:false,merge_test:"not_run"}' \
+  >"$F52/applies/$F52_HASH-p52-review.json"
+F52_UNTAGGED="$F52/reviews/$F52_HASH-p52-review.json"
+F52_TAGGED="$F52/reviews/$F52_HASH-p52-review--deepseek.json"
+jq -n --arg p "$P52" '{change:"p52-review",project:$p,workspace_id:"ws-1",
+  pane_id:"p-r52-1",tab_id:"tab-r52-1",agent:"review-p52-review"}' >"$F52_UNTAGGED"
+jq -n --arg p "$P52" '{change:"p52-review",project:$p,workspace_id:"ws-1",
+  pane_id:"p-r52-2",tab_id:"tab-r52-2",agent:"review-deepseek--p52-review",tag:"deepseek"}' \
+  >"$F52_TAGGED"
+F52_TABS='[{"tab_id":"tab-r52-1","label":"review-p52-review","workspace_id":"ws-1"},{"tab_id":"tab-r52-2","label":"review-deepseek--p52-review","workspace_id":"ws-1"}]'
+F52_CLOSE="$TMP/finish-52-close.log"; : >"$F52_CLOSE"
+: >"$TMP/boss.log"
+out="$(BOSS_CONFIG="$CONFIG" HERDR_TABS_JSON="$F52_TABS" HERDR_CLOSE_FAIL_TABS=tab-r52-2 \
+  HERDR_TAB_CLOSE_LOG="$F52_CLOSE" \
+  run_boss_state "$F52" finish p52-review --project "$P52")"
+check_eq "5.2 finish partial: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "5.2 finish partial: closed sidecar removed" "0" \
+  "$([ -f "$F52_UNTAGGED" ] && printf 1 || printf 0)"
+check_eq "5.2 finish partial: unclosed sidecar kept" "1" \
+  "$([ -f "$F52_TAGGED" ] && printf 1 || printf 0)"
+check_contains "5.2 finish partial: warning logged" \
+  "keeping the unclosed ownership record" "$(cat "$TMP/boss.log")"
+
+# 5.3 Stale documentation paragraphs match the profile order, tags and
+# multiple-reviewer identities.
+check_contains "5.3 README mission profiles" \
+  "selected profile's" "$readme_prof"
+check_contains "5.3 README mission apply fallback" \
+  "then \`[roles.apply]\`, then the global \`default\`" "$readme_prof"
+check_not_contains "5.3 README no old mission fallback" \
+  "apply uses \`[roles.apply]\`, then the global \`default\`" "$readme_prof"
+check_contains "5.3 README explicit runner tag" \
+  "explicit \`--runner\` uses the runner name as its tag" "$readme_prof"
+check_not_contains "5.3 README no old explicit tag" \
+  "without a profile uses the runner name" "$readme_prof"
+check_contains "5.3 README multiple reviewers" \
+  "Several reviewers can review" "$readme_prof"
+check_contains "5.3 README tagged review files" \
+  "reviews/<sha>-independent-<tag>.json" "$readme_prof"
+DESIGN53="$(cat "$ROOT/openspec/changes/boss-role-agents/design.md")"
+check_contains "5.3 design explicit runner tag" \
+  "explicit \`--runner\` always uses the runner" "$DESIGN53"
+check_not_contains "5.3 design no old explicit tag" \
+  "without a profile uses the runner name" "$DESIGN53"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "5.3 skill ($name): named reviewer tag" \
+    "tagged \`review-<tag>--<change>\`" "$doc"
+  check_contains "5.3 skill ($name): multiple reviewers side by side" \
+    "reviewers may review the same change side by side" "$doc"
+done
+BOSSDOC53="$(cat "$ROOT/boss/SKILL.md")"
+check_contains "5.3 boss skill: new tab resolution order" \
+  "change/mission \`runner:\` bullet (apply only), profile agent, \`[roles]\`, then" "$BOSSDOC53"
+check_not_contains "5.3 boss skill: no old tab resolution order" \
+  "with the order explicit \`--runner\`, role default, global \`default\`" "$BOSSDOC53"
+
+# 5.4 --profile is rejected on non-next mission actions with a usage error.
+mkdir -p "$TMP/p54-state"
+for action in "status m41-next" "add m41-next p41-done" "start m41-next"; do
+  err="$(BOSS_CONFIG="$PCONF" run_boss_fail_state "$TMP/p54-state" \
+    mission $action --project "$P_R41" --profile nope 2>&1)"
+  check_contains "5.4 mission $action rejects --profile" \
+    "--profile applies only to 'boss mission next'" "$err"
+done
+
+# 5.5 Text status prints resolved name/tag and runner, not only the runner.
+P55_TEXT="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status prof-status \
+  --project "$P_PROF" --profile claude 2>/dev/null)"
+check_contains "5.5 text status plan name tag runner" \
+  "plan=claude[opus](plan-claude)" "$P55_TEXT"
+check_contains "5.5 text status apply name runner" \
+  "apply=native(opencode)" "$P55_TEXT"
+check_contains "5.5 text status review name runner" \
+  "review=claude(review-claude)" "$P55_TEXT"
+
+# 5.6 Explicit --runner tags are canonical and cannot collide with a role
+# agent tag.
+P56CONF="$TMP/p56-runner-tags.toml"
+{
+  cat "$PCONF"
+  cat <<'EOF'
+
+[runners."Plan.GPT"]
+kind = "opencode"
+args = []
+
+[runners.deepseek]
+kind = "opencode"
+args = []
+EOF
+} >"$P56CONF"
+P56_TAB="$TMP/p56-tab.log"; : >"$P56_TAB"; mkdir -p "$TMP/p56-state"
+err="$(BOSS_CONFIG="$P56CONF" HERDR_TAB_CREATE_LOG="$P56_TAB" \
+  run_boss_fail_state "$TMP/p56-state" plan start "runner tag" --project "$P_R41" \
+  --runner Plan.GPT --json 2>&1)"
+check_contains "5.6 noncanonical runner tag rejected" "invalid_runner_tag" "$err"
+check_eq "5.6 noncanonical runner tag no tab" "" "$(cat "$P56_TAB")"
+err="$(BOSS_CONFIG="$P56CONF" HERDR_TAB_CREATE_LOG="$P56_TAB" \
+  run_boss_fail_state "$TMP/p56-state" plan start "runner tag" --project "$P_R41" \
+  --runner deepseek --json 2>&1)"
+check_contains "5.6 explicit runner tag collision rejected" "duplicate_runner_tag" "$err"
+check_contains "5.6 explicit runner tag collision names agent" "deepseek" "$err"
+check_eq "5.6 explicit runner tag collision no tab" "" "$(cat "$P56_TAB")"
 
 
 # --------------------------------------------------------------- result ---

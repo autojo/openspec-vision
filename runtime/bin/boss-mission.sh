@@ -865,6 +865,9 @@ cmd_mission() {
   case "$slug" in
     */*|*..*) usage_error "invalid mission slug: $slug" ;;
   esac
+  if [ "$action" != "next" ] && [ -n "$profile_explicit" ]; then
+    usage_error "--profile applies only to 'boss mission next'"
+  fi
   if [ "$action" != "next" ] && { [ "$dry_run" -eq 1 ] || [ "$skip_reconcile" -eq 1 ] \
        || [ -n "$wt_flag" ] || [ -n "$no_wt_flag" ]; }; then
     usage_error "--dry-run, --skip-reconcile, --worktree and --no-worktree apply only to 'boss mission next'"

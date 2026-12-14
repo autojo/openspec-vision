@@ -364,6 +364,28 @@ role_resolution_json() {
   if [ -n "$explicit" ]; then
     runner_name="$explicit"
     tag="$explicit"
+    case "$role" in
+      plan|review)
+        # An explicit runner's name is its identity tag for the tab, sidecar
+        # and review report. It must be a canonical tag and must not collide
+        # with another configured agent tag for the same role.
+        local explicit_norm explicit_conflict
+        explicit_norm="$(normalize_name "$tag")"
+        if [ -z "$explicit_norm" ] || [ "$explicit_norm" != "$tag" ]; then
+          die_json "invalid_runner_tag" "explicit runner '$explicit' cannot be used as a $role tag; use lowercase letters, digits, underscore and hyphen without leading, trailing or repeated hyphens" \
+            "$(jq -nc --arg r "$role" --arg n "$explicit" '{role: $r, runner: $n}')"
+        fi
+        explicit_conflict="$(printf '%s' "$cfg" | jq -r --arg r "$role" --arg t "$tag" '
+          (.agents[$r] // {}) | to_entries[]
+          | select((.value | type) == "object")
+          | select((if ((.value.tag // "") == "") then .key else .value.tag end) == $t)
+          | .key' 2>/dev/null | paste -sd ', ' -)"
+        if [ -n "$explicit_conflict" ]; then
+          die_json "duplicate_runner_tag" "explicit runner tag '$tag' for $role is already used by agents.$role: $explicit_conflict" \
+            "$(jq -nc --arg r "$role" --arg t "$tag" --arg a "$explicit_conflict" '{role: $r, tag: $t, agents: $a}')"
+        fi
+        ;;
+    esac
   else
     if [ -n "$profile" ]; then
       profile_agent="$(printf '%s' "$cfg" | jq -r --arg p "$profile" --arg r "$role" \

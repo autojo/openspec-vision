@@ -161,14 +161,20 @@ asks before initializing anything.
 
 After the Explorer's own review passes and the change is committed, and before
 `boss finish` and any deploy to dev or production, the run takes one independent
-review on a model of another vendor: the `[roles.review]` runner, for example
+review on a model of another vendor: the `review` role (profile agent, then
+`[roles.review]`, then `default`), for example
 `openai/gpt-6.2-sol` against a DeepSeek apply. It runs in its own Herdr tab
 (`boss review start <change>`), reads the committed diff, the change artifacts,
-the tests and the project's `AGENTS.md`, and writes
-`reviews/<sha>-independent.md` beginning
-`# Independent review by <model> - not a verdict`; it never edits code and never
-commits. The Explorer commits the file on the apply branch before `boss finish`,
-so the worktree cleanup does not discard it.
+the tests and the project's `AGENTS.md`, and writes a report under `reviews/`
+beginning `# Independent review by <model> - not a verdict`; it never edits
+code and never commits. An untagged reviewer reuses `review-<change>` and
+writes `reviews/<sha>-independent.md`; a named reviewer keeps its own tagged
+`review-<tag>--<change>` tab, sidecar and wake and writes
+`reviews/<sha>-independent-<tag>.json` and `.md`. Several reviewers can review
+the same change side by side with different named agents and profiles; start
+each with its named agent and read each tagged report. The Explorer commits the file
+(and each tagged report) on the apply branch before `boss finish`, so the
+worktree cleanup does not discard it.
 
 A finding goes into the change's `tasks.md` and back to the same apply with
 `boss retrigger`, never to a fresh dispatch and never fixed by hand in the
@@ -274,9 +280,11 @@ A mission can start each change with a different runner. Add an optional
 ```
 
 The `runner:` bullet is an apply runner: `boss mission next` and manual
-`boss dispatch` use it; `boss plan start` and `boss review start` use
-`[roles.plan]`/`[roles.review]` and do not read it. Without an annotation the
-apply uses `[roles.apply]`, then the global `default`. The mission directory is
+`boss dispatch` use it; `boss plan start` and `boss review start` resolve
+through the selected profile agent then `[roles.plan]`/`[roles.review]`
+and do not read it. Without an annotation the apply resolves the selected
+profile's apply agent, then `[roles.apply]`, then the global `default` (with the
+same order for plan, review and boss). The mission directory is
 `[missions] dir` (default `openspec/missions`); if two missions declare
 different runners for the same change, dispatch fails with `runner_conflict`
 instead of picking one silently. An unknown runner name returns `unknown_runner`
@@ -370,10 +378,13 @@ variant = "max"
 agent = "boss-review"
 
 [runners.deepseek-apply]
-kind = "opencode"
+start = "acp"
+command = "opencode"
 model = "deepseek/deepseek-flash"
-variant = "max"
-agent = "boss-apply"
+effort = "max"
+mode = ""
+policy = "allow"
+isolate = false
 apply = "/opsx-apply {change}"
 
 [agents.plan.deepseek]
@@ -400,7 +411,9 @@ become `reviews/<sha>-independent-<tag>.json`/`.md`. The double-hyphen
 separator cannot occur in a normalized untagged name, so a tagged identity
 never collides with an untagged one; canonical unique tags keep case and
 punctuation variants and empty-normalizing tags out of the shared paths. An
-explicit `--runner` without a profile uses the runner name as its tag. A start
+explicit `--runner` uses the runner name as its tag (whether or not a profile
+is selected); that tag must also be canonical and must not equal another
+configured agent tag for the same role. A start
 without a tag keeps the old untagged names and report paths (`plan-<scope>`,
 `review-<change>`, `reviews/<sha>-independent.json`/`.md`), and existing
 untagged state stays readable.

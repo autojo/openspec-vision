@@ -470,7 +470,7 @@ finish_refuse_caller_workspace() {
 # be verified, so a removing finish can refuse before the workspace disappears.
 finish_close_apply_tabs() {
   local project="$1" state_file="$2" worktree="$3" change="$4" ws="$5" tab="$6" caller_tab="${7:-}"
-  local base_ws closed review_closed caller_pane
+  local base_ws closed review_closed review_rc=0 caller_pane
   caller_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
   if [ -z "$caller_tab" ] && [ -n "$caller_pane" ]; then
     log "warning: caller tab is unresolved for $change; no tabs were closed"
@@ -478,13 +478,14 @@ finish_close_apply_tabs() {
   fi
   base_ws="$(herdr_workspace_for_path "$project")"
   [ -n "$base_ws" ] || base_ws="$(jq -r '.boss_workspace // empty' "$state_file" 2>/dev/null || true)"
-  if review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")"; then
-    review_state_remove "$project" "$change"
-    if [ -n "$review_closed" ]; then
-      log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
-    fi
-  else
-    log "warning: could not close the review tab for $change; keeping its ownership record"
+  # Each reviewer sidecar is handled independently: closed or dead tabs have
+  # their record removed, while only an unclosed tab keeps its sidecar.
+  review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")" || review_rc=$?
+  if [ -n "$review_closed" ]; then
+    log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
+  fi
+  if [ "$review_rc" -ne 0 ]; then
+    log "warning: could not close every review tab for $change; keeping the unclosed ownership record(s)"
   fi
   if ! closed="$(herdr_close_apply_tabs "$worktree" "$change" "$ws" "$base_ws" "$tab" "$caller_tab")"; then
     log "warning: cannot verify the caller tab for $change; no apply tabs were closed"
@@ -869,14 +870,13 @@ cmd_finish() {
       log "finish: tab $tab_id already gone"
     fi
   fi
-  local review_closed
-  if review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")"; then
-    review_state_remove "$project" "$change"
-    if [ -n "$review_closed" ]; then
-      log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
-    fi
-  else
-    log "warning: could not close the review tab for $change; keeping its ownership record"
+  local review_closed review_rc=0
+  review_closed="$(herdr_close_review_tab "$project" "$change" "$caller_tab")" || review_rc=$?
+  if [ -n "$review_closed" ]; then
+    log "finish: closed review tab(s) $(printf '%s' "$review_closed" | paste -sd ', ' -) for $change"
+  fi
+  if [ "$review_rc" -ne 0 ]; then
+    log "warning: could not close every review tab for $change; keeping the unclosed ownership record(s)"
   fi
   kill_waiter "$waiter_pid"
 

@@ -713,14 +713,18 @@ herdr_caller_tab_id() {
 }
 
 # herdr_close_review_tab <project> <change> [<caller-tab>] -- close every review
-# tab recorded for this project/change, including tagged reviewers. The
-# ownership sidecars are the authority: an unrecorded same-label tab, a nested
-# checkout or another project's reviewer is never closed. The entire caller tab
-# is excluded, not just its first pane. A failed pane listing while a caller is
-# known is not treated as an empty list: it returns 1 and keeps the records.
+# tab recorded for this project/change, including tagged reviewers, and handle
+# each ownership sidecar independently. The ownership sidecars are the
+# authority: an unrecorded same-label tab, a nested checkout or another
+# project's reviewer is never closed. The entire caller tab is excluded, not
+# just its first pane. A sidecar is removed when its tab is closed, is
+# verifiably gone from a readable tab list, is the caller tab, or records no
+# resolvable tab; only a tab whose close failed while still present keeps its
+# sidecar and returns 1. A failed pane listing while a caller is known is not
+# treated as an empty list: it returns 1 and keeps every record.
 herdr_close_review_tab() {
   local project="$1" change="$2" caller_tab="${3:-}" caller panes rc=0
-  local state tab pane closed_any=0
+  local state tab pane fail_tabs
   local -a states=()
   while IFS= read -r state; do
     [ -n "$state" ] && states+=("$state")
@@ -743,18 +747,35 @@ herdr_close_review_tab() {
       tab="$(printf '%s' "$panes" | jq -r --arg p "$pane" \
         '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
     fi
-    [ -n "$tab" ] || continue
+    if [ -z "$tab" ]; then
+      # The record names no tab and no live pane: nothing to close, drop the
+      # stale record.
+      rm -f "$state" 2>/dev/null || true
+      continue
+    fi
     if [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ]; then
+      # The caller tab is never closed; its ownership record is cleared.
+      rm -f "$state" 2>/dev/null || true
       continue
     fi
     if herdr tab close "$tab" >/dev/null 2>&1; then
       printf '%s\n' "$tab"
-      closed_any=1
-    else
-      rc=1
+      rm -f "$state" 2>/dev/null || true
+      continue
     fi
+    # Close failed: a tab verifiably absent from a fresh readable tab list is
+    # permanent tab-gone and its record is dead; otherwise keep only this
+    # unclosed sidecar and report the failure.
+    fail_tabs="$(herdr tab list 2>/dev/null || true)"
+    if [ -n "$fail_tabs" ] \
+       && printf '%s' "$fail_tabs" | jq -e '((.result.tabs // .tabs) | type) == "array"' >/dev/null 2>&1 \
+       && ! printf '%s' "$fail_tabs" | jq -e --arg t "$tab" \
+         '((.result.tabs // .tabs) | map(.tab_id) | index($t) != null)' >/dev/null 2>&1; then
+      rm -f "$state" 2>/dev/null || true
+      continue
+    fi
+    rc=1
   done
-  [ "$closed_any" -eq 1 ] || [ "$rc" -eq 0 ] || return 1
   return "$rc"
 }
 

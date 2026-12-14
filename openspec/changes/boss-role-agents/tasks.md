@@ -52,3 +52,26 @@
 - [x] 4.6 P3: test `BOSS_PROFILE` resolution, explicit-over-env precedence,
       unknown profiles and unset it in the test helpers; cover retrigger/resume/
       mission next and the agent override outside plan
+
+## 5. Second DeepSeek review findings
+
+- [x] 5.1 P2: the published DeepSeek-only example uses a native OpenCode apply
+      runner that cannot pin the model. Use the ACP DeepSeek apply runner (or a
+      pinned form), update README/skill snippets, and verify the published
+      apply runner resolves with `.model.status` not `unpinned` through the real
+      dispatch path
+- [x] 5.2 P3: a partial review-tab close failure keeps every sidecar. Handle
+      each reviewer sidecar independently (close or mark dead), keep only the
+      unclosed one, and test a partial close failure
+- [x] 5.3 P3: update the stale README/skill/design paragraphs that omit the
+      profile agents, tagged identities and multiple-reviewer files; verify the
+      new resolution order and file names
+- [x] 5.4 P3: reject `--profile` on non-next `boss mission` actions (or use it
+      consistently); add a usage test
+- [x] 5.5 P3: text status prints the resolved agent name/tag (and runner), not
+      only the runner under "resolved agents"; update the test
+- [x] 5.6 P3: canonicalize/validate explicit `--runner` tags and check
+      uniqueness against role agents; add a case/punctuation collision test
+- [x] 5.7 P3: clear/set `BOSS_PROFILE` on the inline mission-next test at
+      tests/run.sh:1484 and audit remaining direct env invocations; verify the
+      suite passes with an exported profile

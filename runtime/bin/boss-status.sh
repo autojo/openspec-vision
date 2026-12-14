@@ -257,10 +257,7 @@ status_one() {
   if [ "$(printf '%s' "$role_status" | jq -r '.profile // empty')" != "" ]; then
     printf 'profile: %s\n' "$(printf '%s' "$role_status" | jq -r '.profile')"
   fi
-  printf 'resolved agents: plan=%s apply=%s review=%s\n' \
-    "$(printf '%s' "$role_status" | jq -r '.agents.plan.runner // "-"')" \
-    "$(printf '%s' "$role_status" | jq -r '.agents.apply.runner // "-"')" \
-    "$(printf '%s' "$role_status" | jq -r '.agents.review.runner // "-"')"
+  status_resolved_agents_line "$role_status"
   if [ -n "$worktree" ]; then
     printf 'worktree: %s\n' "$worktree"
     printf 'branch: %s\n' "${branch:-unknown}"
@@ -416,6 +413,40 @@ status_one() {
   printf '%s\n' "$json"
 }
 
+# status_role_agent_label <role-status-json> <role> -- the resolved agent label
+# for text output: the named agent and its tag when they add information, then
+# the runner that executes it; an untagged role names the runner.
+status_role_agent_label() {
+  local role_status="$1" role="$2" name tag runner label
+  name="$(printf '%s' "$role_status" | jq -r --arg r "$role" '.agents[$r].name // empty')"
+  tag="$(printf '%s' "$role_status" | jq -r --arg r "$role" '.agents[$r].tag // empty')"
+  runner="$(printf '%s' "$role_status" | jq -r --arg r "$role" '.agents[$r].runner // empty')"
+  if [ -n "$name" ]; then
+    label="$name"
+    if [ -n "$tag" ] && [ "$tag" != "$name" ]; then
+      label="${label}[$tag]"
+    fi
+    if [ -n "$runner" ] && [ "$runner" != "$name" ]; then
+      label="$label($runner)"
+    fi
+  elif [ -n "$runner" ]; then
+    label="$runner"
+  else
+    label="-"
+  fi
+  printf '%s\n' "$label"
+}
+
+# status_resolved_agents_line <role-status-json> -- one text line naming the
+# resolved plan, apply and review agents.
+status_resolved_agents_line() {
+  local role_status="$1"
+  printf 'resolved agents: plan=%s apply=%s review=%s\n' \
+    "$(status_role_agent_label "$role_status" plan)" \
+    "$(status_role_agent_label "$role_status" apply)" \
+    "$(status_role_agent_label "$role_status" review)"
+}
+
 # agent_runner_label <agent> <runner> -- the aggregate row names the runner
 # that drives the apply, so an ACP apply is not mistaken for its pane name.
 agent_runner_label() {
@@ -432,10 +463,7 @@ status_all() {
     if [ "$(printf '%s' "$role_status" | jq -r '.profile // empty')" != "" ]; then
       printf 'profile: %s\n' "$(printf '%s' "$role_status" | jq -r '.profile')"
     fi
-    printf 'resolved agents: plan=%s apply=%s review=%s\n' \
-      "$(printf '%s' "$role_status" | jq -r '.agents.plan.runner // "-"')" \
-      "$(printf '%s' "$role_status" | jq -r '.agents.apply.runner // "-"')" \
-      "$(printf '%s' "$role_status" | jq -r '.agents.review.runner // "-"')"
+    status_resolved_agents_line "$role_status"
     if [ -z "$files" ]; then
       printf 'no applies recorded\n'
     fi

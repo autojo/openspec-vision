@@ -130,9 +130,11 @@ agent's tag (default: its key) keys the identities: plan tab, agent and sidecar
 use `plan-<tag>--<scope>`, review tab, agent and sidecar use
 `review-<tag>--<change>`, and review reports are
 `reviews/<sha>-independent-<tag>.json` and `.md`. The double-hyphen separator
-keeps tagged and untagged identities distinct. Start each reviewer with its
-named agent (`--profile <name>`) and read each tagged report file; a start
-without a tag keeps the old untagged names and report paths.
+keeps tagged and untagged identities distinct. An explicit `--runner` uses the
+runner name as its tag; that tag must be canonical and must not equal another
+agent tag for the same role. Start each reviewer with its named agent
+(`--profile <name>`) and read each tagged report file; a start without a tag
+keeps the old untagged names and report paths.
 
 ```toml
 [runners.plan-deepseek-tab]
@@ -148,10 +150,13 @@ variant = "max"
 agent = "boss-review"
 
 [runners.deepseek-apply]
-kind = "opencode"
+start = "acp"
+command = "opencode"
 model = "deepseek/deepseek-flash"
-variant = "max"
-agent = "boss-apply"
+effort = "max"
+mode = ""
+policy = "allow"
+isolate = false
 apply = "/opsx-apply {change}"
 
 [agents.plan.deepseek]
@@ -790,13 +795,19 @@ DeepSeek, and review on another vendor than the apply (for example
 After the Explorer's review passes and the work is committed, and before
 `boss finish` or any deploy to dev or production, run one independent review in
 its own Herdr tab with `boss review start <change>` on a model of another
-vendor - the `[roles.review]` runner, for example `openai/gpt-6.2-sol` against a DeepSeek apply.
-The tab reuses a living `review-<change>` agent for the fix round. It reads the
+vendor - the `review` role (profile agent, then `[roles.review]`, then
+`default`), for example `openai/gpt-6.2-sol` against a DeepSeek apply.
+The tab reuses a living `review-<change>` agent for the fix round; a named
+reviewer uses its tagged `review-<tag>--<change>` tab, sidecar and wake. Several
+reviewers may review the same change side by side: start each with its named
+agent (`--profile <name>`) and read each report. It reads the
 committed diff, the change's proposal/specs/design/tasks, the tests and the
 project's `AGENTS.md`, judges arithmetic, spec coverage, user-visible wording
-and whether each test could fail, and writes `reviews/<sha>-independent.md`,
-starting `# Independent review by <model> - not a verdict`; it never edits code
-and never commits. The Explorer commits `reviews/<sha>-independent.md` on the
+and whether each test could fail, and writes `reviews/<sha>-independent.md`
+(untagged) or the tagged `reviews/<sha>-independent-<tag>.json` and `.md` for a
+named agent, starting `# Independent review by <model> - not a verdict`; it
+never edits code and never commits. The Explorer commits the report file
+(`reviews/<sha>-independent.md`, or each tagged report) on the
 apply branch - with the fix or as its own `docs(review)` commit - before
 `boss finish`, so the worktree cleanup does not discard it. Write each finding
 into that change's `tasks.md` and send it
@@ -1097,12 +1108,14 @@ or a tab. It is additive and no longer used by this skill for plan or review.
   applies and `boss-plan` plans.
 - One job role per reviewer (`review`, `review-gpt`) keeps separate states, so
   Claude Opus 5 at xhigh and GPT-6.2 Sol at xhigh can review the same commit.
-- The tab roles use `[roles]`, not `[jobs]`: `plan`, `apply`, `review` and
-  `boss`, with the order explicit `--runner`, role default, global `default`;
-  only apply also reads a `runner:` bullet. `boss plan start` creates a
-  `plan-<scope>` tab in the Explorer workspace and `boss review start <change>`
-  creates or reuses `review-<change>` in the apply workspace; neither starts
-  `opencode run`.
+- The tab roles use `[roles]` and optional profiles/named agents, not `[jobs]`:
+  `plan`, `apply`, `review` and `boss`, with the order explicit `--runner`,
+  change/mission `runner:` bullet (apply only), profile agent, `[roles]`, then
+  global `default`. `boss plan start` creates a `plan-<scope>` tab (or
+  `plan-<tag>--<scope>` for a named agent) in the Explorer workspace and
+  `boss review start <change>` creates or reuses `review-<change>` (or its
+  tagged `review-<tag>--<change>` identity, sidecar, wake and report files) in
+  the apply workspace; neither starts `opencode run`.
   A plan tab is not an executer, so it never blocks a dispatch.
 - Configure the job roles under `[jobs]`; `plan` and `review` may share a
   selector, but the review vendor must differ from the apply vendor for an
