@@ -597,11 +597,7 @@ cmd_plan_start() {
   workspace_id="${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
   [ -n "$workspace_id" ] || die_json "not_in_herdr" "cannot determine the Explorer workspace for the plan tab"
   agent_name="$(plan_agent_name "$scope" "$tag")"
-  if [ -n "$tag" ]; then
-    tab_label="plan-$(normalize_name "$tag")-$(normalize_name "$scope")"
-  else
-    tab_label="plan-$(normalize_name "$scope")"
-  fi
+  tab_label="$(role_identity_label plan "$scope" "$tag")"
 
   prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")" || exit 1
   [ -n "$prompt" ] || die_json "plan_prompt_empty" "the plan prompt is empty"

@@ -278,13 +278,19 @@ cmd_retrigger() {
       *) if [ -z "$change" ]; then change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
-  [ -n "$change" ] || usage_error "usage: boss retrigger <change> [--project <name|path>] [--note <text>] [--as <pane|agent>]"
+  [ -n "$change" ] || usage_error "usage: boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]"
   boss_use_caller "$as_target"
-  ensure_boss_claim retrigger
   ensure_config
+  profile_preflight "$profile_explicit"
 
   local state_file agent pane_id apply_cmd res project runner_yield lessons_block external_block commit_block
+  local recorded_runner retrigger_explicit
   state_file="$(find_state_file "$change" "$project_name")" || exit 1
+  recorded_runner="$(jq -r '.runner // empty' "$state_file")"
+  # Validate the profile against the recorded apply runner before any claim,
+  # state mutation or event write. A conflict is refused, never ignored.
+  retrigger_explicit="$(recorded_runner_for_apply retrigger "$recorded_runner" "$profile_explicit")" || exit 1
+  ensure_boss_claim retrigger
   agent="$(jq -r '.agent' "$state_file")"
   pane_id="$(jq -r '.pane_id' "$state_file")"
   apply_cmd="$(jq -r '.apply_cmd' "$state_file")"
@@ -304,7 +310,7 @@ cmd_retrigger() {
     runner_yield="$(jq -r '.yield' "$state_file")"
   else
     # State files from before the yield field: derive it from the runner config.
-    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$(jq -r '.runner // empty' "$state_file")" "$profile_explicit")")"
+    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")")"
   fi
   if jq -e 'has("lessons")' "$state_file" >/dev/null 2>&1; then
     # The dispatch froze the block in the state; resend exactly that.
@@ -371,8 +377,7 @@ cmd_retrigger() {
     fi
     # No supervisor: an explicit retrigger starts a new session (never a silent
     # fallback). A recorded worktree is reused so the work stays isolated.
-    retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-    retrigger_runner="$(resolve_role_runner apply "$retrigger_runner" "$profile_explicit")" || exit 1
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
     log "retrigger: ACP supervisor for $change is gone; starting a new session"
     if [ -n "$retrigger_worktree" ]; then
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
@@ -388,8 +393,7 @@ cmd_retrigger() {
     if [ -n "$retrigger_worktree" ]; then
       [ -d "$retrigger_worktree" ] \
         || die_json "worktree_missing" "the recorded worktree $retrigger_worktree for '$change' is missing; do not fall back to the base checkout"
-      retrigger_runner="$(jq -r '.runner // empty' "$state_file")"
-      retrigger_runner="$(resolve_role_runner apply "$retrigger_runner" "$profile_explicit")" || exit 1
+      retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
       log "retrigger: agent $agent is gone; starting a new agent in $retrigger_worktree"
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
       return 0
@@ -1124,12 +1128,12 @@ cmd_resume() {
       *) if [ -z "$change" ]; then change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
-  [ -n "$change" ] || usage_error "usage: boss resume <change> [--project <name|path>] [--note <text>] [--as <pane|agent>]"
+  [ -n "$change" ] || usage_error "usage: boss resume <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]"
   boss_use_caller "$as_target"
-  ensure_boss_claim resume
   ensure_config
+  profile_preflight "$profile_explicit"
 
-  local project state_file pane_id jfile state_runner="" resume_worktree=""
+  local project state_file pane_id jfile state_runner="" resume_worktree="" resume_explicit=""
   project="$(resolve_project "$project_name")" || exit 1
   state_file="$(find_state_file "$change" "$project_name" 2>/dev/null || true)"
   pane_id=""
@@ -1141,6 +1145,10 @@ cmd_resume() {
       die_json "worktree_missing" "the recorded worktree $resume_worktree for '$change' is missing; do not fall back to the base checkout"
     fi
   fi
+  # Validate the profile against the recorded apply runner before any claim,
+  # event or journal write. A conflict is refused, never ignored.
+  resume_explicit="$(recorded_runner_for_apply resume "$state_runner" "$profile_explicit")" || exit 1
+  ensure_boss_claim resume
 
   append_event "$(events_file_for "$project" "$change")" resume \
     "$(jq -nc --arg c "$change" --arg p "$project" --arg n "$note" \
@@ -1170,7 +1178,7 @@ cmd_resume() {
       # resume is the same explicit fresh start as a resume without an apply.
       local runner want_worktree=0
       [ -n "$resume_worktree" ] && want_worktree=1
-      runner="$(resolve_role_runner apply "$state_runner" "$profile_explicit")" || exit 1
+      runner="$(resolve_role_runner apply "$resume_explicit" "$profile_explicit")" || exit 1
       dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
       return 0
     fi
@@ -1218,7 +1226,7 @@ cmd_resume() {
   # the configured default. A removed/renamed runner is an explicit error.
   local runner want_worktree=0
   [ -n "$resume_worktree" ] && want_worktree=1
-  runner="$(resolve_role_runner apply "$state_runner" "$profile_explicit")" || exit 1
+  runner="$(resolve_role_runner apply "$resume_explicit" "$profile_explicit")" || exit 1
   dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
 }
 

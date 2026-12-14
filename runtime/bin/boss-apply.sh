@@ -935,10 +935,11 @@ cmd_dispatch() {
   done
   [ -n "$change" ] || usage_error "usage: boss dispatch <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]"
 
-  # The identity is resolved before any claim or state write.
+  # Validate the config, profile and runner before any claim or state write,
+  # so an unknown profile or bad runner never leaves a claimed boss behind.
   boss_use_caller "$as_target"
-  ensure_boss_claim dispatch
   ensure_config
+  profile_preflight "$profile_explicit"
 
   local runner project wt_mode want_worktree max_parallel touches_json='[]' declared=false
   project="$(resolve_project "$project_name")" || exit 1
@@ -946,6 +947,7 @@ cmd_dispatch() {
   # --runner is still first; change_runner_bullet returns empty when none.
   [ -n "$runner_name" ] || runner_name="$(change_runner_bullet "$project" "$change")"
   runner="$(resolve_role_runner apply "$runner_name" "$profile_explicit")" || exit 1
+  ensure_boss_claim dispatch
   max_parallel="$(mission_max_parallel)" || exit 1
   wt_mode="$(mission_worktree_mode)" || exit 1
   want_worktree="$(resolve_worktree_flag "$wt_mode" "$wt_flag" "$no_wt_flag" "$max_parallel")" || exit 1

@@ -869,6 +869,7 @@ base_config() {
 run_boss() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_ENV=1 HERDR_PANE_ID="${BOSS_TEST_PANE:-p-boss}" HERDR_WORKSPACE_ID="${BOSS_TEST_WORKSPACE:-ws-1}" \
     HERDR_SOCKET_PATH="$SOCKET" HERDR_LIVE_PANES="${HERDR_LIVE_PANES:-}" \
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
@@ -921,6 +922,7 @@ run_boss() {
 run_boss_fail() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_ENV=1 HERDR_PANE_ID="${BOSS_TEST_PANE:-p-boss}" HERDR_WORKSPACE_ID="${BOSS_TEST_WORKSPACE:-ws-1}" \
     HERDR_SOCKET_PATH="$SOCKET" HERDR_LIVE_PANES="${HERDR_LIVE_PANES:-}" \
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
@@ -974,6 +976,7 @@ run_boss_state() {
   local st="$1"; shift
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$st" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_ENV=1 HERDR_PANE_ID="${BOSS_TEST_PANE:-p-boss}" HERDR_WORKSPACE_ID="${BOSS_TEST_WORKSPACE:-ws-1}" \
     HERDR_SOCKET_PATH="$SOCKET" HERDR_LIVE_PANES="${HERDR_LIVE_PANES:-}" \
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
@@ -1027,6 +1030,7 @@ run_boss_fail_state() {
   local st="$1"; shift
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$st" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_ENV=1 HERDR_PANE_ID="${BOSS_TEST_PANE:-p-boss}" HERDR_WORKSPACE_ID="${BOSS_TEST_WORKSPACE:-ws-1}" \
     HERDR_SOCKET_PATH="$SOCKET" HERDR_LIVE_PANES="${HERDR_LIVE_PANES:-}" \
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
@@ -1079,6 +1083,7 @@ run_boss_fail_state() {
 run_lib() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
     HERDR_TABS_JSON="${HERDR_TABS_JSON:-}" \
     HERDR_PANES_JSON="${HERDR_PANES_JSON:-}" \
@@ -1101,7 +1106,7 @@ run_lib() {
 # paths. Every other helper sets HERDR_ENV=1.
 run_boss_noherdr() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
-  BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=0 \
+  BOSS_LOG_FILE="$TMP/boss.log" BOSS_PROFILE="${BOSS_TEST_PROFILE-}" HERDR_ENV=0 \
     HERDR_TAB_CREATE_LOG="${HERDR_TAB_CREATE_LOG:-}" \
     bash "$ROOT/runtime/bin/boss" "$@"
 }
@@ -1112,6 +1117,7 @@ run_lib_state() {
   local st="$1"; shift
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$st" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
@@ -1123,6 +1129,7 @@ run_lib_state() {
 run_apply_lib() {
   env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="${BOSS_CONFIG:-$CONFIG}" BOSS_STATE_DIR="$STATE" \
   BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_LIVE_PANES="${HERDR_LIVE_PANES:-}" \
     HERDR_AGENT_STATUS="${HERDR_AGENT_STATUS:-}" \
     HERDR_AGENT_GET_SLEEP="${HERDR_AGENT_GET_SLEEP:-}" \
@@ -1582,6 +1589,7 @@ mkdir -p "$NOWS"
 sf="$NOWS/applies/$(run_lib sha1_hex "$P")-no-ws.json"
 err="$(env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$NOWS" \
 BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-boss HERDR_WORKSPACE_ID="" \
   HERDR_SOCKET_PATH="$SOCKET" HERDR_PANES_JSON="$PANES_MATCH" \
   bash "$ROOT/runtime/bin/boss" claim 2>&1)"
@@ -1589,6 +1597,7 @@ check_contains "claim: missing workspace fails" "HERDR_WORKSPACE_ID" "$err"
 if [ -f "$NOWS/bosses/ws-1.json" ]; then bad "claim: missing workspace wrote registry"; else ok; fi
 err="$(env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$NOWS" \
 BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-boss HERDR_WORKSPACE_ID="" \
   HERDR_SOCKET_PATH="$SOCKET" HERDR_PANES_JSON="$PANES_MATCH" \
   bash "$ROOT/runtime/bin/boss" dispatch no-ws --project "$P" 2>&1)"
@@ -2840,6 +2849,7 @@ A7EV="$A7ST/cycles/$(run_lib sha1_hex "$P_A7")-lost-check.events.jsonl"
 mkdir -p "$A7ST/cycles"
 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$A7ST" \
 BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-live HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES=p-live \
   HERDR_AGENTS_JSON='[{"name":"apply-lost-check","pane_id":"p-live","workspace_id":"ws-1"}]' \
   HERDR_AGENT_WAIT_FAIL=1 "$BIN/deadline" 2 bash "$ROOT/runtime/bin/boss-waiter" \
@@ -2847,6 +2857,7 @@ BOSS_LOG_FILE="$TMP/boss.log" \
 check_not_contains "liveness: alive no lost" '"event":"lost"' "$(cat "$A7EV" 2>/dev/null)"
 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$A7ST" \
 BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-live HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES= \
   HERDR_AGENTS_JSON='[]' HERDR_AGENT_WAIT_FAIL=1 "$BIN/deadline" 2 bash "$ROOT/runtime/bin/boss-waiter" \
   "$A7ST/applies/$(run_lib sha1_hex "$P_A7")-lost-check.json" >/dev/null 2>&1 || true
@@ -2903,6 +2914,7 @@ check_eq "interrupt: retrigger clears" "false" \
 jq '.interrupted = true | .interrupted_at = "2026-01-01T00:00:00+0000"' "$ISTATE" >"$ISTATE.tmp" && mv "$ISTATE.tmp" "$ISTATE"
 env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$IST" \
 BOSS_LOG_FILE="$TMP/boss.log" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
   HERDR_ENV=1 HERDR_PANE_ID=p-int HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES=p-int \
   HERDR_AGENTS_JSON='[{"name":"apply-interrupt-me","pane_id":"p-int","workspace_id":"ws-1"}]' \
   "$BIN/deadline" 2 bash "$ROOT/runtime/bin/boss-waiter" "$ISTATE" >/dev/null 2>&1 || true
@@ -5566,11 +5578,11 @@ check_eq "acp status: no pending alias" "null" "$(printf '%s' "$out" | jq -r '.p
 check_eq "acp status: not stalled" "false" "$(printf '%s' "$out" | jq -r '.acp_stalled')"
 agg="$(acp_boss "$AS13" status --json 2>/dev/null)"
 check_eq "acp aggregate: waiter alive" "true" \
-  "$(printf '%s' "$agg" | jq -r '.[] | select(.change=="acp-observability") | .waiter_alive')"
+  "$(printf '%s' "$agg" | jq -r '.applies[] | select(.change=="acp-observability") | .waiter_alive')"
 check_eq "acp aggregate: waiter pid is the supervisor" "$(jq -r '.acp.supervisor_pid' "$S13")" \
-  "$(printf '%s' "$agg" | jq -r '.[] | select(.change=="acp-observability") | .waiter_pid')"
+  "$(printf '%s' "$agg" | jq -r '.applies[] | select(.change=="acp-observability") | .waiter_pid')"
 check_eq "acp aggregate: runner" "opencode-acp" \
-  "$(printf '%s' "$agg" | jq -r '.[] | select(.change=="acp-observability") | .runner')"
+  "$(printf '%s' "$agg" | jq -r '.applies[] | select(.change=="acp-observability") | .runner')"
 agg_text="$(acp_boss "$AS13" status 2>/dev/null)"
 check_contains "acp aggregate: alive in text" "waiter: alive (pid $(jq -r '.acp.supervisor_pid' "$S13"))" "$agg_text"
 check_contains "acp aggregate: names the runner" "opencode-acp" "$agg_text"
@@ -5866,9 +5878,9 @@ check_contains "acp wake dedupe: blocked view names the count" "pending permissi
 check_contains "acp wake dedupe: blocked view lists the ids" "tc-b" "$dedupe_text"
 agg="$(acp_boss "$AS20" status --json 2>/dev/null)"
 check_eq "acp wake dedupe: aggregate count" "2" \
-  "$(printf '%s' "$agg" | jq -r '.[] | select(.change=="acp-wake-dedupe") | .pending_count')"
+  "$(printf '%s' "$agg" | jq -r '.applies[] | select(.change=="acp-wake-dedupe") | .pending_count')"
 check_eq "acp wake dedupe: aggregate ids" "tc-a,tc-b" \
-  "$(printf '%s' "$agg" | jq -r '.[] | select(.change=="acp-wake-dedupe") | .pending_ids | join(",")')"
+  "$(printf '%s' "$agg" | jq -r '.applies[] | select(.change=="acp-wake-dedupe") | .pending_ids | join(",")')"
 check_contains "acp wake dedupe: aggregate row" "pending: 2 permission requests (tc-a, tc-b)" \
   "$(acp_boss "$AS20" status 2>/dev/null)"
 acp_boss "$AS20" answer acp-wake-dedupe allow_once --tool-call tc-a --project acp-test >/dev/null
@@ -6775,7 +6787,7 @@ check_eq "review reuse changed model: independent" "false" "$(printf '%s' "$out"
 # A conflicting --runner is refused instead of mislabelling the live session.
 # An explicit --runner uses the runner name as its tag, so the live reviewer
 # with that tag is the one that conflicts.
-REV_CONFLICT_AGENTS="[{\"name\":\"review-review-claude-job-apply\",\"pane_id\":\"pane-review-claude\",\"tab_id\":\"tab-review-claude\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\",\"agent_session\":{\"value\":\"ses-review-claude\"}}]"
+REV_CONFLICT_AGENTS="[{\"name\":\"review-review-claude--job-apply\",\"pane_id\":\"pane-review-claude\",\"tab_id\":\"tab-review-claude\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\",\"agent_session\":{\"value\":\"ses-review-claude\"}}]"
 err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_CONFLICT_AGENTS" HERDR_LIVE_PANES=pane-review-claude \
   run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json 2>&1)"
 check_contains "review reuse: conflicting runner refused" "review_runner_conflict" "$err"
@@ -7497,8 +7509,9 @@ out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status prof-status --proje
 check_eq "profile status claude: apply runner" "opencode" "$(printf '%s' "$out" | jq -r '.agents.apply.runner')"
 check_eq "profile status claude: plan tag" "opus" "$(printf '%s' "$out" | jq -r '.agents.plan.tag')"
 out="$(BOSS_CONFIG="$PCONF" run_boss_state "$PSTATUS" status --project "$P_PROF" --profile claude --json)"
-check_eq "profile status aggregate: profile" "claude" "$(printf '%s' "$out" | jq -r '.[0].profile')"
-check_eq "profile status aggregate: plan runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.[0].agents.plan.runner')"
+check_eq "profile status aggregate: profile" "claude" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "profile status aggregate: plan runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.agents.plan.runner')"
+check_eq "profile status aggregate: apply entry" "plan-claude" "$(printf '%s' "$out" | jq -r '.applies[0].agents.plan.runner')"
 
 # boss session --profile exports BOSS_PROFILE to the new tab.
 PSLOG="$TMP/profile-session-tab.log"; : >"$PSLOG"
@@ -7518,19 +7531,19 @@ out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="
   HERDR_PROMPT_LOG="$PLPROMPT" \
   run_boss_state "$TMP/prof-plan-state" plan start "shared scope" --project "$P_PROF" --profile deepseek --json)"
 check_eq "tagged plan: tag" "deepseek" "$(printf '%s' "$out" | jq -r '.tag')"
-check_eq "tagged plan: agent" "plan-deepseek-shared-scope" "$(printf '%s' "$out" | jq -r '.agent')"
-check_eq "tagged plan: tab label" "plan-deepseek-shared-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
+check_eq "tagged plan: agent" "plan-deepseek--shared-scope" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged plan: tab label" "plan-deepseek--shared-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
 PLAN_SIDE_1="$(printf '%s' "$out" | jq -r '.sidecar')"
 check_eq "tagged plan: sidecar exists" "1" "$([ -f "$PLAN_SIDE_1" ] && printf 1 || printf 0)"
 check_eq "tagged plan: sidecar tag" "deepseek" "$(jq -r '.tag' "$PLAN_SIDE_1")"
-check_contains "tagged plan: tab create label" "--label plan-deepseek-shared-scope" "$(cat "$PLAB")"
+check_contains "tagged plan: tab create label" "--label plan-deepseek--shared-scope" "$(cat "$PLAB")"
 : >"$PLAB"; : >"$PLSTART"; : >"$PLPROMPT"
 out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="$PLSTART" \
   HERDR_PROMPT_LOG="$PLPROMPT" \
   run_boss_state "$TMP/prof-plan-state" plan start "shared scope" --project "$P_PROF" --profile gpt --json)"
 check_eq "tagged plan second: tag" "gpt-agent" "$(printf '%s' "$out" | jq -r '.tag')"
-check_eq "tagged plan second: agent" "plan-gpt-agent-shared-scope" "$(printf '%s' "$out" | jq -r '.agent')"
-check_eq "tagged plan second: tab label" "plan-gpt-agent-shared-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
+check_eq "tagged plan second: agent" "plan-gpt-agent--shared-scope" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged plan second: tab label" "plan-gpt-agent--shared-scope" "$(printf '%s' "$out" | jq -r '.tab_label')"
 check_contains "tagged plan second: agent override" "--agent custom-plan" "$(cat "$PLSTART")"
 PLAN_SIDE_2="$(printf '%s' "$out" | jq -r '.sidecar')"
 check_eq "tagged plan second: distinct sidecar" "1" "$([ "$PLAN_SIDE_1" != "$PLAN_SIDE_2" ] && [ -f "$PLAN_SIDE_2" ] && printf 1 || printf 0)"
@@ -7539,7 +7552,7 @@ out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="
   HERDR_PROMPT_LOG="$PLPROMPT" \
   run_boss_state "$TMP/prof-plan-state" plan start "shared scope" --project "$P_PROF" --runner plan-claude --json)"
 check_eq "tagged plan explicit: tag is runner name" "plan-claude" "$(printf '%s' "$out" | jq -r '.tag')"
-check_contains "tagged plan explicit: distinct label" "--label plan-plan-claude-shared-scope" "$(cat "$PLAB")"
+check_contains "tagged plan explicit: distinct label" "--label plan-plan-claude--shared-scope" "$(cat "$PLAB")"
 : >"$PLAB"; : >"$PLSTART"
 out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$PLAB" HERDR_AGENT_START_LOG="$PLSTART" \
   run_boss_state "$TMP/prof-plan-state" plan start "plain scope" --project "$P_PROF" --json)"
@@ -7559,50 +7572,50 @@ RTAB1="$TMP/prof-review-tab1.log"; RSTART1="$TMP/prof-review-start1.log"; RPROMP
 : >"$RTAB1"; : >"$RSTART1"; : >"$RPROMPT1"
 out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$RTAB1" HERDR_AGENT_START_LOG="$RSTART1" \
   HERDR_PROMPT_LOG="$RPROMPT1" HERDR_AGENT_SESSION_ID=ses-prof-claude \
-  HERDR_LIVE_PANES=pane-review-claude-tag-change \
+  HERDR_LIVE_PANES=pane-review-claude--tag-change \
   run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile claude --json)"
 check_eq "tagged review claude: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "tagged review claude: tag" "claude" "$(printf '%s' "$out" | jq -r '.tag')"
 check_eq "tagged review claude: runner" "review-claude" "$(printf '%s' "$out" | jq -r '.runner')"
-check_eq "tagged review claude: agent" "review-claude-tag-change" "$(printf '%s' "$out" | jq -r '.agent')"
-check_eq "tagged review claude: tab label" "review-claude-tag-change" "$(printf '%s' "$out" | jq -r '.tab_label')"
+check_eq "tagged review claude: agent" "review-claude--tag-change" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged review claude: tab label" "review-claude--tag-change" "$(printf '%s' "$out" | jq -r '.tab_label')"
 check_eq "tagged review claude: report file" "reviews/${PRSHA}-independent-claude.json" "$(printf '%s' "$out" | jq -r '.review_file')"
 check_eq "tagged review claude: report md" "reviews/${PRSHA}-independent-claude.md" "$(printf '%s' "$out" | jq -r '.review_md')"
 RSIDE_CLAUDE="$(printf '%s' "$out" | jq -r '.sidecar')"
 check_eq "tagged review claude: sidecar tag" "claude" "$(jq -r '.tag' "$RSIDE_CLAUDE")"
 check_contains "tagged review claude: prompt names tagged files" "reviews/${PRSHA}-independent-claude.md" "$(cat "$RPROMPT1")"
-check_contains "tagged review claude: tab label" "--label review-claude-tag-change" "$(cat "$RTAB1")"
+check_contains "tagged review claude: tab label" "--label review-claude--tag-change" "$(cat "$RTAB1")"
 RTAB2="$TMP/prof-review-tab2.log"; RSTART2="$TMP/prof-review-start2.log"; RPROMPT2="$TMP/prof-review-prompt2.log"
 : >"$RTAB2"; : >"$RSTART2"; : >"$RPROMPT2"
 out="$(BOSS_CONFIG="$PCONF" HERDR_TAB_CREATE_LOG="$RTAB2" HERDR_AGENT_START_LOG="$RSTART2" \
   HERDR_PROMPT_LOG="$RPROMPT2" HERDR_AGENT_SESSION_ID=ses-prof-deepseek \
-  HERDR_LIVE_PANES=pane-review-deepseek-tag-change \
+  HERDR_LIVE_PANES=pane-review-deepseek--tag-change \
   run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile deepseek --json)"
 check_eq "tagged review deepseek: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "tagged review deepseek: tag" "deepseek" "$(printf '%s' "$out" | jq -r '.tag')"
 check_eq "tagged review deepseek: runner" "review-gpt" "$(printf '%s' "$out" | jq -r '.runner')"
-check_eq "tagged review deepseek: agent" "review-deepseek-tag-change" "$(printf '%s' "$out" | jq -r '.agent')"
+check_eq "tagged review deepseek: agent" "review-deepseek--tag-change" "$(printf '%s' "$out" | jq -r '.agent')"
 check_eq "tagged review deepseek: distinct report file" "reviews/${PRSHA}-independent-deepseek.json" "$(printf '%s' "$out" | jq -r '.review_file')"
 RSIDE_DEEPSEEK="$(printf '%s' "$out" | jq -r '.sidecar')"
 check_eq "tagged review deepseek: distinct sidecar" "1" "$([ "$RSIDE_CLAUDE" != "$RSIDE_DEEPSEEK" ] && [ -f "$RSIDE_DEEPSEEK" ] && printf 1 || printf 0)"
 check_contains "tagged review deepseek: prompt names tagged files" "reviews/${PRSHA}-independent-deepseek.json" "$(cat "$RPROMPT2")"
-check_contains "tagged review deepseek: tab label" "--label review-deepseek-tag-change" "$(cat "$RTAB2")"
+check_contains "tagged review deepseek: tab label" "--label review-deepseek--tag-change" "$(cat "$RTAB2")"
 # Each reviewer wakes only its own pane on reuse.
-PRBOTH="[{\"name\":\"review-claude-tag-change\",\"pane_id\":\"pane-review-claude-tag-change\",\"tab_id\":\"tab-review-claude-tag-change\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_PROF\",\"agent_session\":{\"value\":\"ses-prof-claude\"}},{\"name\":\"review-deepseek-tag-change\",\"pane_id\":\"pane-review-deepseek-tag-change\",\"tab_id\":\"tab-review-deepseek-tag-change\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_PROF\",\"agent_session\":{\"value\":\"ses-prof-deepseek\"}}]"
+PRBOTH="[{\"name\":\"review-claude--tag-change\",\"pane_id\":\"pane-review-claude--tag-change\",\"tab_id\":\"tab-review-claude--tag-change\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_PROF\",\"agent_session\":{\"value\":\"ses-prof-claude\"}},{\"name\":\"review-deepseek--tag-change\",\"pane_id\":\"pane-review-deepseek--tag-change\",\"tab_id\":\"tab-review-deepseek--tag-change\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_PROF\",\"agent_session\":{\"value\":\"ses-prof-deepseek\"}}]"
 : >"$RPROMPT1"
-out="$(BOSS_CONFIG="$PCONF" HERDR_AGENTS_JSON="$PRBOTH" HERDR_LIVE_PANES="pane-review-claude-tag-change pane-review-deepseek-tag-change" \
+out="$(BOSS_CONFIG="$PCONF" HERDR_AGENTS_JSON="$PRBOTH" HERDR_LIVE_PANES="pane-review-claude--tag-change pane-review-deepseek--tag-change" \
   HERDR_PROMPT_LOG="$RPROMPT1" run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile claude --json)"
 check_eq "tagged review reuse claude: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
-check_eq "tagged review reuse claude: pane" "pane-review-claude-tag-change" "$(printf '%s' "$out" | jq -r '.pane_id')"
-check_contains "tagged review reuse claude: wakes claude pane" "pane-review-claude-tag-change" "$(cat "$RPROMPT1")"
-check_not_contains "tagged review reuse claude: not deepseek pane" "pane-review-deepseek-tag-change" "$(cat "$RPROMPT1")"
+check_eq "tagged review reuse claude: pane" "pane-review-claude--tag-change" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_contains "tagged review reuse claude: wakes claude pane" "pane-review-claude--tag-change" "$(cat "$RPROMPT1")"
+check_not_contains "tagged review reuse claude: not deepseek pane" "pane-review-deepseek--tag-change" "$(cat "$RPROMPT1")"
 : >"$RPROMPT2"
-out="$(BOSS_CONFIG="$PCONF" HERDR_AGENTS_JSON="$PRBOTH" HERDR_LIVE_PANES="pane-review-claude-tag-change pane-review-deepseek-tag-change" \
+out="$(BOSS_CONFIG="$PCONF" HERDR_AGENTS_JSON="$PRBOTH" HERDR_LIVE_PANES="pane-review-claude--tag-change pane-review-deepseek--tag-change" \
   HERDR_PROMPT_LOG="$RPROMPT2" run_boss_state "$PRTAG" review start tag-change --project "$P_PROF" --profile deepseek --json)"
 check_eq "tagged review reuse deepseek: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
-check_eq "tagged review reuse deepseek: pane" "pane-review-deepseek-tag-change" "$(printf '%s' "$out" | jq -r '.pane_id')"
-check_contains "tagged review reuse deepseek: wakes deepseek pane" "pane-review-deepseek-tag-change" "$(cat "$RPROMPT2")"
-check_not_contains "tagged review reuse deepseek: not claude pane" "pane-review-claude-tag-change" "$(cat "$RPROMPT2")"
+check_eq "tagged review reuse deepseek: pane" "pane-review-deepseek--tag-change" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_contains "tagged review reuse deepseek: wakes deepseek pane" "pane-review-deepseek--tag-change" "$(cat "$RPROMPT2")"
+check_not_contains "tagged review reuse deepseek: not claude pane" "pane-review-claude--tag-change" "$(cat "$RPROMPT2")"
 # Untagged review keeps the old agent name, tab label, sidecar and report path.
 PRUN="$TMP/prof-review-untagged-state"; mkdir -p "$PRUN"
 make_review_state "$PRUN" "$P_PROF" plain-review
@@ -7626,7 +7639,7 @@ CLOSE_ST="$TMP/prof-close-state"; mkdir -p "$CLOSE_ST/reviews"
 jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r1",agent:"review-multi-review"}' \
   >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review.json"
 jq -n --arg p "$P_PROF" '{change:"multi-review",project:$p,tab_id:"tab-r2",agent:"review-deepseek-multi-review",tag:"deepseek"}' \
-  >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review-deepseek.json"
+  >"$CLOSE_ST/reviews/$(run_lib sha1_hex "$P_PROF")-multi-review--deepseek.json"
 HERDR_PANE_ID='' HERDR_TAB_CLOSE_LOG="$CLOSE_ALL" BOSS_CONFIG="$PCONF" \
   run_lib_state "$CLOSE_ST" herdr_close_review_tab "$P_PROF" multi-review >/dev/null
 check_contains "review cleanup: tagged tab closed" "tab-r2" "$(cat "$CLOSE_ALL")"
@@ -7636,13 +7649,20 @@ HERDR_PANE_ID='' BOSS_CONFIG="$PCONF" \
 check_eq "review cleanup: all sidecars removed" "0" "$(find "$CLOSE_ST/reviews" -name '*.json' | wc -l | tr -d ' ')"
 
 # Documentation: README and both skills describe named agents, profiles and the
-# DeepSeek-only example, and the README TOML snippet parses.
+# self-contained DeepSeek-only example; the published TOML blocks pass
+# model_config_validate, not only tomllib.
 readme_prof="$(cat "$ROOT/README.md")"
 check_contains "profiles doc: README example" "[profiles.deepseek]" "$readme_prof"
 check_contains "profiles doc: README named agents" "[agents.plan.deepseek]" "$readme_prof"
 check_contains "profiles doc: README session profile" "boss session --profile" "$readme_prof"
 check_contains "profiles doc: README BOSS_PROFILE" "BOSS_PROFILE" "$readme_prof"
 check_contains "profiles doc: README shared config" "never edit global" "$readme_prof"
+check_contains "profiles doc: README plan separator" "plan-<tag>--<scope>" "$readme_prof"
+check_contains "profiles doc: README review separator" "review-<tag>--<change>" "$readme_prof"
+check_contains "profiles doc: README review rule" "OpenCode review must use the \`boss-review\` profile" "$readme_prof"
+check_contains "profiles doc: README review error" "review_agent_invalid" "$readme_prof"
+check_contains "profiles doc: README profile conflict" "profile_runner_conflict" "$readme_prof"
+check_contains "profiles doc: README aggregate object" "top-level object" "$readme_prof"
 for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
   name="$(basename "$(dirname "$f")")"
   doc="$(cat "$f")"
@@ -7653,21 +7673,464 @@ for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
   check_contains "profiles doc ($name): multiple reviewers" "Several planners or reviewers" "$doc"
   check_contains "profiles doc ($name): tagged report" "reviews/<sha>-independent-<tag>.json" "$doc"
   check_contains "profiles doc ($name): deepseek profile" "[profiles.deepseek]" "$doc"
+  check_contains "profiles doc ($name): plan separator" "plan-<tag>--<scope>" "$doc"
+  check_contains "profiles doc ($name): review separator" "review-<tag>--<change>" "$doc"
+  check_contains "profiles doc ($name): review rule" "OpenCode review must use the" "$doc"
+  check_contains "profiles doc ($name): review error" "review_agent_invalid" "$doc"
+  check_contains "profiles doc ($name): profile conflict" "profile_runner_conflict" "$doc"
 done
-if python3 - "$ROOT/README.md" <<'PY'
-import re, sys, tomllib
+for src in "$ROOT/README.md" "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  case "$src" in
+    "$ROOT/README.md") name="README" ;;
+    *) name="$(basename "$(dirname "$src")")" ;;
+  esac
+  DOCBLOCK="$TMP/profile-doc-$name.toml"
+  if python3 - "$src" "$DOCBLOCK" <<'PY'
+import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 blocks = re.findall(r"```toml\n(.*?)```", text, re.S)
 match = [b for b in blocks if "[profiles.deepseek]" in b]
 if not match:
     sys.exit("no profile toml block")
-data = tomllib.loads(match[0])
+open(sys.argv[2], "w", encoding="utf-8").write(match[0])
+PY
+  then ok; else bad "profiles doc ($name): no profile toml block"; continue; fi
+  if python3 - "$DOCBLOCK" <<'PY'
+import sys, tomllib
+data = tomllib.load(open(sys.argv[1], "rb"))
 assert data["profiles"]["deepseek"]["plan"] == "deepseek"
 assert data["profiles"]["deepseek"]["review"] == "deepseek"
 assert data["profiles"]["deepseek"]["apply"] == "deepseek"
 assert data["agents"]["plan"]["deepseek"]["runner"]
 PY
-then ok; else bad "profiles doc: README snippet does not parse"; fi
+  then ok; else bad "profiles doc ($name): snippet does not parse"; fi
+  cfg_json="$(BOSS_CONFIG="$DOCBLOCK" run_boss config-json 2>/dev/null)"
+  err="$(BOSS_CONFIG="$DOCBLOCK" run_lib model_config_validate "$cfg_json" 2>&1)"
+  check_eq "profiles doc ($name): block passes model_config_validate" "" "$err"
+done
+
+# 4.1 Profile/config validation before claims, journals, state or early returns.
+P_R41="$TMP/project-role-41"
+make_git_project "$P_R41"
+for rc in p41-disp p41-disp2 p41-ret p41-res p41-next p41-next2 \
+          p41-plan p41-rev p41-rev2 p41-over-plan p41-over-rev \
+          p42-open-apply p42-claude-apply p42-plan p42-review p42-review-bad; do
+  make_change "$P_R41" "$rc" '- [ ] 1.1 Code.'
+  plan_commit "$P_R41" "$rc" >/dev/null
+done
+make_mission "$P_R41" m41-next "- p41-next"
+make_mission "$P_R41" m41-next2 "- p41-next2"
+make_change "$P_R41" p41-done '- [x] 1.1 Code.'
+make_mission "$P_R41" m41-done "- p41-done"
+plan_commit "$P_R41" p41-done >/dev/null
+
+R41_DISP="$TMP/r41-dispatch-state"; mkdir -p "$R41_DISP"
+R41_RENAME="$TMP/r41-rename.log"; R41_TAB="$TMP/r41-tab.log"
+: >"$R41_RENAME"; : >"$R41_TAB"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" HERDR_TAB_CREATE_LOG="$R41_TAB" \
+  run_boss_fail_state "$R41_DISP" dispatch p41-disp --project "$P_R41" --profile nope --worktree 2>&1)"
+check_contains "4.1 dispatch unknown profile" "unknown_profile" "$err"
+check_eq "4.1 dispatch unknown profile no claim" "0" \
+  "$([ -e "$R41_DISP/bosses/ws-1.json" ] && printf 1 || printf 0)"
+check_eq "4.1 dispatch unknown profile no rename" "" "$(cat "$R41_RENAME")"
+check_eq "4.1 dispatch unknown profile no tab" "" "$(cat "$R41_TAB")"
+err="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=nope HERDR_RENAME_LOG="$R41_RENAME" \
+  HERDR_TAB_CREATE_LOG="$R41_TAB" \
+  run_boss_fail_state "$R41_DISP" dispatch p41-disp --project "$P_R41" --worktree 2>&1)"
+check_contains "4.1 dispatch env unknown profile" "unknown_profile" "$err"
+check_eq "4.1 dispatch env unknown profile no claim" "0" \
+  "$([ -e "$R41_DISP/bosses/ws-1.json" ] && printf 1 || printf 0)"
+err="$(BOSS_CONFIG="$PCONF_BADRUNNER" HERDR_RENAME_LOG="$R41_RENAME" \
+  HERDR_TAB_CREATE_LOG="$R41_TAB" \
+  run_boss_fail_state "$R41_DISP" dispatch p41-disp --project "$P_R41" --worktree 2>&1)"
+check_contains "4.1 config invalid runner before claim" "invalid_agent_runner" "$err"
+check_eq "4.1 config invalid runner no claim" "0" \
+  "$([ -e "$R41_DISP/bosses/ws-1.json" ] && printf 1 || printf 0)"
+
+R41_RET="$TMP/r41-retrigger-state"; mkdir -p "$R41_RET/applies"
+R41_RET_FILE="$R41_RET/applies/$(run_lib sha1_hex "$P_R41")-p41-ret.json"
+jq -n --arg p "$P_R41" '{change:"p41-ret",project:$p,workspace_id:"ws-1",
+  runner:"apply-deepseek",kind:"opencode",agent:"apply-p41-ret",pane_id:"p-r41-ret",
+  tab_id:"t-r41-ret",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  waiter_pid:null,apply_cmd:"/opsx-apply p41-ret",yield:"y",lessons:"",
+  interrupted:true,interrupted_at:"2026-01-01T00:00:00+0000"}' >"$R41_RET_FILE"
+R41_RET_HASH="$(sha1sum "$R41_RET_FILE" | cut -d' ' -f1)"
+R41_RET_EV="$R41_RET/cycles/$(run_lib sha1_hex "$P_R41")-p41-ret.events.jsonl"
+: >"$R41_RENAME"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" \
+  run_boss_fail_state "$R41_RET" retrigger p41-ret --project "$P_R41" --profile nope 2>&1)"
+check_contains "4.1 retrigger unknown profile" "unknown_profile" "$err"
+check_eq "4.1 retrigger unknown profile state unchanged" "$R41_RET_HASH" \
+  "$(sha1sum "$R41_RET_FILE" | cut -d' ' -f1)"
+check_eq "4.1 retrigger unknown profile no event" "0" \
+  "$([ -e "$R41_RET_EV" ] && printf 1 || printf 0)"
+check_eq "4.1 retrigger unknown profile no claim" "0" \
+  "$([ -e "$R41_RET/bosses/ws-1.json" ] && printf 1 || printf 0)"
+check_eq "4.1 retrigger unknown profile no rename" "" "$(cat "$R41_RENAME")"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" \
+  run_boss_fail_state "$R41_RET" retrigger p41-ret --project "$P_R41" --profile claude 2>&1)"
+check_contains "4.1 retrigger profile conflict" "profile_runner_conflict" "$err"
+check_contains "4.1 retrigger profile conflict names recorded runner" "apply-deepseek" "$err"
+check_eq "4.1 retrigger profile conflict state unchanged" "$R41_RET_HASH" \
+  "$(sha1sum "$R41_RET_FILE" | cut -d' ' -f1)"
+check_eq "4.1 retrigger profile conflict no event" "0" \
+  "$([ -e "$R41_RET_EV" ] && printf 1 || printf 0)"
+check_eq "4.1 retrigger profile conflict no claim" "0" \
+  "$([ -e "$R41_RET/bosses/ws-1.json" ] && printf 1 || printf 0)"
+check_eq "4.1 retrigger profile conflict no rename" "" "$(cat "$R41_RENAME")"
+R41_PROMPT="$TMP/r41-retrigger-prompt.log"; : >"$R41_PROMPT"
+out="$(BOSS_CONFIG="$PCONF" HERDR_LIVE_PANES=p-r41-ret HERDR_PROMPT_LOG="$R41_PROMPT" \
+  run_boss_state "$R41_RET" retrigger p41-ret --project "$P_R41" --profile deepseek)"
+check_eq "4.1 retrigger same-runner profile accepted" "retriggered" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "4.1 retrigger same-runner clears interrupted" "false" \
+  "$(jq -r '.interrupted // false' "$R41_RET_FILE")"
+err="$(BOSS_CONFIG="$PCONF" run_boss_fail_state "$R41_RET" retrigger 2>&1)"
+check_contains "4.1 retrigger usage names --profile" "--profile <name>" "$err"
+
+R41_RES="$TMP/r41-resume-state"; mkdir -p "$R41_RES/applies"
+R41_RES_FILE="$R41_RES/applies/$(run_lib sha1_hex "$P_R41")-p41-res.json"
+jq -n --arg p "$P_R41" '{change:"p41-res",project:$p,workspace_id:"ws-1",
+  runner:"apply-deepseek",kind:"opencode",agent:"apply-p41-res",pane_id:"p-r41-res",
+  tab_id:"t-r41-res",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  waiter_pid:null,parked:true,parked_at:"2026-01-01T00:00:00+0000",
+  apply_cmd:"/opsx:apply p41-res"}' >"$R41_RES_FILE"
+R41_RES_HASH="$(sha1sum "$R41_RES_FILE" | cut -d' ' -f1)"
+R41_RES_EV="$R41_RES/cycles/$(run_lib sha1_hex "$P_R41")-p41-res.events.jsonl"
+R41_JOURNAL="$P_R41/openspec/journal.md"
+: >"$R41_RENAME"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" \
+  run_boss_fail_state "$R41_RES" resume p41-res --project "$P_R41" --profile nope 2>&1)"
+check_contains "4.1 resume unknown profile" "unknown_profile" "$err"
+check_eq "4.1 resume unknown profile state unchanged" "$R41_RES_HASH" \
+  "$(sha1sum "$R41_RES_FILE" | cut -d' ' -f1)"
+check_eq "4.1 resume unknown profile no event" "0" \
+  "$([ -e "$R41_RES_EV" ] && printf 1 || printf 0)"
+check_eq "4.1 resume unknown profile no journal" "0" \
+  "$([ -e "$R41_JOURNAL" ] && printf 1 || printf 0)"
+check_eq "4.1 resume unknown profile no claim" "0" \
+  "$([ -e "$R41_RES/bosses/ws-1.json" ] && printf 1 || printf 0)"
+check_eq "4.1 resume unknown profile no rename" "" "$(cat "$R41_RENAME")"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" \
+  run_boss_fail_state "$R41_RES" resume p41-res --project "$P_R41" --profile claude 2>&1)"
+check_contains "4.1 resume profile conflict" "profile_runner_conflict" "$err"
+check_eq "4.1 resume profile conflict state unchanged" "$R41_RES_HASH" \
+  "$(sha1sum "$R41_RES_FILE" | cut -d' ' -f1)"
+check_eq "4.1 resume profile conflict no event" "0" \
+  "$([ -e "$R41_RES_EV" ] && printf 1 || printf 0)"
+check_eq "4.1 resume profile conflict no journal" "0" \
+  "$([ -e "$R41_JOURNAL" ] && printf 1 || printf 0)"
+check_eq "4.1 resume profile conflict no claim" "0" \
+  "$([ -e "$R41_RES/bosses/ws-1.json" ] && printf 1 || printf 0)"
+out="$(BOSS_CONFIG="$PCONF" HERDR_LIVE_PANES=p-r41-res \
+  run_boss_state "$R41_RES" resume p41-res --project "$P_R41" --profile deepseek)"
+check_eq "4.1 resume same-runner profile accepted" "resumed" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "4.1 resume same-runner live started false" "false" \
+  "$(printf '%s' "$out" | jq -r '.started')"
+# The successful resume wrote the project journal; clear it so later worktree
+# dispatch fixtures in P_R41 start from a clean base checkout.
+rm -f "$R41_JOURNAL"
+err="$(BOSS_CONFIG="$PCONF" run_boss_fail_state "$R41_RES" resume 2>&1)"
+check_contains "4.1 resume usage names --profile" "--profile <name>" "$err"
+
+R41_MDONE="$TMP/r41-mission-done-state"; mkdir -p "$R41_MDONE/cycles"
+P_R41_HASH="$(run_lib sha1_hex "$P_R41")"
+printf '{"event":"finish","change":"p41-done"}\n' \
+  >"$R41_MDONE/cycles/$P_R41_HASH-p41-done.events.jsonl"
+: >"$R41_RENAME"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" \
+  run_boss_fail_state "$R41_MDONE" mission next m41-done --project "$P_R41" --profile nope 2>&1)"
+check_contains "4.1 mission next unknown profile before early return" "unknown_profile" "$err"
+check_not_contains "4.1 mission next unknown profile not mission_complete" "mission_complete" "$err"
+check_eq "4.1 mission next unknown profile no claim" "0" \
+  "$([ -e "$R41_MDONE/bosses/ws-1.json" ] && printf 1 || printf 0)"
+R41_MNEXT="$TMP/r41-mission-next-state"; mkdir -p "$R41_MNEXT"
+R41_MTAB="$TMP/r41-mission-tab.log"; : >"$R41_MTAB"
+err="$(BOSS_CONFIG="$PCONF" HERDR_RENAME_LOG="$R41_RENAME" \
+  HERDR_TAB_CREATE_LOG="$R41_MTAB" \
+  run_boss_fail_state "$R41_MNEXT" mission next m41-next --project "$P_R41" \
+  --profile nope --skip-reconcile --worktree 2>&1)"
+check_contains "4.1 mission next unknown profile target" "unknown_profile" "$err"
+check_eq "4.1 mission next unknown profile no claim" "0" \
+  "$([ -e "$R41_MNEXT/bosses/ws-1.json" ] && printf 1 || printf 0)"
+check_eq "4.1 mission next unknown profile no tab" "" "$(cat "$R41_MTAB")"
+check_eq "4.1 mission next unknown profile no apply state" "0" \
+  "$([ -d "$R41_MNEXT/applies" ] && find "$R41_MNEXT/applies" -name '*.json' | wc -l | tr -d ' ' || printf 0)"
+
+R41_DISP_OV="$TMP/r41-dispatch-override-state"; mkdir -p "$R41_DISP_OV/applies"
+R41_DISP_OV_FILE="$R41_DISP_OV/applies/$P_R41_HASH-p41-disp2.json"
+jq -n --arg p "$P_R41" '{change:"p41-disp2",project:$p,workspace_id:"ws-1",
+  runner:"apply-deepseek",agent:"apply-p41-disp2",pane_id:null,tab_id:null,
+  waiter_pid:null,merge_state:"none",merged:false,merge_test:"not_run"}' \
+  >"$R41_DISP_OV_FILE"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$R41_DISP_OV" dispatch p41-disp2 \
+  --project "$P_R41" --profile claude --worktree)"
+check_eq "4.1 dispatch profile overrides recorded runner" "opencode" \
+  "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "4.1 dispatch state records profile runner" "opencode" \
+  "$(jq -r '.runner' "$R41_DISP_OV_FILE")"
+
+# 4.2 Agent overrides work for apply, Claude and review; the OpenCode review
+# profile rule is explicit and still enforced.
+P42CONF="$TMP/role-agent-overrides.toml"
+{
+  cat "$PCONF"
+  cat <<'EOF'
+
+[agents.apply.open-override]
+runner = "opencode"
+tag = "open-override"
+agent = "custom-apply"
+
+[agents.apply.claude-override]
+runner = "plan-claude"
+tag = "claude-apply"
+agent = "custom-claude-apply"
+
+[agents.plan.claude-override]
+runner = "plan-claude"
+tag = "claude-plan"
+agent = "custom-claude-plan"
+
+[agents.review.claude-override]
+runner = "review-claude"
+tag = "claude-review"
+agent = "custom-claude-review"
+
+[agents.review.open-bad]
+runner = "review-gpt"
+tag = "open-bad"
+agent = "custom-review-bad"
+
+[profiles.overrides-open]
+plan = "claude-override"
+apply = "open-override"
+review = "claude-override"
+
+[profiles.overrides-claude]
+plan = "claude-override"
+apply = "claude-override"
+review = "claude-override"
+
+[profiles.overrides-open-bad]
+plan = "claude-override"
+apply = "open-override"
+review = "open-bad"
+EOF
+} >"$P42CONF"
+
+P42_OPEN_ST="$TMP/p42-open-apply-state"; mkdir -p "$P42_OPEN_ST"
+P42_OPEN_LOG="$TMP/p42-open-apply-start.log"; : >"$P42_OPEN_LOG"
+out="$(BOSS_CONFIG="$P42CONF" HERDR_AGENT_START_LOG="$P42_OPEN_LOG" \
+  run_boss_state "$P42_OPEN_ST" dispatch p42-open-apply --project "$P_R41" \
+  --profile overrides-open --worktree)"
+check_eq "4.2 apply opencode override runner" "opencode" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "4.2 apply opencode override --agent" "--agent custom-apply" "$(cat "$P42_OPEN_LOG")"
+
+P42_CLAUDE_ST="$TMP/p42-claude-apply-state"; mkdir -p "$P42_CLAUDE_ST"
+P42_CLAUDE_LOG="$TMP/p42-claude-apply-start.log"; : >"$P42_CLAUDE_LOG"
+out="$(BOSS_CONFIG="$P42CONF" HERDR_AGENT_START_LOG="$P42_CLAUDE_LOG" \
+  run_boss_state "$P42_CLAUDE_ST" dispatch p42-claude-apply --project "$P_R41" \
+  --profile overrides-claude --worktree)"
+check_eq "4.2 apply claude override runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "4.2 apply claude override --agent" "--agent custom-claude-apply" "$(cat "$P42_CLAUDE_LOG")"
+check_contains "4.2 apply claude override model" "--model opus" "$(cat "$P42_CLAUDE_LOG")"
+
+P42_PLAN_ST="$TMP/p42-plan-state"; mkdir -p "$P42_PLAN_ST"
+P42_PLAN_TAB="$TMP/p42-plan-tab.log"; P42_PLAN_LOG="$TMP/p42-plan-start.log"
+P42_PLAN_PROMPT="$TMP/p42-plan-prompt.log"
+: >"$P42_PLAN_TAB"; : >"$P42_PLAN_LOG"; : >"$P42_PLAN_PROMPT"
+out="$(BOSS_CONFIG="$P42CONF" HERDR_TAB_CREATE_LOG="$P42_PLAN_TAB" \
+  HERDR_AGENT_START_LOG="$P42_PLAN_LOG" HERDR_PROMPT_LOG="$P42_PLAN_PROMPT" \
+  run_boss_state "$P42_PLAN_ST" plan start "ov" --project "$P_R41" \
+  --profile overrides-claude --json)"
+check_eq "4.2 plan claude override status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "4.2 plan claude override runner" "plan-claude" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "4.2 plan claude override agent" "plan-claude-plan--ov" "$(printf '%s' "$out" | jq -r '.agent')"
+check_contains "4.2 plan claude override --agent" "--agent custom-claude-plan" "$(cat "$P42_PLAN_LOG")"
+check_contains "4.2 plan claude override colon spelling" "/opsx:explore ov" "$(cat "$P42_PLAN_PROMPT")"
+
+P42_REV_ST="$TMP/p42-review-state"; mkdir -p "$P42_REV_ST"
+make_review_state "$P42_REV_ST" "$P_R41" p42-review
+P42_RAPPLY="$P42_REV_ST/applies/$P_R41_HASH-p42-review.json"
+jq '. + {model:{status:"confirmed",declared:"deepseek/deepseek-flash",confirmed:"deepseek/deepseek-flash",provider:"deepseek"}}' \
+  "$P42_RAPPLY" >"$P42_RAPPLY.tmp" && mv "$P42_RAPPLY.tmp" "$P42_RAPPLY"
+P42_REV_TAB="$TMP/p42-review-tab.log"; P42_REV_LOG="$TMP/p42-review-start.log"
+P42_REV_PROMPT="$TMP/p42-review-prompt.log"
+: >"$P42_REV_TAB"; : >"$P42_REV_LOG"; : >"$P42_REV_PROMPT"
+out="$(BOSS_CONFIG="$P42CONF" HERDR_TAB_CREATE_LOG="$P42_REV_TAB" \
+  HERDR_AGENT_START_LOG="$P42_REV_LOG" HERDR_PROMPT_LOG="$P42_REV_PROMPT" \
+  HERDR_AGENT_SESSION_ID=ses-p42-claude HERDR_LIVE_PANES=pane-review-claude-review--p42-review \
+  run_boss_state "$P42_REV_ST" review start p42-review --project "$P_R41" \
+  --profile overrides-claude --json)"
+check_eq "4.2 review claude override status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "4.2 review claude override runner" "review-claude" "$(printf '%s' "$out" | jq -r '.runner')"
+check_eq "4.2 review claude override tag" "claude-review" "$(printf '%s' "$out" | jq -r '.tag')"
+check_eq "4.2 review claude override agent" "review-claude-review--p42-review" "$(printf '%s' "$out" | jq -r '.agent')"
+check_contains "4.2 review claude override --agent" "--agent custom-claude-review" "$(cat "$P42_REV_LOG")"
+check_contains "4.2 review claude override permission mode" "--permission-mode bypassPermissions" "$(cat "$P42_REV_LOG")"
+
+out="$(BOSS_CONFIG="$P42CONF" run_boss_state "$P42_REV_ST" status p42-review \
+  --project "$P_R41" --profile overrides-claude --json)"
+check_eq "4.2 status apply agent override" "custom-claude-apply" "$(printf '%s' "$out" | jq -r '.agents.apply.agent')"
+check_eq "4.2 status plan agent override" "custom-claude-plan" "$(printf '%s' "$out" | jq -r '.agents.plan.agent')"
+check_eq "4.2 status review agent override" "custom-claude-review" "$(printf '%s' "$out" | jq -r '.agents.review.agent')"
+
+P42_BAD_ST="$TMP/p42-review-bad-state"; mkdir -p "$P42_BAD_ST"
+make_review_state "$P42_BAD_ST" "$P_R41" p42-review-bad
+P42_BAD_TAB="$TMP/p42-review-bad-tab.log"; : >"$P42_BAD_TAB"
+err="$(BOSS_CONFIG="$P42CONF" HERDR_TAB_CREATE_LOG="$P42_BAD_TAB" \
+  run_boss_fail_state "$P42_BAD_ST" review start p42-review-bad --project "$P_R41" \
+  --profile overrides-open-bad --json 2>&1)"
+check_contains "4.2 review opencode custom agent refused" "review_agent_invalid" "$err"
+check_eq "4.2 review opencode custom agent no tab" "" "$(cat "$P42_BAD_TAB")"
+
+# 4.3 Identity separator, canonical unique tags and long tagged names.
+check_eq "4.3 plan agent untagged" "plan-foo-bar" "$(run_lib plan_agent_name foo-bar)"
+check_eq "4.3 plan agent tagged separator" "plan-foo--bar" "$(run_lib plan_agent_name bar foo)"
+check_eq "4.3 plan sidecar tagged distinct from untagged" "1" \
+  "$([ "$(run_lib plan_state_file_for /proj foo-bar)" != "$(run_lib plan_state_file_for /proj bar foo)" ] && printf 1 || printf 0)"
+check_eq "4.3 review agent untagged" "review-foo-bar" "$(run_lib review_agent_name foo-bar)"
+check_eq "4.3 review agent tagged separator" "review-foo--bar" "$(run_lib review_agent_name bar foo)"
+check_eq "4.3 review sidecar tagged distinct from untagged" "1" \
+  "$([ "$(run_lib review_state_file_for /proj foo-bar)" != "$(run_lib review_state_file_for /proj bar foo)" ] && printf 1 || printf 0)"
+P43_LONG_A="$(run_lib plan_agent_name "a-very-long-scope-name-exceeding" "tag-one-long-enough")"
+P43_LONG_B="$(run_lib plan_agent_name "a-very-long-scope-name-exceeding" "tag-two-long-enough")"
+check_eq "4.3 long tagged plan name fits Herdr" "1" \
+  "$([ "${#P43_LONG_A}" -le 32 ] && printf 1 || printf 0)"
+check_contains "4.3 long tagged plan name keeps separator" "--" "$P43_LONG_A"
+check_eq "4.3 long tagged plan names distinct" "1" \
+  "$([ "$P43_LONG_A" != "$P43_LONG_B" ] && printf 1 || printf 0)"
+
+P43_TAB="$TMP/p43-tab.log"
+p43_bad_tag() {
+  local name="$1" body="$2" code="$3" needle="${4:-}"
+  local conf="$TMP/p43-$name.toml" st="$TMP/p43-$name-state" err
+  mkdir -p "$st"
+  { cat "$PCONF"; printf '\n[agents.plan.%s]\nrunner = "opencode"\n%s\n' "$name" "$body"; } >"$conf"
+  : >"$P43_TAB"
+  err="$(BOSS_CONFIG="$conf" HERDR_TAB_CREATE_LOG="$P43_TAB" \
+    run_boss_fail_state "$st" plan start "tag test" --project "$P_R41" --json 2>&1)"
+  check_contains "4.3 tag $name rejected" "$code" "$err"
+  if [ -n "$needle" ]; then
+    check_contains "4.3 tag $name names $needle" "$needle" "$err"
+  fi
+  check_eq "4.3 tag $name creates no tab" "" "$(cat "$P43_TAB")"
+}
+p43_bad_tag case 'tag = "DeepSeek"' invalid_agent_tag
+p43_bad_tag punct 'tag = "a.b"' invalid_agent_tag
+p43_bad_tag bang 'tag = "!!!"' invalid_agent_tag "no usable characters"
+p43_bad_tag double 'tag = "foo--bar"' invalid_agent_tag
+P43_DUP="$TMP/p43-dup.toml"
+{
+  cat "$PCONF"
+  printf '\n[agents.plan.dup1]\nrunner = "opencode"\ntag = "shared"\n'
+  printf '\n[agents.plan.dup2]\nrunner = "opencode"\ntag = "shared"\n'
+} >"$P43_DUP"
+: >"$P43_TAB"
+err="$(BOSS_CONFIG="$P43_DUP" HERDR_TAB_CREATE_LOG="$P43_TAB" \
+  run_boss_fail_state "$TMP/p43-dup-state" plan start "dup test" --project "$P_R41" --json 2>&1)"
+check_contains "4.3 duplicate tag rejected" "duplicate_agent_tag" "$err"
+check_contains "4.3 duplicate tag names tag" "shared" "$err"
+check_eq "4.3 duplicate tag creates no tab" "" "$(cat "$P43_TAB")"
+P43_DEF="$TMP/p43-dup-default.toml"
+{ cat "$PCONF"; printf '\n[agents.plan.gpt-agent]\nrunner = "opencode"\n'; } >"$P43_DEF"
+err="$(BOSS_CONFIG="$P43_DEF" HERDR_TAB_CREATE_LOG="$P43_TAB" \
+  run_boss_fail_state "$TMP/p43-dup-default-state" plan start "dup default" --project "$P_R41" --json 2>&1)"
+check_contains "4.3 duplicate default tag rejected" "duplicate_agent_tag" "$err"
+
+# 4.5 Aggregate status JSON keeps profile and resolved agents with no applies.
+P45_EMPTY="$TMP/p45-empty-state"; mkdir -p "$P45_EMPTY"
+out="$(BOSS_CONFIG="$PCONF" run_boss_state "$P45_EMPTY" status --project "$P_R41" \
+  --profile deepseek --json)"
+check_eq "4.5 empty aggregate profile" "deepseek" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "4.5 empty aggregate plan runner" "plan-gpt" "$(printf '%s' "$out" | jq -r '.agents.plan.runner')"
+check_eq "4.5 empty aggregate apply runner" "apply-deepseek" "$(printf '%s' "$out" | jq -r '.agents.apply.runner')"
+check_eq "4.5 empty aggregate review runner" "review-gpt" "$(printf '%s' "$out" | jq -r '.agents.review.runner')"
+check_eq "4.5 empty aggregate applies empty" "0" "$(printf '%s' "$out" | jq -r '.applies | length')"
+P45_TEXT="$(BOSS_CONFIG="$PCONF" run_boss_state "$P45_EMPTY" status --project "$P_R41" \
+  --profile deepseek 2>/dev/null)"
+check_contains "4.5 empty text profile" "profile: deepseek" "$P45_TEXT"
+check_contains "4.5 empty text resolved agents" \
+  "resolved agents: plan=plan-gpt apply=apply-deepseek review=review-gpt" "$P45_TEXT"
+
+# 4.6 BOSS_PROFILE resolution, explicit-over-env precedence, unknown profiles,
+# helper isolation and retrigger/resume/mission next coverage.
+out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=claude \
+  run_boss_state "$PSTATUS" status prof-status --project "$P_PROF" --json)"
+check_eq "4.6 BOSS_PROFILE status profile" "claude" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "4.6 BOSS_PROFILE status apply runner" "opencode" "$(printf '%s' "$out" | jq -r '.agents.apply.runner')"
+out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=claude \
+  run_boss_state "$PSTATUS" status prof-status --project "$P_PROF" --profile deepseek --json)"
+check_eq "4.6 explicit profile wins over env" "deepseek" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "4.6 explicit profile plan runner" "plan-gpt" "$(printf '%s' "$out" | jq -r '.agents.plan.runner')"
+err="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=nope \
+  run_boss_fail_state "$PSTATUS" status prof-status --project "$P_PROF" --json 2>&1)"
+check_contains "4.6 BOSS_PROFILE unknown profile rejected" "unknown_profile" "$err"
+out="$(BOSS_CONFIG="$PCONF" BOSS_PROFILE=claude \
+  run_boss_state "$PSTATUS" status prof-status --project "$P_PROF" --json)"
+check_eq "4.6 helper ignores ambient BOSS_PROFILE" "null" "$(printf '%s' "$out" | jq -r '.profile')"
+
+R46_MENV="$TMP/r46-mission-env-state"; mkdir -p "$R46_MENV"
+out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=claude \
+  run_boss_state "$R46_MENV" mission next m41-next --project "$P_R41" --skip-reconcile --worktree)"
+check_eq "4.6 mission next BOSS_PROFILE profiles apply" "opencode" \
+  "$(printf '%s' "$out" | jq -r '.runner')"
+R46_MEX="$TMP/r46-mission-explicit-state"; mkdir -p "$R46_MEX"
+out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=claude \
+  run_boss_state "$R46_MEX" mission next m41-next2 --project "$P_R41" \
+  --profile deepseek --skip-reconcile --worktree)"
+check_eq "4.6 mission next explicit profile wins over env" "apply-deepseek" \
+  "$(printf '%s' "$out" | jq -r '.runner')"
+R46_MUNK="$TMP/r46-mission-unknown-state"; mkdir -p "$R46_MUNK"
+err="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=nope \
+  run_boss_fail_state "$R46_MUNK" mission next m41-next --project "$P_R41" \
+  --dry-run 2>&1)"
+check_contains "4.6 mission next env unknown profile rejected" "unknown_profile" "$err"
+
+R46_RET="$TMP/r46-retrigger-state"; mkdir -p "$R46_RET/applies"
+R46_RET_FILE="$R46_RET/applies/$P_R41_HASH-p41-ret.json"
+jq -n --arg p "$P_R41" '{change:"p41-ret",project:$p,workspace_id:"ws-1",
+  runner:"apply-deepseek",kind:"opencode",agent:"apply-p41-ret",pane_id:"p-r46-ret",
+  tab_id:"t-r46-ret",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  waiter_pid:null,apply_cmd:"/opsx-apply p41-ret",yield:"y",lessons:""}' \
+  >"$R46_RET_FILE"
+err="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=claude \
+  run_boss_fail_state "$R46_RET" retrigger p41-ret --project "$P_R41" 2>&1)"
+check_contains "4.6 retrigger env profile conflict" "profile_runner_conflict" "$err"
+out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=deepseek \
+  HERDR_LIVE_PANES=p-r46-ret \
+  run_boss_state "$R46_RET" retrigger p41-ret --project "$P_R41")"
+check_eq "4.6 retrigger env profile accepted" "retriggered" "$(printf '%s' "$out" | jq -r '.status')"
+
+P_R46="$TMP/project-role-46"
+make_project "$P_R46"
+make_change "$P_R46" p46-res '- [ ] 1.1 Code.'
+R46_RES="$TMP/r46-resume-state"; mkdir -p "$R46_RES/applies"
+R46_RES_FILE="$R46_RES/applies/$(run_lib sha1_hex "$P_R46")-p46-res.json"
+jq -n --arg p "$P_R46" '{change:"p46-res",project:$p,workspace_id:"ws-1",
+  runner:"apply-deepseek",kind:"opencode",agent:"apply-p46-res",pane_id:"p-r46-res",
+  tab_id:"t-r46-res",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  waiter_pid:null,parked:true,parked_at:"2026-01-01T00:00:00+0000",
+  apply_cmd:"/opsx:apply p46-res"}' >"$R46_RES_FILE"
+R46_RES_HASH="$(sha1sum "$R46_RES_FILE" | cut -d' ' -f1)"
+R46_RES_EV="$R46_RES/cycles/$(run_lib sha1_hex "$P_R46")-p46-res.events.jsonl"
+err="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=claude \
+  run_boss_fail_state "$R46_RES" resume p46-res --project "$P_R46" 2>&1)"
+check_contains "4.6 resume env profile conflict" "profile_runner_conflict" "$err"
+check_eq "4.6 resume env conflict state unchanged" "$R46_RES_HASH" \
+  "$(sha1sum "$R46_RES_FILE" | cut -d' ' -f1)"
+check_eq "4.6 resume env conflict no event" "0" \
+  "$([ -e "$R46_RES_EV" ] && printf 1 || printf 0)"
+check_eq "4.6 resume env conflict no journal" "0" \
+  "$([ -e "$P_R46/openspec/journal.md" ] && printf 1 || printf 0)"
+out="$(BOSS_CONFIG="$PCONF" BOSS_TEST_PROFILE=deepseek \
+  HERDR_LIVE_PANES=p-r46-res \
+  run_boss_state "$R46_RES" resume p46-res --project "$P_R46")"
+check_eq "4.6 resume env profile accepted" "resumed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "4.6 resume env profile started false" "false" "$(printf '%s' "$out" | jq -r '.started')"
+
 
 # --------------------------------------------------------------- result ---
 

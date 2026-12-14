@@ -313,6 +313,41 @@ profile_validate() {
   die_json "unknown_profile" "unknown profile '$profile' in $BOSS_CONFIG; configured profiles: $configured"
 }
 
+# profile_preflight [<explicit-profile>] -- validate the config and selected
+# profile before any claim, journal write or early return. A malformed config
+# or an unknown profile fails here with the usual config error.
+profile_preflight() {
+  local profile_explicit="${1:-}" cfg profile
+  cfg="$(config_json)" || exit 1
+  model_config_validate "$cfg"
+  profile="$(profile_name_for "$profile_explicit")"
+  profile_validate "$cfg" "$profile"
+}
+
+# recorded_runner_for_apply <command> <recorded-runner> [<explicit-profile>] --
+# print the explicit-runner argument for resolving an apply that already has a
+# recorded runner (retrigger/resume). A selected profile that resolves the
+# apply role to another runner is refused with profile_runner_conflict before
+# any claim, state or journal write; a profile that resolves the recorded
+# runner keeps the profile's tag and agent override. With no selected profile
+# the recorded runner wins.
+recorded_runner_for_apply() {
+  local command="$1" recorded="$2" profile_explicit="${3:-}" profile choice resolved
+  profile="$(profile_name_for "$profile_explicit")"
+  if [ -n "$profile" ] && [ -n "$recorded" ]; then
+    choice="$(role_resolution_json apply "" "$profile_explicit")" || exit 1
+    resolved="$(printf '%s' "$choice" | jq -r '.runner // empty')"
+    if [ -n "$resolved" ] && [ "$resolved" != "$recorded" ]; then
+      die_json "profile_runner_conflict" "$command keeps the recorded apply runner '$recorded'; profile '$profile' resolves apply to '$resolved'; use 'boss dispatch <change> --profile $profile' to start a new runner" \
+        "$(jq -nc --arg c "$command" --arg rec "$recorded" --arg p "$profile" --arg r "$resolved" \
+          '{command: $c, recorded_runner: $rec, profile: $p, profile_runner: $r}')"
+    fi
+    printf '\n'
+    return 0
+  fi
+  printf '%s\n' "$recorded"
+}
+
 # role_resolution_json <role> [<explicit-name>] [<explicit-profile>] -- the
 # selected runner name and agent identity for a role as compact JSON:
 # {runner, tag, profile_agent, agent_override}. Resolution order is explicit

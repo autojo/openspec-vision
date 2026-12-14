@@ -43,11 +43,20 @@ apply = "deepseek"
 ```
 
 An agent entry may also carry a `tag` (default: its key) and an `agent`
-override (the OpenCode/Claude agent used in the tab). A profile is selected by
-`--profile <name>` on a command, `BOSS_PROFILE`, or `boss session --profile`;
-when no profile is selected, `[roles]` applies as before. Resolution becomes:
-explicit `--runner` > change/mission bullet > profile agent > `[roles]` >
-`default`.
+override (the native OpenCode/Claude agent profile used in the tab). Tags are
+canonical: the effective tag must be lowercase letters, digits, `_` and `-`
+without leading, trailing or repeated hyphens, and two agents of one role may
+not share a tag. A profile is selected by `--profile <name>` on a command,
+`BOSS_PROFILE`, or `boss session --profile`; when no profile is selected,
+`[roles]` applies as before. Resolution becomes: explicit `--runner` >
+change/mission bullet > profile agent > `[roles]` > `default`.
+
+The `agent` override is honored by the native start paths: plan tabs use it
+for OpenCode and Claude (with `--agent`), apply tabs pass it for OpenCode and
+Claude, and a Claude review passes it as `--agent`. An OpenCode review always
+uses the `boss-review` profile; any other OpenCode review agent is refused with
+`review_agent_invalid`. ACP runners keep their own `command`/`model`/`mode`
+configuration and ignore the tab agent field.
 
 *Alternative rejected:* editing the one global `[roles]` per session; it races
 other sessions and was already reverted once. *Alternative rejected:* only
@@ -56,13 +65,19 @@ name multiple reviewers cleanly.
 
 ### 2. Tagged plan and review identities
 
-The selected agent's tag prefixes the tab and sidecar identities:
-`plan-<tag>-<scope>` and `review-<tag>-<change>`; the review report files
-become `reviews/<sha>-independent-<tag>.json`/`.md`, and the sidecar is keyed
-by project, change and tag. Two agents of the same role can therefore work on
-the same change concurrently; `/opsx-*` prompts and wake sidecars carry the
-tag. `--runner` without a profile uses the runner name as the tag. Existing
-untagged state keys stay readable; a start without a tag keeps the old names.
+The selected agent's tag prefixes the tab and sidecar identities with an
+unambiguous separator: `plan-<tag>--<scope>` and `review-<tag>--<change>`; the
+review report files become `reviews/<sha>-independent-<tag>.json`/`.md`, and
+the sidecar is keyed by project, change and tag (`<hash>-<change>--<tag>.json`).
+`normalize_name` collapses repeated hyphens, so an untagged `<role>-<scope>`
+can never contain `--` and cannot collide with a tagged identity; for example
+tag `foo` with scope `bar` is `plan-foo--bar`, never untagged `plan-foo-bar`.
+Tags are validated as canonical and unique per role, so case and punctuation
+variants cannot merge two reviewers' sidecars or report files. Two agents of
+one role can therefore work on the same change concurrently; `/opsx-*` prompts
+and wake sidecars carry the tag. `--runner` without a profile uses the runner
+name as the tag. Existing untagged state keys stay readable; a start without a
+tag keeps the old names.
 
 *Alternative rejected:* one review tab per change and overwriting the report;
 the operator asked for multiple reviewers, and the earlier Claude/DeepSeek pair
@@ -80,8 +95,15 @@ a parallel apply.
 `boss session --profile <name>` records the profile in the session environment
 (`BOSS_PROFILE`) for the tab it starts; ordinary commands accept `--profile` or
 the environment. `boss status` shows the active profile and resolved role
-agents. A profile name that is not defined fails with a clear error before any
-side effect.
+agents. The aggregate `boss status --json` is a top-level object with the role
+status (`profile`, `agents`, `roles`, ...) and an `applies` array, so the
+profile and resolved agents are reported even when no apply exists. A profile
+name that is not defined, or a malformed config, fails with a clear error
+before any claim, journal write, state write or early return on dispatch,
+retrigger, resume and mission next. Retrigger and resume keep the recorded
+apply runner: a selected profile that resolves the apply role to another runner
+is refused with `profile_runner_conflict` before any side effect instead of
+being ignored.
 
 ## Risks / Trade-offs
 

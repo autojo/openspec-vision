@@ -438,20 +438,51 @@ profile in `[profiles.<name>]` maps each role to one named agent. The global
 `boss.toml` is shared by every session and must not be edited to pin one
 session's model set; select a profile with `--profile <name>` or
 `BOSS_PROFILE=<name>` instead (and `boss session --profile <name>` exports it
-to the tab it starts). Resolution order is explicit `--runner`, change/mission
-`runner:` bullet, the profile agent, `[roles]`, then `default`; selecting a
-profile never modifies `[roles]`. `boss status --json` reports the active
-`profile` and the resolved agent for each role.
+to the tab it starts); `--profile` wins over the environment. Resolution order
+is explicit `--runner`, change/mission `runner:` bullet, the profile agent,
+`[roles]`, then `default`; selecting a profile never modifies `[roles]`.
+`boss status --json` reports the active `profile` and the resolved agent for
+each role, including in the aggregate object when no apply is recorded. An
+unknown profile or malformed config fails before any claim, journal/state
+write or early return; retrigger and resume keep the recorded apply runner and
+refuse a profile that resolves apply elsewhere with `profile_runner_conflict`.
+
+An optional `agent` field selects the native OpenCode or Claude agent profile
+passed as `--agent`. An OpenCode review must use the `boss-review` profile (any
+other OpenCode review agent fails with `review_agent_invalid`); a Claude review
+may name a configured Claude profile. An ACP runner ignores the tab `agent`
+field. Tags are canonical lowercase letters, digits, `_` and `-`, unique within
+a role.
 
 Several planners or reviewers can run for the same scope or change. A named
 agent's tag (default: its key) keys the identities: plan tab, agent and sidecar
-use `plan-<tag>-<scope>`, review tab, agent and sidecar use
-`review-<tag>-<change>`, and review reports are
-`reviews/<sha>-independent-<tag>.json` and `.md`. Start each reviewer with its
+use `plan-<tag>--<scope>`, review tab, agent and sidecar use
+`review-<tag>--<change>`, and review reports are
+`reviews/<sha>-independent-<tag>.json` and `.md`. The double-hyphen separator
+keeps tagged and untagged identities distinct. Start each reviewer with its
 named agent (`--profile <name>`) and read each tagged report file; a start
 without a tag keeps the old untagged names and report paths.
 
 ```toml
+[runners.plan-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-plan"
+
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+
+[runners.deepseek-apply]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-apply"
+apply = "/opsx-apply {change}"
+
 [agents.plan.deepseek]
 runner = "plan-deepseek-tab"
 
@@ -459,7 +490,7 @@ runner = "plan-deepseek-tab"
 runner = "review-deepseek-tab"
 
 [agents.apply.deepseek]
-runner = "opencode-deepseek"
+runner = "deepseek-apply"
 
 [profiles.deepseek]
 plan = "deepseek"

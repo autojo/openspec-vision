@@ -1,17 +1,17 @@
 # SHA-256 of the vendored runtime, sorted by file name.
 # Regenerate with scripts/runtime-manifest.sh --write after an
 # intentional change to runtime/bin; CI verifies it.
-d5cea82fe420db256d5db069a227fcc46f6758ae470e52567056b496fb089124  runtime/bin/boss
+5d7ea8c5fc7488e5968ab7a3ff7c7c937409f1ad49a6b8b9aa02b44259e7fd71  runtime/bin/boss
 a46d48c7cf45781c46ee313624b5972cc8848fea75555b2a2e2d6a0f76ebae4c  runtime/bin/boss-acp
-ef61bb5fc69d96065f8a30dcba9eded451dc2a54283e19b2814ab63c7ea6960e  runtime/bin/boss-apply.sh
+1802323628ae18a00379f47017ac77d331b3378808d5c35a3774774c9db3ee8f  runtime/bin/boss-apply.sh
 dd8c01c475f6bc369dc9c3d8da1f2f06919bfb8ff77218823f1044e23c11bd92  runtime/bin/boss-doctor.sh
-3107f972b638cc1a69f4306d54c60c003e175d6e951d92393677f2cb371c37a3  runtime/bin/boss-jobs.sh
-4b4d1dbaef2a25a9129fe8da96a4acc9d700eb5e4da6ce5f2c5a930d41f7f5d8  runtime/bin/boss-lib.sh
-3b2edbd4841cafbdba7e21cd9a5e516f81752091d3a2ae072cbac1a79443719c  runtime/bin/boss-mission.sh
+b13c8c8263064a446f5148953de4e48c42a5f6b57c43c07f3946cbb3ad3f2989  runtime/bin/boss-jobs.sh
+2d60385852b08e056808fcf1f22471ade463c78bc4378cbc4ee3de3c43dd35ca  runtime/bin/boss-lib.sh
+7ce1e06bda13654fa07d8f1a70b69f6b356b7cf61f9c1d171e97762cf3217284  runtime/bin/boss-mission.sh
 9890ea5dfdd78cbc04ced4e8a709e782258f6f4a0315d450bae5cdbc02432d65  runtime/bin/boss-model.sh
-30990dd449ed8da38bb0d1b7429a1b87cb209c11ade2ce7faf814f4d6cfbdea3  runtime/bin/boss-review.sh
-7022d7584e3effa0116bda364e53c9a43198a7a377e19e5743daf9cb9223a025  runtime/bin/boss-run.sh
-b1c2c7db2d5f5f479b085d4fef320ca3779f985dc483d16d864c4ab2a6696ba8  runtime/bin/boss-status.sh
+aacc353675f5e5393233a354c5a961acf647c4c51b0c94aa2bf9046b0073dc79  runtime/bin/boss-review.sh
+ae7ec8c52fca7aea1d78f55a46c9928385099aabff0536146b9ff6c3289418ee  runtime/bin/boss-run.sh
+4ba184f3ad9f86ac8a85a92f465419c85064c89d13c1a6aa78facf8dbed96777  runtime/bin/boss-status.sh
 435af26232df5d00278177cf0fd860c52e108f0f4d4c7cc5015c63b7113c377d  runtime/bin/boss-waiter
 fa6606d0a4ccabddac9620fe360efec2e8469fa9d3a94614a2114fa8c8c8fcc2  runtime/lib/boss_acp.py
 ff95691be560737f67e24308df861a860f2c4d05dda540b066ee5f02f7755186  runtime/lib/boss_model.py

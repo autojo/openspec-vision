@@ -331,32 +331,59 @@ boss = "opencode"           # native, cheap model for `boss session`
 Named agents let several runners coexist for one role without editing the
 shared `[roles]` table. `[agents.<role>.<name>]` accepts `plan`, `apply` and
 `review`; each names a `runner` and may set `tag` (default: the agent name)
-and `agent` (the OpenCode/Claude agent profile used in the tab). A profile in
-`[profiles.<name>]` maps roles to named agents; select it per command with
-`--profile <name>`, per session with `BOSS_PROFILE=<name>`, or when starting a
-session with `boss session --profile <name>` (which exports `BOSS_PROFILE` to
-the tab it starts). `boss.toml` is shared by every session: never edit global
-`[roles]` for one session, select a profile instead. `boss status --json`
-reports `profile`, `agents` (name, runner, tag, agent for each role) and
-`roles` (the resolved runner per role).
+and `agent` (the native OpenCode or Claude agent profile used in the tab,
+passed as `--agent`). Tags are canonical: lowercase letters, digits, `_` and
+`-` without leading, trailing or repeated hyphens, unique within a role. An
+OpenCode review must use the `boss-review` profile; a different OpenCode review
+agent is refused with `review_agent_invalid`, while a Claude review may name a
+configured Claude agent profile. ACP runners keep their own
+`command`/`model`/`mode` configuration and ignore the tab `agent` field. A
+profile in `[profiles.<name>]` maps roles to named agents; select it per
+command with `--profile <name>`, per session with `BOSS_PROFILE=<name>`, or
+when starting a session with `boss session --profile <name>` (which exports
+`BOSS_PROFILE` to the tab it starts); `--profile` wins over the environment.
+`boss.toml` is shared by every session: never edit global `[roles]` for one
+session, select a profile instead. `boss status --json` reports `profile`,
+`agents` (name, runner, tag, agent for each role) and `roles` (the resolved
+runner per role); the aggregate `boss status --json` is a top-level object with
+those fields plus an `applies` array, so an empty state still reports the
+profile and resolved agents. An unknown profile, a malformed config or a
+profile naming an undefined agent fails with a config error before any claim,
+journal/state write or tab on dispatch, retrigger, resume and mission next.
+Retrigger and resume keep the recorded apply runner and refuse a selected
+profile that resolves apply to another runner with `profile_runner_conflict`
+before any side effect.
 
-The DeepSeek-only profile is the reference example:
+The DeepSeek-only profile is the self-contained reference example:
 
 ```toml
+[runners.plan-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-plan"
+
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+
+[runners.deepseek-apply]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-apply"
+apply = "/opsx-apply {change}"
+
 [agents.plan.deepseek]
 runner = "plan-deepseek-tab"
 
-[agents.plan.gpt]
-runner = "plan-gpt"
-
 [agents.apply.deepseek]
-runner = "opencode-deepseek"
+runner = "deepseek-apply"
 
 [agents.review.deepseek]
 runner = "review-deepseek-tab"
-
-[agents.review.claude]
-runner = "review-claude"
 
 [profiles.deepseek]
 plan = "deepseek"
@@ -367,14 +394,16 @@ apply = "deepseek"
 `--runner` still wins over the profile and a change/mission `runner:` bullet
 still wins for apply. A named agent's tag keys its identities so two planners
 can plan the same scope and two reviewers can review the same change side by
-side: plan tab label, agent name and sidecar use `plan-<tag>-<scope>`, review
-tab label, agent name and sidecar use `review-<tag>-<change>`, and review files
-become `reviews/<sha>-independent-<tag>.json`/`.md`. An explicit `--runner`
-without a profile uses the runner name as its tag. A start without a tag keeps
-the old untagged names and report paths (`plan-<scope>`, `review-<change>`,
-`reviews/<sha>-independent.json`/`.md`), and existing untagged state stays
-readable. An unknown profile or a profile naming an undefined agent fails with
-a config error before a tab or state is created.
+side: plan tab label, agent name and sidecar use `plan-<tag>--<scope>`, review
+tab label, agent name and sidecar use `review-<tag>--<change>`, and review files
+become `reviews/<sha>-independent-<tag>.json`/`.md`. The double-hyphen
+separator cannot occur in a normalized untagged name, so a tagged identity
+never collides with an untagged one; canonical unique tags keep case and
+punctuation variants and empty-normalizing tags out of the shared paths. An
+explicit `--runner` without a profile uses the runner name as its tag. A start
+without a tag keeps the old untagged names and report paths (`plan-<scope>`,
+`review-<change>`, `reviews/<sha>-independent.json`/`.md`), and existing
+untagged state stays readable.
 
 The Explorer runs on the cheap `[roles.boss]` runner. Planning and the
 independent review run in their own Herdr tabs, never in the Explorer seat:
@@ -382,7 +411,7 @@ independent review run in their own Herdr tabs, never in the Explorer seat:
 sends the explore-then-propose prompt, while `boss review start <change>`
 creates or reuses `review-<change>` in the apply or worktree workspace. A
 tagged planner or reviewer keeps the same shape with its tag in the name
-(`plan-<tag>-<scope>` and `review-<tag>-<change>`), so two reviewers of one
+(`plan-<tag>--<scope>` and `review-<tag>--<change>`), so two reviewers of one
 change keep separate tabs, sidecars, wakes and report files. Apply tabs keep
 their current workspace. A plan tab next to the boss is not an executer, so it
 never blocks a dispatch and `max_parallel = 4` still works.
@@ -799,7 +828,7 @@ retried with backoff while the result stays readable.
 is rejected by `collect`. `cancel` stops the turn and waiter but keeps the
 session, worktree and state.
 
-`boss plan start` opens a `plan-<scope>` tab (or `plan-<tag>-<scope>` for a
+`boss plan start` opens a `plan-<scope>` tab (or `plan-<tag>--<scope>` for a
 tagged agent) in the Explorer's workspace with the resolved plan runner; it
 creates no worktree, no apply state file and no waiter, only a plan sidecar at
 `$BOSS_STATE_DIR/plans/<project-hash>-plan-<identity>.json`.

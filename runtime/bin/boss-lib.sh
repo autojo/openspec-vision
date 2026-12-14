@@ -442,32 +442,60 @@ apply_agent_name() {
   printf 'apply-%s-%s\n' "$head" "$hash"
 }
 
+# role_identity_label <role> <scope> [<tag>] -- the readable identity shared by
+# a role tab label, agent name and sidecar. Untagged keeps the old plain
+# "<role>-<scope>" (and old state paths) readable. A tagged identity separates
+# the tag from the scope with "--", which normalize_name can never produce
+# because it collapses repeated hyphens, so a tagged "<tag>"/"<scope>" tuple
+# can never collide with an untagged scope (for example tag "foo" with scope
+# "bar" is "role-foo--bar", never untagged "role-foo-bar").
+role_identity_label() {
+  local role="$1" norm tag="${3:-}" tag_norm
+  norm="$(normalize_name "$2")"
+  if [ -n "$tag" ]; then
+    tag_norm="$(normalize_name "$tag")"
+    printf '%s-%s--%s\n' "$role" "$tag_norm" "$norm"
+  else
+    printf '%s-%s\n' "$role" "$norm"
+  fi
+}
+
 # role_agent_name <role> <scope> [<tag>] -- herdr agent name for a role tab.
-# The plain "<role>-<scope>" (or "<role>-<tag>-<scope>" with an agent tag) is
-# used when it fits; an over-long name keeps a prefix and a short hash so two
-# long names or two tags for the same scope stay distinct.
+# The plain "<role>-<scope>" (or "<role>-<tag>--<scope>" with an agent tag) is
+# used when it fits; an over-long name keeps a prefix and a short hash of the
+# unambiguously separated identity so two long names or two tags for the same
+# scope stay distinct. A tagged name always keeps the "--" marker.
 role_agent_name() {
-  local role="$1" norm tag="${3:-}" tag_norm prefix full head hash max_head
+  local role="$1" norm tag="${3:-}" tag_norm prefix full head hash max_head max_tag
   norm="$(normalize_name "$2")"
   if [ -n "$tag" ]; then
     tag_norm="$(normalize_name "$tag")"
     prefix="$role-$tag_norm"
-    full="$prefix-$norm"
+    full="$prefix--$norm"
     if [ "${#full}" -le 32 ]; then
       printf '%s\n' "$full"
       return 0
     fi
     hash="$(sha1_hex "$full" | cut -c1-6)"
-    # prefix + '-' + head + '-' + 6 hash characters must fit Herdr's 32.
-    max_head=$((24 - ${#prefix}))
-    if [ "$max_head" -lt 1 ]; then
-      head="$(printf '%s' "$prefix" | cut -c1-19 | sed -e 's/[-_]*$//')"
-      printf '%s-%s\n' "$head" "$hash"
+    # prefix + '--' + head + '-' + 6 hash characters must fit Herdr's 32.
+    max_head=$((23 - ${#prefix}))
+    if [ "$max_head" -ge 1 ]; then
+      head="$(printf '%s' "$norm" | cut -c1-"$max_head" | sed -e 's/[-_]*$//')"
+    else
+      head=""
+    fi
+    if [ -n "$head" ]; then
+      printf '%s--%s-%s\n' "$prefix" "$head" "$hash"
       return 0
     fi
-    head="$(printf '%s' "$norm" | cut -c1-"$max_head" | sed -e 's/[-_]*$//')"
-    [ -n "$head" ] || head="$(printf '%s' "$prefix" | cut -c1-19 | sed -e 's/[-_]*$//')"
-    printf '%s-%s-%s\n' "$prefix" "$head" "$hash"
+    if [ "${#prefix}" -le 24 ]; then
+      printf '%s--%s\n' "$prefix" "$hash"
+      return 0
+    fi
+    # The tag itself is too long: keep the role, a tag prefix and the hash.
+    max_tag=$((23 - ${#role}))
+    tag_norm="$(printf '%s' "$tag_norm" | cut -c1-"$max_tag" | sed -e 's/[-_]*$//')"
+    printf '%s--%s-%s\n' "$role" "$tag_norm" "$hash"
     return 0
   fi
   full="$role-$norm"
@@ -819,12 +847,19 @@ runner_args_of() {
   fi
   # A native agent that takes a model at start gets it from the runner's
   # declared fields (a second --model in args is refused by resolve_runner).
+  # An explicit agent profile (runner.agent or a named agent override) is
+  # passed to both native engines.
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  local agent
+  agent="$(printf '%s' "$runner" | jq -r '.agent // empty')"
   if [ "$kind" = "claude" ]; then
     model="$(printf '%s' "$runner" | jq -r '.model // empty')"
     effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
     [ -n "$model" ] && printf '%s\n' "--model" "$model"
     [ -n "$effort" ] && printf '%s\n' "--effort" "$effort"
+  fi
+  if { [ "$kind" = "opencode" ] || [ "$kind" = "claude" ]; } && [ -n "$agent" ]; then
+    printf '%s\n' "--agent" "$agent"
   fi
   # The deny block goes last: '--disallowedTools' takes several values, so
   # anything after it would be read as a tool name. It applies to the apply
@@ -897,12 +932,15 @@ engine_command() {
 }
 
 # review_state_file_for <project> <change> [<tag>] -- the review tab sidecar
-# path. A tag selects a named reviewer's own sidecar; without a tag the old
-# untagged path stays in use so existing state reads unchanged.
+# path. A tag selects a named reviewer's own sidecar, separated from the change
+# by "--" so it cannot collide with an untagged change containing that hyphen
+# (tag foo on change bar is "<hash>-bar--foo.json", never untagged "foo-bar");
+# without a tag the old untagged path stays in use so existing state reads
+# unchanged.
 review_state_file_for() {
   local project="$1" change="$2" tag="${3:-}"
   if [ -n "$tag" ]; then
-    printf '%s/%s-%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$project")" \
+    printf '%s/%s-%s--%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$project")" \
       "$(normalize_name "$change")" "$(normalize_name "$tag")"
   else
     printf '%s/%s-%s.json\n' "$BOSS_REVIEWS_DIR" "$(sha1_hex "$project")" "$(normalize_name "$change")"
@@ -952,15 +990,11 @@ review_state_write() {
 }
 
 # plan_state_file_for <project> <scope> [<tag>] -- the plan tab sidecar path.
-# A tag selects the named planner's own sidecar (plan-<tag>-<scope>); without a
+# A tag selects the named planner's own sidecar (plan-<tag>--<scope>); without a
 # tag the plain untagged identity plan-<scope> stays in use.
 plan_state_file_for() {
   local project="$1" scope="$2" tag="${3:-}" label
-  if [ -n "$tag" ]; then
-    label="plan-$(normalize_name "$tag")-$(normalize_name "$scope")"
-  else
-    label="plan-$(normalize_name "$scope")"
-  fi
+  label="$(role_identity_label plan "$scope" "$tag")"
   printf '%s/%s-%s.json\n' "$BOSS_PLANS_DIR" "$(sha1_hex "$project")" "$label"
 }
 
@@ -1064,6 +1098,9 @@ engine_start_args() {
       local effort
       effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
       [ -n "$effort" ] && printf -- '--effort\n%s\n' "$effort"
+      # Claude Code takes the named agent profile with --agent. An empty agent
+      # keeps the CLI's default profile (the boss-* profiles are OpenCode only).
+      [ -n "$agent" ] && printf -- '--agent\n%s\n' "$agent"
       mode="$(printf '%s' "$runner" | jq -r '.permission_mode // "bypassPermissions"')"
       printf -- '--permission-mode\n%s\n' "$mode"
       # Settings are optional operator configuration; the runtime does not
@@ -2415,6 +2452,36 @@ role_config_validate() {
                 bad("invalid_agent_agent"; "agent \($role).\($name) agent must be a non-empty string")
               else empty end)
         end )
+    , ( (.agents // {}) | to_entries[]
+      | select(.key | role_known)
+      | .key as $role | .value as $role_table
+      | select(($role_table | type) == "object")
+      | $role_table | to_entries[]
+      | .key as $name | .value as $v
+      | select(($v | type) == "object")
+      | (if ($v.tag // "") == "" then $name else $v.tag end) as $tag
+      | (if ($tag | type) == "string"
+         then ($tag | ascii_downcase | gsub("[^a-z0-9_-]"; "-") | gsub("-+"; "-")
+               | sub("^-+"; "") | sub("-+$"; ""))
+         else "" end) as $norm
+      | if ($v.tag != null) and ((($v.tag | type) != "string") or ($v.tag == "")) then empty
+        elif ($tag | type) != "string" or $tag == "" then empty
+        elif ($norm == "") then
+          bad("invalid_agent_tag"; "agent \($role).\($name) tag \($tag) has no usable characters")
+        elif ($norm != $tag) then
+          bad("invalid_agent_tag"; "agent \($role).\($name) tag \($tag) must be lowercase letters, digits, underscore and hyphen without leading, trailing or repeated hyphens")
+        else empty end )
+    , ( (.agents // {}) | to_entries[]
+      | select(.key | role_known)
+      | .key as $role | .value as $role_table
+      | select(($role_table | type) == "object")
+      | [ $role_table | to_entries[]
+          | select((.value | type) == "object")
+          | select((.value.tag == null) or (((.value.tag | type) == "string") and (.value.tag != "")))
+          | {name: .key, tag: (if ((.value.tag // "") == "") then .key else .value.tag end)} ]
+      | group_by(.tag) | .[]
+      | select(length > 1)
+      | bad("duplicate_agent_tag"; "agents.\($role) share tag \(.[0].tag): \([.[].name] | join(", "))") )
     , ( if has("profiles") and ((.profiles | type) != "object") then
         bad("invalid_profiles"; "profiles must be a table of named profiles")
       else empty end )

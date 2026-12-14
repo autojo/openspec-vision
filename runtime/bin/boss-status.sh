@@ -432,6 +432,10 @@ status_all() {
     if [ "$(printf '%s' "$role_status" | jq -r '.profile // empty')" != "" ]; then
       printf 'profile: %s\n' "$(printf '%s' "$role_status" | jq -r '.profile')"
     fi
+    printf 'resolved agents: plan=%s apply=%s review=%s\n' \
+      "$(printf '%s' "$role_status" | jq -r '.agents.plan.runner // "-"')" \
+      "$(printf '%s' "$role_status" | jq -r '.agents.apply.runner // "-"')" \
+      "$(printf '%s' "$role_status" | jq -r '.agents.review.runner // "-"')"
     if [ -z "$files" ]; then
       printf 'no applies recorded\n'
     fi
@@ -518,7 +522,11 @@ status_all() {
       fi
     fi
   done
-  printf '%s\n' "$json"
+  # Aggregate JSON is one object: the active profile and resolved agents at the
+  # top level plus the per-apply rows in "applies". This keeps the profile and
+  # agents visible even when no apply is recorded.
+  jq -nc --argjson role_status "$role_status" --argjson applies "$json" \
+    '$role_status + {applies: $applies}'
 }
 
 cmd_status() {

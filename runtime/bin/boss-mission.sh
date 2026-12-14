@@ -537,11 +537,14 @@ mission_dep_satisfied() {
 # non-error handoff waiting_human.
 cmd_mission_next() {
   local slug="$1" project_name="$2" as_target="${3:-}" dry_run="${4:-0}" skip_reconcile="${5:-0}" want_worktree="${6:-0}" profile_explicit="${7:-}"
+  # Validate the config and profile before any claim or early return
+  # (mission_complete, waiting_human, parallel_limit, no_startable).
+  ensure_config
+  profile_preflight "$profile_explicit"
   if [ "$dry_run" -ne 1 ]; then
     boss_use_caller "$as_target"
     ensure_boss_claim dispatch
   fi
-  ensure_config
   local project file
   project="$(resolve_project "$project_name")" || exit 1
   file="$(mission_file_for "$project" "$slug")"

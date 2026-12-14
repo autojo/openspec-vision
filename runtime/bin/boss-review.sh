@@ -327,7 +327,7 @@ cmd_review_start() {
   selected_profile="$(profile_name_for "$profile_explicit")"
   if [ -n "$tag" ]; then
     tag_norm="$(normalize_name "$tag")"
-    tab_label="review-${tag_norm}-$(normalize_name "$change")"
+    tab_label="$(role_identity_label review "$change" "$tag")"
   else
     tag_norm=""
     tab_label="review-$(normalize_name "$change")"

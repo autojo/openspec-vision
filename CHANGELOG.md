@@ -11,21 +11,31 @@
   or `boss session --profile <name>` (which exports `BOSS_PROFILE` to the tab).
   Resolution order is explicit `--runner`, change/mission `runner:` bullet,
   profile agent, `[roles]`, then `default`; `[roles]` is never modified.
-- Unknown roles, agents, runners and profiles fail with a clear config error
-  before a tab or state is created.
+- Unknown roles, agents, runners, profiles, unusable tags and duplicate tags
+  fail with a clear config error before any claim, journal/state write or tab.
+  Retrigger and resume keep the recorded apply runner and refuse a profile that
+  resolves apply elsewhere with `profile_runner_conflict`.
+- The optional `agent` override is passed to native OpenCode and Claude plan,
+  apply and review tabs; an OpenCode review must use the `boss-review` profile
+  (`review_agent_invalid`), while a Claude review may name another configured
+  profile. ACP runners ignore the tab agent field.
 - `boss status --json` reports the active `profile`, the resolved `agents`
-  (name, runner, tag, agent) and `roles` for the session.
+  (name, runner, tag, agent) and `roles` for the session; the aggregate JSON
+  is a top-level object with an `applies` array, so an empty state still
+  reports profile and agents.
 - Tagged plan and review identities: a named agent's tag keys the plan tab,
-  agent and sidecar as `plan-<tag>-<scope>` and the review tab, agent and
-  sidecar as `review-<tag>-<change>`, with review reports written to
-  `reviews/<sha>-independent-<tag>.json`/`.md`. Several planners on one scope
-  and several reviewers on one change keep separate tabs, sidecars, wakes and
+  agent and sidecar as `plan-<tag>--<scope>` and the review tab, agent and
+  sidecar as `review-<tag>--<change>`, with review reports written to
+  `reviews/<sha>-independent-<tag>.json`/`.md`. The double-hyphen separator
+  keeps tagged identities distinct from untagged ones, and canonical unique
+  tags prevent punctuation/case collisions. Several planners on one scope and
+  several reviewers on one change keep separate tabs, sidecars, wakes and
   report files; finish/park close every reviewer sidecar for the change. An
   explicit `--runner` uses the runner name as its tag.
 - `--profile` on `boss dispatch`, `plan start`, `review start`, `mission next`,
   `retrigger`, `resume` and `status`, plus `boss session --profile`.
 - README and the shared vision/boss run procedure document named agents,
-  profiles, the DeepSeek-only example and multiple reviewers.
+  profiles, the self-contained DeepSeek-only example and multiple reviewers.
 
 ### Compatibility
 
