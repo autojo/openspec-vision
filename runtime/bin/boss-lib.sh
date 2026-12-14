@@ -126,7 +126,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.8.0"
+BOSS_VERSION="1.8.1"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -1846,8 +1846,8 @@ boss_target_meta() {
   local target="$1" meta
   meta="$(boss_agent_meta "$(boss_agents)" "$target")"
   if [ -n "$meta" ]; then
-    printf '%s' "$meta" | jq -c '{name: (.name // empty), pane_id: (.pane_id // null),
-      workspace_id: (.workspace_id // null), cwd: (.cwd // null)}'
+    printf '%s' "$meta" | jq -c '{name: (if (.name // "") == "" then null else .name end),
+      pane_id: (.pane_id // null), workspace_id: (.workspace_id // null), cwd: (.cwd // null)}'
   else
     jq -nc --arg t "$target" '{name: $t, pane_id: null, workspace_id: null, cwd: null}'
   fi
@@ -2164,6 +2164,7 @@ boss_resolve_agent() {
 boss_wakeup_check() {
   local workspace_id="${1:-}" dispatcher="${2:-}"
   local out agents reg reg_agent="" reg_pane="" real="" reachable=false name_ok=true state="ok"
+  local meta pane_from_meta=""
 
   out="$(herdr agent list 2>/dev/null || true)"
   if ! printf '%s' "$out" | jq -e '(.result.agents // .agents) | type == "array"' >/dev/null 2>&1; then
@@ -2178,11 +2179,24 @@ boss_wakeup_check() {
       reg_agent="$(jq -r '.agent // empty' "$reg" 2>/dev/null || true)"
       reg_pane="$(jq -r '.pane_id // empty' "$reg" 2>/dev/null || true)"
     fi
+    # Prefer the pane behind the registry entry: a nameless Explorer still
+    # sits on the pane and can be reached there even when its Herdr name is
+    # missing or lost. Fall back to the registered name only when the pane is
+    # not known.
     if [ -n "$reg_pane" ] && boss_agent_alive_pane "$agents" "$reg_pane"; then
       reachable=true
       real="$(boss_agent_name_on_pane "$agents" "$reg_pane")"
-      if [ -z "$reg_agent" ] || [ "$real" != "$reg_agent" ]; then
+      if [ -n "$reg_agent" ] && [ "$real" != "$reg_agent" ]; then
         name_ok=false
+      elif [ -z "$reg_agent" ] && [ -n "$real" ]; then
+        reg_agent="$real"
+      fi
+    elif [ -n "$reg_agent" ] && boss_agent_alive_name "$agents" "$reg_agent"; then
+      meta="$(boss_agent_meta "$agents" "$reg_agent")"
+      pane_from_meta="$(printf '%s' "$meta" | jq -r '.pane_id // empty' 2>/dev/null || true)"
+      if [ -n "$pane_from_meta" ]; then
+        reachable=true
+        if [ -z "$reg_pane" ]; then reg_pane="$pane_from_meta"; fi
       fi
     fi
     # The fallback stages mirror boss_resolve_agent, so a reachable dispatcher
@@ -2867,14 +2881,18 @@ model_wake_suffix() {
     (if (.cost_usd // null) != null then ", cost " + (.cost_usd | tostring) + " USD" else "" end) + "."'
 }
 
-# model_native_confirm <state-file> <runner-json> [<since-iso>] -- read the
-# native agent's own session record and return the adapter result as compact
-# JSON. Read-only: it never starts or prompts an agent.
+# model_native_confirm <state-file> <runner-json> [<since-iso>] [<session-id>]
+# -- read the native agent's own session record and return the adapter result
+# as compact JSON. Read-only: it never starts or prompts an agent.
 model_native_confirm() {
-  local state_file="$1" runner="$2" since="${3:-}" py out
+  local state_file="$1" runner="$2" since="${3:-}" session_id="${4:-}" py out
   py="$(boss_model_py)"
   [ -n "$py" ] || { jq -nc '{status:"unverifiable", source:null, message:"boss_model.py is missing"}'; return 0; }
-  out="$(python3 "$py" native-confirm --runner-json "$runner" --state "$state_file" --since "$since" 2>/dev/null || true)"
+  if [ -n "$session_id" ]; then
+    out="$(python3 "$py" native-confirm --runner-json "$runner" --state "$state_file" --since "$since" --session-id "$session_id" 2>/dev/null || true)"
+  else
+    out="$(python3 "$py" native-confirm --runner-json "$runner" --state "$state_file" --since "$since" 2>/dev/null || true)"
+  fi
   if ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
     jq -nc '{status:"unverifiable", source:null, model:null, effort:null,
       seen:[], cost_usd:null, tokens:null, message:"the session-record adapter failed"}'
@@ -3057,10 +3075,13 @@ append_event() {
 boss_record_wake_event() {
   local file="$1" change="$2" project="$3" target="$4" state="$5" meta
   meta="$(boss_target_meta "$target")"
+  if [ -z "$meta" ] || ! printf '%s' "$meta" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    meta='{"name":null,"pane_id":null,"workspace_id":null,"cwd":null}'
+  fi
   append_event "$file" wake "$(jq -nc --arg c "$change" --arg p "$project" \
     --arg t "$target" --arg s "$state" --argjson m "$meta" \
-    '{change: $c, project: $p, target: $t, pane: ($m.pane_id // null),
-      workspace: ($m.workspace_id // null), state: $s}')"
+    '{change: $c, project: $p, name: ($m.name // null), target: $t,
+      pane: ($m.pane_id // null), workspace: ($m.workspace_id // null), state: $s}')"
 }
 
 # boss_record_wake_failed_event <events-file> <change> <project> <state> <reason> <plan-json>

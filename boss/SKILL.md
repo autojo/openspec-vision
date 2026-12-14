@@ -334,6 +334,15 @@ not depend on it, and hand the decision to the operator at the end.
 | `invalid_runner_model` | The runner selects a model twice or names an invalid effort; fix `boss.toml` |
 | wake `mismatch` / `cost_limit` | Review the kept worktree; retrigger only after an explicit decision, never with another model and never by raising the limit without authorization |
 
+After a `wake mismatch` or `model_unverifiable`, the native waiter may be muted
+(`model.mismatch_reported: true`, reported as `muted` in `boss status` and
+`boss wait`). Transition rule for a muted waiter: read `model.mismatch_reported`
+from `boss status <change> --json`; if it is true, wait once on the agent pane
+(one `herdr agent wait` (bounded) - the single allowed wait for a named delivery
+gap) or hand the decision to the operator. The runtime clears the flag when the
+agent enters a new working phase; `boss wait <change>` acknowledges it and
+clears the flag so the next settle wakes.
+
 ### The mission loop
 
 1. **Reconcile before each dispatch.** After a change finished or was parked
@@ -395,7 +404,11 @@ not depend on it, and hand the decision to the operator at the end.
      model, effort and billing class; `pending`, `unpinned`, `unverifiable` and
      `unknown` must be labelled as such (for example "declared, not yet
      confirmed"). For a native runner the confirmation happens after the first
-     answer: end your turn and rely on the wake, do not poll.
+     answer: end your turn and rely on the wake, do not poll. A `boss.toml`
+     change does not reach a running apply: the running apply keeps its
+     frozen declaration, so a different declared model requires a new dispatch
+     (a retrigger clears the mismatch report and re-evaluates the gate only
+     when the runner model changed).
    - dispatched -> end your turn. The waiter wakes you when the apply settles;
      never poll `boss status`.
 
@@ -660,7 +673,14 @@ apply in the same workspace with `executer_busy`.
    settled state after being prompted again (`boss retrigger`, `boss answer`,
    or a direct `herdr agent prompt`), you are woken again. If you prompted the
    agent directly and are unsure a waiter is alive, run `boss wait <change>`.
-   Every wake is also recorded durably: run `boss inbox` at the start of a wake
+   `boss wait` proves the waiter process lives, not that a wake will arrive.
+   After a model mismatch the waiter may be muted until the runtime clears
+   `model.mismatch_reported` on the next working phase or `boss wait <change>`
+   acknowledges it. When the status reports a muted waiter or another named
+   delivery gap, one `herdr agent wait` (bounded) on the agent pane is allowed
+   instead of polling; for a muted waiter read `model.mismatch_reported` from
+   `boss status --json`, and if it is true, wait once on the agent pane or hand
+   the decision to the operator. Every wake is also recorded durably: run `boss inbox` at the start of a wake
    to pick up an earlier wake that was lost, and once per session run
    `boss wait --all` to re-arm waiters orphaned by a restart; it is scoped to this project/workspace, use `--all-projects` only when a global pass is intended. The waiter tries
    the dispatcher first only when it is safe (same workspace or flagged
@@ -1008,6 +1028,13 @@ Follow this fixed table instead of asking (review outcome -> one action):
 
 - You never poll: no repeated `boss status` "to see whether it is done". The
   waiter reports back.
+- `boss wait` proves the waiter process lives, not that a wake will arrive. A
+  muted waiter (`model.mismatch_reported: true`) needs the runtime to clear the
+  flag on the next working phase or `boss wait` to acknowledge it; for a muted
+  waiter or another named delivery gap one `herdr agent wait` (bounded) is
+  allowed instead of polling. Read `model.mismatch_reported` from
+  `boss status --json`: if it is true, wait once on the agent pane or hand the
+  decision to the operator.
 - Never dispatch first and offer a correction afterwards. A question that comes
   after the dispatch comes too late.
 - Start every wake with `boss inbox` and, once per session, `boss wait --all`;
@@ -1021,7 +1048,10 @@ Follow this fixed table instead of asking (review outcome -> one action):
 - The waiter follows the pane id. A lost agent name is not a lost apply; it
   checks `agent get`/`agent list` before reporting `lost`.
 - `./install.sh` replaces runtime scripts atomically and leaves running waiters
-  untouched. Do not kill them implicitly; a new dispatch starts a fresh waiter.
+  untouched. A running native waiter keeps its loaded code until it exits:
+  after installing, restart running native waiters or let the operator
+  finish/retrigger them. Do not kill them implicitly; a new dispatch starts a
+  fresh waiter.
 - `boss doctor --fix` removes dead registry entries; it never deletes an entry
   whose pane is alive but moved.
 - You never work in the apply tab; `boss answer` is the only exception for

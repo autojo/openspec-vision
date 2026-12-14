@@ -496,9 +496,9 @@ cmd_doctor() {
   doctor_check_worktrees "$project" "$have_herdr" "$fix"
 
   # The registry must only name living panes that are still in their workspace.
-  local reg_warn="" reg_removed="" reg_f reg_pane reg_ws reg_meta reg_mws reg_name
+  local reg_warn="" reg_removed="" reg_nameless="" reg_f reg_pane reg_ws reg_meta reg_mws reg_name reg_real
+  local reg_agents='[]'
   if [ "$have_herdr" -eq 1 ]; then
-    local reg_agents
     reg_agents="$(boss_agents)"
     if [ -d "$BOSS_BOSSES_DIR" ]; then
       for reg_f in "$BOSS_BOSSES_DIR"/*.json; do
@@ -521,17 +521,25 @@ cmd_doctor() {
         if [ -n "$reg_ws" ] && [ -n "$reg_mws" ] && [ "$reg_mws" != "$reg_ws" ]; then
           reg_warn="$reg_warn $reg_name:pane $reg_pane moved from $reg_ws to $reg_mws"
         fi
+        reg_real="$(boss_agent_name_on_pane "$reg_agents" "$reg_pane")"
+        if [ -z "$reg_real" ]; then
+          reg_nameless="$reg_nameless $reg_name:$reg_pane"
+        fi
       done
     fi
-    if [ -z "$reg_warn" ]; then
+    if [ -z "$reg_warn" ] && [ -z "$reg_nameless" ]; then
       if [ -n "$reg_removed" ]; then
         doctor_add boss_registry ok "removed dead registry entries:$reg_removed"
       else
         doctor_add boss_registry ok ""
       fi
     else
-      local reg_hint="registered boss entries are stale:$reg_warn; run 'boss claim' in the affected workspace to repair"
-      [ -n "$reg_removed" ] && reg_hint="$reg_hint; removed dead registry entries:$reg_removed"
+      local reg_hint=""
+      [ -n "$reg_warn" ] && reg_hint="registered boss entries are stale:$reg_warn; run 'boss claim' in the affected workspace to repair"
+      if [ -n "$reg_nameless" ]; then
+        reg_hint="${reg_hint:+$reg_hint; }nameless Explorer pane(s) have no Herdr agent name:$reg_nameless; run 'boss claim' in the affected workspace to repair"
+      fi
+      [ -n "$reg_removed" ] && reg_hint="${reg_hint:+$reg_hint; }removed dead registry entries:$reg_removed"
       doctor_add boss_registry warn "$reg_hint"
     fi
   else
@@ -539,7 +547,8 @@ cmd_doctor() {
   fi
 
   # Each open apply needs a dispatcher that a wake may safely use.
-  local wake_warn="" wake_f wake_ch wake_plan wake_reason wake_boss wake_pane
+  local wake_warn="" wake_nameless="" wake_f wake_ch wake_plan wake_reason wake_boss wake_pane wake_real
+  local wake_ws wake_nameless_pane wake_reg wake_reg_pane
   if [ -d "$BOSS_APPLIES_DIR" ]; then
     for wake_f in "$BOSS_APPLIES_DIR"/*.json; do
       [ -f "$wake_f" ] || continue
@@ -548,19 +557,47 @@ cmd_doctor() {
       wake_ch="$(jq -r '.change // empty' "$wake_f" 2>/dev/null || true)"
       wake_boss="$(jq -r '.boss // empty' "$wake_f" 2>/dev/null || true)"
       wake_pane="$(jq -r '.boss_pane // empty' "$wake_f" 2>/dev/null || true)"
+      wake_ws="$(jq -r '.workspace_id // empty' "$wake_f" 2>/dev/null || true)"
       if [ -z "$wake_boss" ] && [ -z "$wake_pane" ]; then
         wake_warn="$wake_warn $wake_ch:no dispatcher recorded"
         continue
       fi
+      wake_nameless_pane=""
+      if [ -n "$wake_pane" ] && boss_agent_alive_pane "$reg_agents" "$wake_pane"; then
+        wake_real="$(boss_agent_name_on_pane "$reg_agents" "$wake_pane")"
+        [ -z "$wake_real" ] && wake_nameless_pane="$wake_pane"
+      fi
+      # Legacy state without a recorded boss_pane: fall back to the pane
+      # behind the workspace registry entry before calling the target dead.
+      if [ -z "$wake_nameless_pane" ] && [ -n "$wake_ws" ]; then
+        wake_reg="$(boss_registry_file_for "$wake_ws")"
+        if [ -f "$wake_reg" ]; then
+          wake_reg_pane="$(jq -r '.pane_id // empty' "$wake_reg" 2>/dev/null || true)"
+          if [ -n "$wake_reg_pane" ] && boss_agent_alive_pane "$reg_agents" "$wake_reg_pane"; then
+            wake_real="$(boss_agent_name_on_pane "$reg_agents" "$wake_reg_pane")"
+            [ -z "$wake_real" ] && wake_nameless_pane="$wake_reg_pane"
+          fi
+        fi
+      fi
+      if [ -n "$wake_nameless_pane" ]; then
+        wake_nameless="$wake_nameless $wake_ch:$wake_nameless_pane"
+      fi
       wake_plan="$(boss_wake_plan "$wake_f")"
       wake_reason="$(printf '%s' "$wake_plan" | jq -r         '[.skipped[] | select(.source == "dispatcher") | .reason] | .[0] // empty')"
-      [ -n "$wake_reason" ] && wake_warn="$wake_warn $wake_ch:$wake_reason"
+      if [ -n "$wake_reason" ] && { [ -z "$wake_nameless_pane" ] || [ "$wake_reason" != "dead" ]; }; then
+        wake_warn="$wake_warn $wake_ch:$wake_reason"
+      fi
     done
   fi
-  if [ -z "$wake_warn" ]; then
+  if [ -z "$wake_warn" ] && [ -z "$wake_nameless" ]; then
     doctor_add wake_target ok ""
   else
-    doctor_add wake_target warn "the recorded dispatcher is missing, dead or unsafe for:$wake_warn; run 'boss retarget <change>' to point it at the verified caller"
+    local wake_hint=""
+    [ -n "$wake_warn" ] && wake_hint="the recorded dispatcher is missing, dead or unsafe for:$wake_warn; run 'boss retarget <change>' to point it at the verified caller"
+    if [ -n "$wake_nameless" ]; then
+      wake_hint="${wake_hint:+$wake_hint; }the registered Explorer has no Herdr agent name (nameless Explorer pane):$wake_nameless; the wake falls back to the pane, run 'boss claim' to heal the name"
+    fi
+    doctor_add wake_target warn "$wake_hint"
   fi
 
   # Read-only: report a stale inherited environment without claiming anything.

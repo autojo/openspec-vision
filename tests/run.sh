@@ -5898,7 +5898,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.8.0" "1.8.0" "$out"
+check_contains "runtime: --version names 1.8.1" "1.8.1" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -8323,6 +8323,356 @@ err="$(BOSS_CONFIG="$P56CONF" HERDR_TAB_CREATE_LOG="$P56_TAB" \
 check_contains "5.6 explicit runner tag collision rejected" "duplicate_runner_tag" "$err"
 check_contains "5.6 explicit runner tag collision names agent" "deepseek" "$err"
 check_eq "5.6 explicit runner tag collision no tab" "" "$(cat "$P56_TAB")"
+
+
+# ------------------------------------------------- boss-waiter-mute ---
+
+# 82. Model confirmation accepts expect globs, records the matched id, binds
+# Claude transcripts to the Herdr agent session and keeps the fallback.
+WM_EGPROJ="$TMP/wm-expect-claude"; mkdir -p "$WM_EGPROJ/x"
+cat >"$WM_EGPROJ/x/r.jsonl" <<'EOF'
+{"type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":1}}}
+EOF
+WM_ESTATE="$TMP/wm-expect-state.json"
+jq -n '{model:{declared:"opus",expect:["claude-opus-*"],status:"pending"}}' >"$WM_ESTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm --runner-json '{"kind":"claude","model":"opus"}' --state "$WM_ESTATE" --claude-dir "$WM_EGPROJ")"
+check_eq "expect glob: alias confirms" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "expect glob: matched id recorded" "claude-opus-5-5" "$(printf '%s' "$out" | jq -r '.model')"
+check_contains "expect glob: message names matched id" "claude-opus-5-5" "$(printf '%s' "$out" | jq -r '.message')"
+jq -n '{model:{declared:"sonnet",expect:["claude-sonnet-*"],status:"pending"}}' >"$WM_ESTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm --runner-json '{"kind":"claude","model":"sonnet"}' --state "$WM_ESTATE" --claude-dir "$WM_EGPROJ")"
+check_eq "expect glob: unmatched still mismatches" "mismatch" "$(printf '%s' "$out" | jq -r '.status')"
+
+WM_SBPROJ="$TMP/wm-session-claude"; mkdir -p "$WM_SBPROJ/x"
+cat >"$WM_SBPROJ/x/sess-good.jsonl" <<'EOF'
+{"sessionId":"sess-good","type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":1}}}
+EOF
+cat >"$WM_SBPROJ/x/newer.jsonl" <<'EOF'
+{"sessionId":"sess-other","type":"assistant","message":{"model":"claude-sonnet-4","usage":{"input_tokens":9,"output_tokens":9}}}
+EOF
+python3 - "$WM_SBPROJ/x/sess-good.jsonl" "$WM_SBPROJ/x/newer.jsonl" <<'PY'
+import os, sys
+os.utime(sys.argv[1], (1700000000, 1700000000))
+os.utime(sys.argv[2], (1800000000, 1800000000))
+PY
+jq -n '{model:{declared:"opus",expect:["claude-opus-*"],status:"pending"}}' >"$WM_ESTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm --runner-json '{"kind":"claude","model":"opus"}' --state "$WM_ESTATE" --claude-dir "$WM_SBPROJ" --session-id sess-good)"
+check_eq "session transcript: matching chosen" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "session transcript: newer ignored" "claude-opus-5-5" "$(printf '%s' "$out" | jq -r '.model')"
+jq -n '{model:{declared:"claude-sonnet-4",status:"pending"}}' >"$WM_ESTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm --runner-json '{"kind":"claude","model":"claude-sonnet-4"}' --state "$WM_ESTATE" --claude-dir "$WM_SBPROJ")"
+check_eq "session transcript: no session fallback" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "session transcript: fallback newest" "claude-sonnet-4" "$(printf '%s' "$out" | jq -r '.model')"
+
+# Shared herdr wrapper: fixed herdr stub plus a scriptable status sequence and
+# a blocking agent wait after N calls so the waiter stops cleanly at deadline.
+WM_BIN="$TMP/wm-herdr-bin"; mkdir -p "$WM_BIN"
+cat >"$WM_BIN/herdr" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-} ${2:-}" in
+  "agent get")
+    n=0; [ -f "$WRAP_GET_COUNT" ] && n="$(cat "$WRAP_GET_COUNT" 2>/dev/null || printf 0)"
+    n=$((n + 1)); printf '%s\n' "$n" >"$WRAP_GET_COUNT"
+    status="${WRAP_AGENT_STATUS:-idle}"
+    if [ -n "${WRAP_GET_STATUSES:-}" ]; then
+      s="$(printf '%s' "$WRAP_GET_STATUSES" | cut -d, -f"$n")"
+      [ -n "$s" ] && status="$s"
+    fi
+    session_json=""
+    [ -n "${HERDR_AGENT_SESSION_ID:-}" ] && session_json=",\"agent_session\":{\"value\":\"$HERDR_AGENT_SESSION_ID\"}"
+    printf '{"result":{"agent":{"pane_id":"%s","agent_status":"%s","state_change_seq":%s%s}}}\n' \
+      "${3:-}" "$status" "$n" "$session_json"
+    ;;
+  "agent wait")
+    n=0; [ -f "$WRAP_WAIT_COUNT" ] && n="$(cat "$WRAP_WAIT_COUNT" 2>/dev/null || printf 0)"
+    n=$((n + 1)); printf '%s\n' "$n" >"$WRAP_WAIT_COUNT"
+    if [ "${WRAP_WAIT_BLOCK_AFTER:-0}" -gt 0 ] && [ "$n" -gt "${WRAP_WAIT_BLOCK_AFTER:-0}" ]; then
+      sleep 10
+    fi
+    printf '{"result":{}}\n'
+    ;;
+  *)
+    exec "$REAL_HERDR" "$@" ;;
+esac
+EOF
+chmod +x "$WM_BIN/herdr"
+
+WM_P1="$TMP/wm-project-1"; make_project "$WM_P1"
+make_change "$WM_P1" mute-activity '- [ ] 1.1 Code.'
+make_change "$WM_P1" session-confirm '- [ ] 1.1 Code.'
+WM_ST1="$TMP/wm-state-1"; mkdir -p "$WM_ST1/applies"
+WM_SF1="$WM_ST1/applies/$(run_lib sha1_hex "$WM_P1")-mute-activity.json"
+WM_MCLAUDE="$TMP/wm-mismatch-claude"; mkdir -p "$WM_MCLAUDE/x"
+cat >"$WM_MCLAUDE/x/m.jsonl" <<'EOF'
+{"type":"assistant","message":{"model":"claude-sonnet-4","usage":{"input_tokens":4,"output_tokens":2}}}
+EOF
+jq -n --arg p "$WM_P1" '{change:"mute-activity",project:$p,agent:"apply-mute-activity",
+  pane_id:"p-mute",tab_id:"t-mute",workspace_id:"ws-1",transport:"herdr",kind:"claude",
+  runner:"claude-opus",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  boss_cwd:$p,boss_cross_workspace:false,boss_cross_project:false,parked:false,
+  model:{declared:"claude-opus-4-1",effort_declared:null,status:"pending",
+    mismatch_reported:false,source:null,
+    confirmed:null,seen:[],cost_usd:null,tokens:null,billing:"quota",provider:"anthropic"}}' >"$WM_SF1"
+WM_EV1="$WM_ST1/cycles/$(run_lib sha1_hex "$WM_P1")-mute-activity.events.jsonl"
+env PATH="$WM_BIN:$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$WM_ST1" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" REAL_HERDR="$BIN/herdr" \
+  BOSS_CLAUDE_PROJECTS_DIR="$WM_MCLAUDE" \
+  WRAP_GET_COUNT="$TMP/wm83-get" WRAP_WAIT_COUNT="$TMP/wm83-wait" \
+  WRAP_GET_STATUSES="idle,idle,idle,idle,working,idle" WRAP_WAIT_BLOCK_AFTER=3 \
+  HERDR_ENV=1 HERDR_PANE_ID=p-mute HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES="p-mute p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  BOSS_WAITER_SETTLE_GRACE_MS=0 BOSS_MODEL_CONFIRM_TIMEOUT_S=1 \
+  "$BIN/deadline" 3 bash "$ROOT/runtime/bin/boss-waiter" "$WM_SF1" >/dev/null 2>&1 || true
+check_eq "waiter mute: cleared on working phase" "false" "$(jq -r '.model.mismatch_reported // false' "$WM_SF1" 2>/dev/null)"
+check_eq "waiter mute: second settle wakes (no duplicate same turn)" "$(printf 'mismatch\nidle')" \
+  "$(jq -r 'select(.event=="wake") | .state' "$WM_EV1" 2>/dev/null)"
+check_eq "waiter mute: two wakes total" "2" "$(acp_count "$WM_EV1" wake)"
+
+# The waiter passes the Herdr agent session id into the Claude reader.
+WM_SF1B="$WM_ST1/applies/$(run_lib sha1_hex "$WM_P1")-session-confirm.json"
+jq -n --arg p "$WM_P1" '{change:"session-confirm",project:$p,agent:"apply-session-confirm",
+  pane_id:"p-mute",tab_id:"t-sess",workspace_id:"ws-1",transport:"herdr",kind:"claude",
+  runner:"claude-opus",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  boss_cwd:$p,boss_cross_workspace:false,boss_cross_project:false,parked:false,
+  started_at:(now|strftime("%Y-%m-%dT%H:%M:%S%z")),
+  model:{declared:"opus",effort_declared:null,expect:["claude-opus-*"],status:"pending",
+    source:null,confirmed:null,seen:[],cost_usd:null,tokens:null,billing:"quota",provider:"anthropic"}}' >"$WM_SF1B"
+env PATH="$WM_BIN:$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$WM_ST1" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" REAL_HERDR="$BIN/herdr" \
+  BOSS_CLAUDE_PROJECTS_DIR="$WM_SBPROJ" \
+  WRAP_GET_COUNT="$TMP/wm83-sess-get" WRAP_WAIT_COUNT="$TMP/wm83-sess-wait" \
+  WRAP_AGENT_STATUS=idle WRAP_WAIT_BLOCK_AFTER=1 HERDR_AGENT_SESSION_ID=sess-good \
+  HERDR_ENV=1 HERDR_PANE_ID=p-mute HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES="p-mute p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  BOSS_WAITER_SETTLE_GRACE_MS=0 BOSS_MODEL_CONFIRM_TIMEOUT_S=1 \
+  "$BIN/deadline" 3 bash "$ROOT/runtime/bin/boss-waiter" "$WM_SF1B" >/dev/null 2>&1 || true
+check_eq "waiter session: confirmed via matching transcript" "confirmed" \
+  "$(jq -r '.model.status' "$WM_SF1B" 2>/dev/null)"
+check_eq "waiter session: matched full id" "claude-opus-5-5" \
+  "$(jq -r '.model.confirmed' "$WM_SF1B" 2>/dev/null)"
+
+# 83. Muted status is read-only, boss wait clears it and the next settle wakes.
+WM_P2="$TMP/wm-project-2"; make_project "$WM_P2"
+make_change "$WM_P2" mute-status '- [ ] 1.1 Code.'
+WM_ST2="$TMP/wm-state-2"; mkdir -p "$WM_ST2/applies"
+WM_SF2="$WM_ST2/applies/$(run_lib sha1_hex "$WM_P2")-mute-status.json"
+jq -n --arg p "$WM_P2" '{change:"mute-status",project:$p,agent:"apply-mute-status",
+  pane_id:"p-mute2",tab_id:"t-mute2",workspace_id:"ws-1",transport:"herdr",kind:"claude",
+  runner:"claude-opus",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  boss_cwd:$p,boss_cross_workspace:false,boss_cross_project:false,parked:false,
+  started_at:(now|strftime("%Y-%m-%dT%H:%M:%S%z")),waiter_pid:null,
+  model:{declared:"claude-opus-4-1",status:"mismatch",mismatch_reported:true,
+    stop_reason:"model_mismatch",confirmed:"claude-opus-4-1",billing:"quota",provider:"anthropic"}}' >"$WM_SF2"
+WM_BEFORE="$(sha1sum "$WM_SF2" | cut -d' ' -f1)"
+out="$(HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  run_boss_state "$WM_ST2" status mute-status --project "$WM_P2" --json 2>/dev/null)"
+check_eq "muted status: muted true" "true" "$(printf '%s' "$out" | jq -r '.muted')"
+check_eq "muted status: waiter muted" "muted" "$(printf '%s' "$out" | jq -r '.waiter')"
+check_contains "muted status: text line" "waiter: muted" \
+  "$(HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+    run_boss_state "$WM_ST2" status mute-status --project "$WM_P2" 2>/dev/null)"
+check_eq "muted status: read-only" "$WM_BEFORE" "$(sha1sum "$WM_SF2" | cut -d' ' -f1)"
+
+bash -c 'exec -a boss-waiter sleep 30' &
+WM_DUMMY=$!
+jq --argjson pid "$WM_DUMMY" '.waiter_pid = $pid' "$WM_SF2" >"$WM_SF2.tmp" && mv "$WM_SF2.tmp" "$WM_SF2"
+out="$(HERDR_LIVE_PANES=p-mute2 HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  BOSS_CONFIG="$CONFIG" run_boss_state "$WM_ST2" wait mute-status --project "$WM_P2")"
+check_eq "muted wait: reports muted" "true" "$(printf '%s' "$out" | jq -r '.muted')"
+check_eq "muted wait: reports waiter muted" "muted" "$(printf '%s' "$out" | jq -r '.waiter')"
+check_eq "muted wait: status running" "running" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "muted wait: flag cleared" "false" "$(jq -r '.model.mismatch_reported // false' "$WM_SF2")"
+kill "$WM_DUMMY" 2>/dev/null; wait "$WM_DUMMY" 2>/dev/null || true
+jq '.waiter_pid = null' "$WM_SF2" >"$WM_SF2.tmp" && mv "$WM_SF2.tmp" "$WM_SF2"
+WM_EV2="$WM_ST2/cycles/$(run_lib sha1_hex "$WM_P2")-mute-status.events.jsonl"
+env PATH="$WM_BIN:$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$WM_ST2" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" REAL_HERDR="$BIN/herdr" \
+  WRAP_GET_COUNT="$TMP/wm84-get" WRAP_WAIT_COUNT="$TMP/wm84-wait" \
+  WRAP_AGENT_STATUS=idle WRAP_WAIT_BLOCK_AFTER=1 \
+  HERDR_ENV=1 HERDR_PANE_ID=p-mute2 HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES="p-mute2 p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  BOSS_WAITER_SETTLE_GRACE_MS=0 BOSS_MODEL_CONFIRM_TIMEOUT_S=1 \
+  "$BIN/deadline" 2 bash "$ROOT/runtime/bin/boss-waiter" "$WM_SF2" >/dev/null 2>&1 || true
+check_eq "muted wait: next settle wakes" "idle" \
+  "$(jq -r 'select(.event=="wake") | .state' "$WM_EV2" 2>/dev/null | head -n 1)"
+
+# 84. Retrigger clears the model report, resets last_state and re-evaluates a
+# changed runner model; an unchanged config keeps declared/expect.
+WM_P3="$TMP/wm-project-3"; make_project "$WM_P3"
+make_change "$WM_P3" retrigger-model '- [ ] 1.1 Code.'
+make_change "$WM_P3" retrigger-same '- [ ] 1.1 Code.'
+WM_CONF="$TMP/wm-boss.toml"
+cat >"$WM_CONF" <<EOF
+default = "opencode"
+
+[projects]
+wm-project = "$WM_P3"
+
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+
+[runners.claude-opus]
+kind = "claude"
+model = "opus"
+effort = "high"
+args = ["--permission-mode", "bypassPermissions"]
+apply = "/opsx:apply {change}"
+
+[runners.native]
+kind = "opencode"
+args = []
+
+[models."opus"]
+provider = "anthropic"
+vendor = "anthropic"
+billing = "quota"
+expect = ["claude-opus-*"]
+
+[model_policy]
+unpinned = "warn"
+
+[model_providers]
+wm-project = ["anthropic"]
+EOF
+WM_ST3="$TMP/wm-state-3"; mkdir -p "$WM_ST3/applies"
+WM_SF3="$WM_ST3/applies/$(run_lib sha1_hex "$WM_P3")-retrigger-model.json"
+jq -n --arg p "$WM_P3" '{change:"retrigger-model",project:$p,agent:"apply-retrigger-model",
+  pane_id:"p-retg",tab_id:"t-retg",workspace_id:"ws-1",transport:"herdr",kind:"claude",
+  runner:"claude-opus",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  boss_cwd:$p,boss_cross_workspace:false,boss_cross_project:false,parked:false,
+  apply_cmd:"/opsx:apply retrigger-model",yield:"y",lessons:"",
+  started_at:(now|strftime("%Y-%m-%dT%H:%M:%S%z")),
+  model:{declared:"claude-opus-4-1",effort_declared:null,expect:[],status:"mismatch",
+    mismatch_reported:true,stop_reason:"model_mismatch",confirmed:"claude-opus-4-1",
+    billing:"quota",provider:"anthropic"}}' >"$WM_SF3"
+bash -c 'exec -a boss-waiter sleep 30' &
+WM_DUMMY3=$!
+jq --argjson pid "$WM_DUMMY3" '.waiter_pid = $pid' "$WM_SF3" >"$WM_SF3.tmp" && mv "$WM_SF3.tmp" "$WM_SF3"
+out="$(HERDR_LIVE_PANES="p-retg p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  BOSS_CONFIG="$WM_CONF" run_boss_state "$WM_ST3" retrigger retrigger-model --project "$WM_P3")"
+check_eq "retrigger model: status" "retriggered" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "retrigger model: last_state" "retriggered" "$(jq -r '.last_state' "$WM_SF3")"
+check_eq "retrigger model: report cleared" "false" "$(jq -r '.model.mismatch_reported // false' "$WM_SF3")"
+check_eq "retrigger model: stop_reason cleared" "" "$(jq -r '.model.stop_reason // ""' "$WM_SF3")"
+check_eq "retrigger model: new declared" "opus" "$(jq -r '.model.declared' "$WM_SF3")"
+check_eq "retrigger model: new expect" '["claude-opus-*"]' "$(jq -c '.model.expect' "$WM_SF3")"
+check_eq "retrigger model: pending confirmation" "pending" "$(jq -r '.model.status' "$WM_SF3")"
+kill "$WM_DUMMY3" 2>/dev/null; wait "$WM_DUMMY3" 2>/dev/null || true
+WM_RTPROJ="$TMP/wm-retrigger-claude"; mkdir -p "$WM_RTPROJ/x"
+cat >"$WM_RTPROJ/x/r.jsonl" <<'EOF'
+{"type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":2,"output_tokens":1}}}
+EOF
+out="$(BOSS_CLAUDE_PROJECTS_DIR="$WM_RTPROJ" run_lib_state "$WM_ST3" model_native_confirm "$WM_SF3" \
+  '{"name":"claude-opus","kind":"claude","start":"herdr","model":"opus","effort":"high"}')"
+check_eq "retrigger model: corrected runner confirms" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "retrigger model: matched full id" "claude-opus-5-5" "$(printf '%s' "$out" | jq -r '.model')"
+
+WM_SF3B="$WM_ST3/applies/$(run_lib sha1_hex "$WM_P3")-retrigger-same.json"
+jq -n --arg p "$WM_P3" '{change:"retrigger-same",project:$p,agent:"apply-retrigger-same",
+  pane_id:"p-retgs",tab_id:"t-retgs",workspace_id:"ws-1",transport:"herdr",kind:"claude",
+  runner:"claude-opus",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  boss_cwd:$p,boss_cross_workspace:false,boss_cross_project:false,parked:false,
+  apply_cmd:"/opsx:apply retrigger-same",yield:"y",lessons:"",
+  started_at:(now|strftime("%Y-%m-%dT%H:%M:%S%z")),
+  model:{declared:"opus",effort_declared:null,expect:["claude-opus-*"],status:"mismatch",
+    mismatch_reported:true,stop_reason:"model_mismatch",confirmed:"claude-opus-5-5",
+    billing:"quota",provider:"anthropic"}}' >"$WM_SF3B"
+bash -c 'exec -a boss-waiter sleep 30' &
+WM_DUMMY3B=$!
+jq --argjson pid "$WM_DUMMY3B" '.waiter_pid = $pid' "$WM_SF3B" >"$WM_SF3B.tmp" && mv "$WM_SF3B.tmp" "$WM_SF3B"
+out="$(HERDR_LIVE_PANES="p-retgs p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  BOSS_CONFIG="$WM_CONF" run_boss_state "$WM_ST3" retrigger retrigger-same --project "$WM_P3")"
+check_eq "retrigger same: status" "retriggered" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "retrigger same: declared kept" "opus" "$(jq -r '.model.declared' "$WM_SF3B")"
+check_eq "retrigger same: expect kept" '["claude-opus-*"]' "$(jq -c '.model.expect' "$WM_SF3B")"
+check_eq "retrigger same: report cleared" "false" "$(jq -r '.model.mismatch_reported // false' "$WM_SF3B")"
+check_eq "retrigger same: stop_reason cleared" "" "$(jq -r '.model.stop_reason // ""' "$WM_SF3B")"
+kill "$WM_DUMMY3B" 2>/dev/null; wait "$WM_DUMMY3B" 2>/dev/null || true
+
+# 85. Nameless Explorer wake metadata, boss_wakeup_check pane fallback and the
+# doctor warning.
+WM_PN="$TMP/wm-project-nameless"; make_project "$WM_PN"
+make_change "$WM_PN" nameless '- [ ] 1.1 Code.'
+WM_STN="$TMP/wm-state-nameless"; mkdir -p "$WM_STN/applies" "$WM_STN/bosses" "$WM_STN/cycles"
+jq -n '{workspace_id:"ws-1",pane_id:"p-boss",agent:"boss-ws-1"}' >"$WM_STN/bosses/ws-1.json"
+WM_SFN="$WM_STN/applies/$(run_lib sha1_hex "$WM_PN")-nameless.json"
+jq -n --arg p "$WM_PN" '{change:"nameless",project:$p,agent:"apply-nameless",
+  pane_id:"p-apply",tab_id:"t-apply",workspace_id:"ws-1",transport:"herdr",
+  boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",boss_cwd:$p,
+  boss_cross_workspace:false,boss_cross_project:false,parked:false,waiter_pid:null}' >"$WM_SFN"
+WM_NAG="$(jq -nc --arg p "$WM_PN" '[{pane_id:"p-boss",workspace_id:"ws-1",cwd:$p}]')"
+out="$(HERDR_AGENTS_JSON="$WM_NAG" run_lib boss_target_meta p-boss)"
+check_eq "nameless target meta: name null" "null" "$(printf '%s' "$out" | jq -r '.name')"
+check_eq "nameless target meta: pane kept" "p-boss" "$(printf '%s' "$out" | jq -r '.pane_id')"
+check_eq "nameless target meta: workspace kept" "ws-1" "$(printf '%s' "$out" | jq -r '.workspace_id')"
+WM_EVN="$WM_STN/cycles/$(run_lib sha1_hex "$WM_PN")-nameless.events.jsonl"
+HERDR_AGENTS_JSON="$WM_NAG" run_lib_state "$WM_STN" boss_record_wake_event \
+  "$WM_EVN" nameless "$WM_PN" p-boss idle >/dev/null
+if jq -e 'select(.event == "wake") | (.name == null and .pane == "p-boss")' \
+    "$WM_EVN" >/dev/null 2>&1; then ok; else bad "nameless wake event: missing null name/pane"; fi
+out="$(HERDR_AGENTS_JSON="$WM_NAG" run_lib_state "$WM_STN" boss_wakeup_check ws-1)"
+check_eq "nameless wakeup check: reachable via pane" "true" "$(printf '%s' "$out" | jq -r '.boss_reachable')"
+check_eq "nameless wakeup check: pane kept" "p-boss" "$(printf '%s' "$out" | jq -r '.boss_pane')"
+doctor="$(HERDR_AGENTS_JSON="$WM_NAG" HERDR_PANES_JSON="$PANES_MATCH" BOSS_CONFIG="$WM_CONF" \
+  run_boss_state "$WM_STN" doctor --project "$WM_PN" --json 2>/dev/null)"
+check_eq "nameless doctor: registry warns" "warn" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="boss_registry") | .status')"
+check_contains "nameless doctor: registry hint" "nameless" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="boss_registry") | .hint')"
+check_eq "nameless doctor: wake target warns" "warn" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="wake_target") | .status')"
+check_contains "nameless doctor: wake hint" "nameless" \
+  "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="wake_target") | .hint')"
+
+# 86. The shared skill text, README docs and rollout note name the contract.
+WM_SKILL="$(cat "$ROOT/vision/SKILL.md")"
+WM_BOSS="$(cat "$ROOT/boss/SKILL.md")"
+WM_README="$(cat "$ROOT/README.md")"
+WM_CHANGELOG="$(cat "$ROOT/CHANGELOG.md")"
+for docname in vision boss; do
+  if [ "$docname" = "vision" ]; then WM_DOC="$WM_SKILL"; else WM_DOC="$WM_BOSS"; fi
+  check_contains "waiter mute docs ($docname): wait proves process" \
+    "proves the waiter process lives, not that a wake will arrive" "$WM_DOC"
+  check_contains "waiter mute docs ($docname): mismatch flag" "model.mismatch_reported" "$WM_DOC"
+  check_contains "waiter mute docs ($docname): one agent wait" "one \`herdr agent wait\`" "$WM_DOC"
+  check_contains "waiter mute docs ($docname): config frozen" \
+    "does not reach a running apply" "$WM_DOC"
+  check_contains "waiter mute docs ($docname): frozen declaration" "frozen declaration" "$WM_DOC"
+  check_contains "waiter mute docs ($docname): new dispatch" "new dispatch" "$WM_DOC"
+done
+check_contains "waiter mute docs (readme): rollout" "restart running native waiters" "$WM_README"
+check_contains "waiter mute docs (readme): finish retrigger" "finish/retrigger" "$WM_README"
+check_contains "waiter mute docs (readme): full-id rule" "Native Claude full-id rule" "$WM_README"
+check_contains "waiter mute docs (readme): expect fnmatch" "fnmatch" "$WM_README"
+check_contains "waiter mute docs (changelog): rollout" "restart running native waiters" "$WM_CHANGELOG"
+check_contains "waiter mute docs (changelog): finish retrigger" "finish/retrigger" "$WM_CHANGELOG"
+
+WM_DOC_TOML="$TMP/wm-readme-models.toml"
+if python3 - "$ROOT/README.md" "$WM_DOC_TOML" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+blocks = re.findall(r"```toml\n(.*?)```", text, re.S)
+match = [b for b in blocks if '[models."opus"]' in b]
+if not match:
+    sys.exit("no model toml block")
+open(sys.argv[2], "w", encoding="utf-8").write(match[0])
+PY
+then ok; else bad "waiter mute docs: no model toml block"; fi
+if python3 - "$WM_DOC_TOML" <<'PY'
+import sys, tomllib
+data = tomllib.load(open(sys.argv[1], "rb"))
+assert data["models"]["opus"]["expect"] == ["claude-opus-*"]
+assert data["models"]["opus"]["vendor"] == "anthropic"
+assert data["models"]["deepseek/deepseek-flash"]["vendor"] == "deepseek"
+PY
+then ok; else bad "waiter mute docs: model snippet does not parse"; fi
+WM_DOC_CFG="$(BOSS_CONFIG="$WM_DOC_TOML" run_boss config-json 2>/dev/null)"
+check_eq "waiter mute docs: model snippet validates" "" \
+  "$(BOSS_CONFIG="$WM_DOC_TOML" run_lib model_config_validate "$WM_DOC_CFG" 2>&1)"
 
 
 # --------------------------------------------------------------- result ---

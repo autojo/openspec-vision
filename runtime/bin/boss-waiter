@@ -256,6 +256,21 @@ settle_gate() {
   return 0
 }
 
+# model_agent_session_id <pane> -- the Herdr agent session id on the apply
+# pane, if Herdr exposes one. Used to bind a Claude transcript to the session
+# instead of picking the newest unrelated file.
+model_agent_session_id() {
+  local pane="$1" sid=""
+  sid="$(herdr agent get "$pane" 2>/dev/null | jq -r '
+    .result.agent.agent_session.value // .result.agent.agent_session.id // empty' 2>/dev/null || true)"
+  if [ -z "$sid" ]; then
+    sid="$(boss_agents | jq -r --arg p "$pane" '
+      map(select(type == "object" and .pane_id == $p)) | .[0]
+      | (.agent_session.value // .agent_session.id // empty)' 2>/dev/null || true)"
+  fi
+  printf '%s' "$sid"
+}
+
 # model_confirm_native -- after the first answer of a native apply, read the
 # agent's own session record and record confirmed/mismatch/unverifiable. A
 # mismatch, or an unverifiable metered model, interrupts the agent and wakes
@@ -264,7 +279,7 @@ settle_gate() {
 # Returns 1 when it sent the model wake itself.
 model_confirm_native() {
   local status reported runner_json timeout interval deadline result rstatus billing
-  local decl_conf actual stop_reason text keys key
+  local decl_conf actual stop_reason text keys key session_id=""
   status="$(jq -r '.model.status // empty' "$state_file" 2>/dev/null || true)"
   reported="$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)"
   if [ "$reported" = "true" ] && [ "$status" != "pending" ]; then
@@ -279,10 +294,11 @@ model_confirm_native() {
   [ "$timeout" -lt 10 ] && interval=1
   runner_json="$(jq -c '{name:(.runner//"?"), kind:(.kind//""), start:(.transport//"herdr"),
     model:(.model.declared//""), effort:(.model.effort_declared//"")}' "$state_file")"
+  session_id="$(model_agent_session_id "$agent")"
   deadline=$(( $(date +%s) + timeout ))
   result='{"status":"unverifiable","source":null,"message":"no record read"}'
   while :; do
-    result="$(model_native_confirm "$state_file" "$runner_json")"
+    result="$(model_native_confirm "$state_file" "$runner_json" "" "$session_id")"
     rstatus="$(printf '%s' "$result" | jq -r '.status // "unverifiable"')"
     case "$rstatus" in confirmed|mismatch) break ;; esac
     [ "$(date +%s)" -lt "$deadline" ] || break
@@ -343,7 +359,14 @@ main() {
       st="$(printf '%s' "$out" | jq -r '.result.agent.agent_status // "unknown"')"
       log "activity after report: $st"
       if [ "$st" = "working" ] || [ "$st" = "unknown" ]; then
-        # A new working phase begins; the next stall notice counts from here.
+        # A new working phase begins: clear the mismatch report so the next
+        # settle wakes again, and count the stall notice from here. The guard
+        # in model_confirm_native still suppresses a duplicate wake for the
+        # same turn while the report remains set.
+        if [ "$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)" = "true" ]; then
+          model_state_update "$state_file" '{"mismatch_reported": false}'
+          log "activity after report: cleared model.mismatch_reported"
+        fi
         phase_start_epoch="$(date +%s)"
         wait_for settled || return 0
       fi

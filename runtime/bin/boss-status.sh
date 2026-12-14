@@ -48,7 +48,7 @@ agent_state_of() {
 status_one() {
   local change="$1" project_name="$2" json_only="$3" role_status="${4:-}"
   local state_file project agent runner pane_id tab_id workspace_id last_state last_state_at waiter_pid waiter_alive_flag
-  local opencode_version permission_mode waiter_state
+  local opencode_version permission_mode waiter_state muted=false waiter_field
   local transport acp_json acp_phase acp_stalled pending_permission pending_permissions last_stop_reason acp_usage acp_transcript acp_last_update
   local acp_child_alive acp_reader_alive acp_last_activity_at acp_last_activity_age acp_transport_lost_reason
   local worktree branch worktree_workspace merge_state merged merge_test kept review_root touches declared model_json
@@ -56,6 +56,8 @@ status_one() {
   project="$(jq -r '.project' "$state_file")"
   runner="$(jq -r '.runner // empty' "$state_file" 2>/dev/null || true)"
   model_json="$(model_state_json "$state_file")"
+  muted="$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)"
+  [ "$muted" = "true" ] || muted=false
   transport="$(jq -r '.transport // "herdr"' "$state_file" 2>/dev/null || printf herdr)"
   acp_json="$(jq -c '.acp // null' "$state_file" 2>/dev/null || printf null)"
   acp_phase="$(jq -r '.acp.phase // "unknown"' "$state_file" 2>/dev/null || printf unknown)"
@@ -105,6 +107,8 @@ status_one() {
   else
     waiter_state="dead"
   fi
+  waiter_field="$waiter_state"
+  [ "$muted" = true ] && waiter_field="muted"
 
   local herdr_agent agent_state pane_json
   herdr_agent="$(herdr_agent_of "$pane_id")"
@@ -219,7 +223,7 @@ status_one() {
     --argjson tasks "$tasks_json" --arg dialog "$dialog" \
     --argjson herdr_agent "$herdr_agent" --argjson pane "$pane_json" --arg note "$(jq -r '.note // ""' "$state_file")" \
     --arg waiter_pid "$waiter_pid" --argjson waiter_alive "$waiter_alive_flag" \
-    --arg waiter "$waiter_state" \
+    --arg waiter "$waiter_field" --argjson muted "$muted" \
     --argjson inbox_pending "$inbox_pending" \
     --argjson changed_files "$(printf '%s' "$changed_files" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
     --argjson diff_stat "$(printf '%s' "$diff_stat" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
@@ -245,7 +249,7 @@ status_one() {
     --arg worktree "$worktree" --arg branch "$branch" --arg worktree_workspace "$worktree_workspace" \
     --arg merge_state "$merge_state" --argjson merged "$merged" --arg merge_test "$merge_test" \
     --argjson kept "$kept" --argjson touches "$touches" --argjson declared "$declared" --argjson model "$model_json" \
-    '{change: $change, project: $project, agent: $agent, runner: (if $runner == "" then null else $runner end), model: $model, agent_state: $agent_state, agent_status: $agent_state, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, transport: $transport, acp: (if $transport == "acp" then $acp else null end), acp_phase: (if $transport == "acp" then $acp_phase else null end), acp_stalled: (if $transport == "acp" then $acp_stalled else null end), pending_permission: (if $transport == "acp" then $pending_permission else null end), pending_permissions: (if $transport == "acp" then $pending_permissions else [] end), last_stop_reason: (if $last_stop_reason == "" then null else $last_stop_reason end), acp_usage: (if $transport == "acp" then $acp_usage else null end), acp_transcript: (if $acp_transcript == "" then null else $acp_transcript end), acp_last_update: (if $acp_last_update == "" then null else $acp_last_update end), acp_child_alive: (if $transport == "acp" then (if $acp_child_alive == "" then null else ($acp_child_alive == "true") end) else null end), acp_reader_alive: (if $transport == "acp" then (if $acp_reader_alive == "" then null else ($acp_reader_alive == "true") end) else null end), acp_last_activity_at: (if $acp_last_activity_at == "" then null else $acp_last_activity_at end), acp_last_activity_age_s: (if $acp_last_activity_age == "" then null else ($acp_last_activity_age | tonumber? // null) end), acp_transport_lost_reason: (if $acp_transport_lost_reason == "" then null else $acp_transport_lost_reason end), worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), merge_state: $merge_state, merged: $merged, merge_test: $merge_test, kept: $kept, touches: $touches, declared: $declared, pane: $pane, herdr_agent: $herdr_agent, waiter_pid: (if $waiter_pid == "" then null else ($waiter_pid | tonumber? // $waiter_pid) end), waiter_alive: $waiter_alive, waiter: $waiter, inbox_pending: $inbox_pending, note: (if $note == "" then null else $note end), summary: (if $summary == "" then null else $summary end), last_state: $last_state, last_state_at: $last_state_at, tasks: $tasks, state: $state, human_tasks: $human_tasks, external_tasks: $external_tasks, opencode_version: (if $opencode_version == "" then null else ($opencode_version | tonumber? // null) end), permission_mode: (if $permission_mode == "" then null else $permission_mode end), lessons: {global: $lessons_global, project: $lessons_project}, git: {base_head: (if $base_head == "" then null else $base_head end), commits: $commits, diff_stat_range: $diff_stat_range, changed_files: $changed_files, diff_stat: $diff_stat}, blocked_dialog: (if $dialog == "" then null else $dialog end), boss: (if $boss == "" then null else $boss end), boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_reachable: $boss_reachable, boss_name_ok: $boss_name_ok, wake_plan: $wake_plan, wake_target: $wake_target, last_wake: $last_wake} + $role_status')"
+    '{change: $change, project: $project, agent: $agent, runner: (if $runner == "" then null else $runner end), model: $model, agent_state: $agent_state, agent_status: $agent_state, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, transport: $transport, acp: (if $transport == "acp" then $acp else null end), acp_phase: (if $transport == "acp" then $acp_phase else null end), acp_stalled: (if $transport == "acp" then $acp_stalled else null end), pending_permission: (if $transport == "acp" then $pending_permission else null end), pending_permissions: (if $transport == "acp" then $pending_permissions else [] end), last_stop_reason: (if $last_stop_reason == "" then null else $last_stop_reason end), acp_usage: (if $transport == "acp" then $acp_usage else null end), acp_transcript: (if $acp_transcript == "" then null else $acp_transcript end), acp_last_update: (if $acp_last_update == "" then null else $acp_last_update end), acp_child_alive: (if $transport == "acp" then (if $acp_child_alive == "" then null else ($acp_child_alive == "true") end) else null end), acp_reader_alive: (if $transport == "acp" then (if $acp_reader_alive == "" then null else ($acp_reader_alive == "true") end) else null end), acp_last_activity_at: (if $acp_last_activity_at == "" then null else $acp_last_activity_at end), acp_last_activity_age_s: (if $acp_last_activity_age == "" then null else ($acp_last_activity_age | tonumber? // null) end), acp_transport_lost_reason: (if $acp_transport_lost_reason == "" then null else $acp_transport_lost_reason end), worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), merge_state: $merge_state, merged: $merged, merge_test: $merge_test, kept: $kept, touches: $touches, declared: $declared, pane: $pane, herdr_agent: $herdr_agent, waiter_pid: (if $waiter_pid == "" then null else ($waiter_pid | tonumber? // $waiter_pid) end), waiter_alive: $waiter_alive, waiter: $waiter, muted: $muted, inbox_pending: $inbox_pending, note: (if $note == "" then null else $note end), summary: (if $summary == "" then null else $summary end), last_state: $last_state, last_state_at: $last_state_at, tasks: $tasks, state: $state, human_tasks: $human_tasks, external_tasks: $external_tasks, opencode_version: (if $opencode_version == "" then null else ($opencode_version | tonumber? // null) end), permission_mode: (if $permission_mode == "" then null else $permission_mode end), lessons: {global: $lessons_global, project: $lessons_project}, git: {base_head: (if $base_head == "" then null else $base_head end), commits: $commits, diff_stat_range: $diff_stat_range, changed_files: $changed_files, diff_stat: $diff_stat}, blocked_dialog: (if $dialog == "" then null else $dialog end), boss: (if $boss == "" then null else $boss end), boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_reachable: $boss_reachable, boss_name_ok: $boss_name_ok, wake_plan: $wake_plan, wake_target: $wake_target, last_wake: $last_wake} + $role_status')"
 
   if [ "$json_only" -eq 1 ]; then
     printf '%s\n' "$json"
@@ -335,7 +339,8 @@ status_one() {
     [ -n "$acp_transcript" ] && printf 'transcript: %s\n' "$acp_transcript"
   fi
   printf 'tab/pane: %s / %s (workspace %s)\n' "$tab_id" "$pane_id" "$workspace_id"
-  case "$waiter_state" in
+  case "$waiter_field" in
+    muted) printf 'waiter: muted (pid %s) -- model mismatch reported; boss wait %s clears it\n' "${waiter_pid:-none}" "$change" ;;
     alive) printf 'waiter: alive (pid %s)\n' "$waiter_pid" ;;
     dead)  printf 'waiter: DEAD -- the apply is not watched; boss wait %s\n' "$change" ;;
     none)  printf 'waiter: none -- boss wait %s\n' "$change" ;;
@@ -456,7 +461,7 @@ agent_runner_label() {
 status_all() {
   local json_only="$1" role_status="${2:-}"
   [ -n "$role_status" ] || role_status='{"profile":null,"active_profile":null,"agents":{},"resolved_agents":{},"profile_agents":{},"resolved":{},"roles":{}}'
-  local files state_file agent agent_state waiter_pid waiter_alive_flag inbox_pending e json="[]" idx mission_state
+  local files state_file agent agent_state waiter_pid waiter_alive_flag inbox_pending muted e json="[]" idx mission_state
   local opencode_version permission_mode transport acp_phase runner pending_count pending_ids pending_text model_json
   files="$(ls "$BOSS_APPLIES_DIR"/*.json 2>/dev/null || true)"
   if [ "$json_only" -eq 0 ]; then
@@ -492,6 +497,8 @@ status_all() {
     effective_waiter_alive "$state_file" && waiter_alive_flag=true
     runner="$(jq -r '.runner // empty' "$state_file" 2>/dev/null || true)"
     model_json="$(model_state_json "$state_file")"
+    muted="$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)"
+    [ "$muted" = "true" ] || muted=false
     pending_count="$(jq -r '(.acp.pending_permissions // (if .acp.pending_permission != null then [.acp.pending_permission] else [] end)) | length' "$state_file" 2>/dev/null || printf 0)"
     pending_ids="$(jq -c '(.acp.pending_permissions // (if .acp.pending_permission != null then [.acp.pending_permission] else [] end)) | map(.tool_call_id // "?")' "$state_file" 2>/dev/null || printf '[]')"
     pending_text="$(printf '%s' "$pending_ids" | jq -r 'join(", ")')"
@@ -502,12 +509,14 @@ status_all() {
     e="$(jq -c --argjson role_status "$role_status" --arg s "$agent_state" --argjson wa "$waiter_alive_flag" --argjson ip "$inbox_pending" --arg ms "$mission_state" \
       --arg ov "$opencode_version" --arg pm "$permission_mode" --arg tr "$transport" --arg ap "$acp_phase" \
       --arg rn "$runner" --argjson pc "$pending_count" --argjson pids "$pending_ids" --arg wpid "$waiter_pid" \
-      --argjson model "$model_json" \
-      '. + {agent_state: $s, waiter_alive: $wa, inbox_pending: $ip, waiter_pid: (if $wpid == "" then null else ($wpid | tonumber? // $wpid) end)} | {change, project, agent, runner: (if $rn == "" then null else $rn end), model: $model, agent_state, waiter_pid, waiter_alive, inbox_pending, pane_id, tab_id, workspace_id, transport: $tr, acp_phase: (if $tr == "acp" then $ap else null end), acp_stalled: (if $tr == "acp" then (.acp.stalled // false) else null end), pending_count: (if $tr == "acp" then $pc else 0 end), pending_ids: (if $tr == "acp" then $pids else [] end), worktree: (.worktree // null), branch: (.branch // null), merge_state: (.merge_state // "none"), merged: (.merged // false), merge_test: (.merge_test // "not_run"), kept: (.kept // false), touches: (.touches // []), declared: (.declared // false), last_state, last_state_at, state: $ms, opencode_version: (if $ov == "" then null else ($ov | tonumber? // null) end), permission_mode: (if $pm == "" then null else $pm end)} + $role_status' "$state_file")"
+      --argjson model "$model_json" --argjson muted "$muted" \
+      '. + {agent_state: $s, waiter_alive: $wa, inbox_pending: $ip, waiter_pid: (if $wpid == "" then null else ($wpid | tonumber? // $wpid) end), muted: $muted, waiter: (if $muted then "muted" else null end)} | {change, project, agent, runner: (if $rn == "" then null else $rn end), model: $model, agent_state, waiter_pid, waiter_alive, muted, waiter: (if $muted then "muted" else null end), inbox_pending, pane_id, tab_id, workspace_id, transport: $tr, acp_phase: (if $tr == "acp" then $ap else null end), acp_stalled: (if $tr == "acp" then (.acp.stalled // false) else null end), pending_count: (if $tr == "acp" then $pc else 0 end), pending_ids: (if $tr == "acp" then $pids else [] end), worktree: (.worktree // null), branch: (.branch // null), merge_state: (.merge_state // "none"), merged: (.merged // false), merge_test: (.merge_test // "not_run"), kept: (.kept // false), touches: (.touches // []), declared: (.declared // false), last_state, last_state_at, state: $ms, opencode_version: (if $ov == "" then null else ($ov | tonumber? // null) end), permission_mode: (if $pm == "" then null else $pm end)} + $role_status' "$state_file")"
     json="$(printf '%s' "$json" | jq -c --argjson e "$e" '. + [$e]')"
     if [ "$json_only" -eq 0 ]; then
       if [ "$mission_state" = "waiting_human" ]; then
         printf '%s) %s in %s: waiting_human (parked)\n' "$idx" "$(jq -r '.change' "$state_file")" "$(jq -r '.project' "$state_file")"
+      elif [ "$muted" = true ]; then
+        printf '%s) %s in %s: %s (%s), waiter: muted (pid %s)\n' "$idx" "$(jq -r '.change' "$state_file")" "$(jq -r '.project' "$state_file")" "$(agent_runner_label "$agent" "$runner")" "$agent_state" "${waiter_pid:-none}"
       elif [ "$waiter_alive_flag" = true ]; then
         printf '%s) %s in %s: %s (%s), waiter: alive (pid %s)\n' "$idx" "$(jq -r '.change' "$state_file")" "$(jq -r '.project' "$state_file")" "$(agent_runner_label "$agent" "$runner")" "$agent_state" "$waiter_pid"
       else

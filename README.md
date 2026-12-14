@@ -86,6 +86,11 @@ restarting them. A waiter keeps its loaded code until it exits; new dispatches
 start a waiter with the new code. Re-arm explicitly only if you intend to
 replace a running waiter.
 
+**Rollout after a waiter fix:** after installing, restart running native waiters
+or let the operator finish/retrigger the affected applies so they run the new
+waiter code. A running native `boss-waiter` keeps its loaded code until it
+exits, so the installer alone does not replace it.
+
 This is a copy-only install: after pulling an update, re-run `./install.sh` to
 refresh the installed files. No separate `boss-mode` installation is needed at
 runtime.
@@ -516,14 +521,16 @@ confirm_timeout_s = 120    # native confirmation interval, seconds
 
 [models."deepseek/deepseek-flash"]
 provider = "deepseek"
+vendor = "deepseek"         # optional model vendor behind a gateway
 billing = "metered"        # free | metered | quota
 limit_usd = 1.00           # at least one limit for a metered model
 limit_tokens = 3000000
 
 [models."opus"]
 provider = "anthropic"
+vendor = "anthropic"
 billing = "quota"
-expect = ["claude-opus-*"]           # ids an alias may resolve to
+expect = ["claude-opus-*"]           # fnmatch globs an alias may resolve to
 helpers = ["claude-sonnet-*"]        # allowed secondary models
 
 [runners.opencode-deepseek]
@@ -597,6 +604,27 @@ Native confirmation waits up to `confirm_timeout_s`; a model that stays
 unreadable is `unverifiable` (and a metered one is stopped). A mismatch stops
 the turn and keeps worktree, state and transcript for review; the declared value
 is never overwritten.
+
+**Native Claude full-id rule:** Claude records the full model id in its
+transcript (for example `claude-opus-5-5`), not the alias. Declare the full id,
+or keep the alias (for example `model = "opus"`) and list the full ids it may
+resolve to in `expect` (for example `expect = ["claude-opus-*"]`). The native
+confirmation evaluates `expect` as `fnmatch` globs, records the matched full id
+in `confirmed` and names it in the result message; an id matching neither the
+declared model nor an `expect` glob is a mismatch. When Herdr exposes the agent
+session id, the reader prefers that session's transcript even if a newer
+unrelated transcript exists; without a session id it falls back to the newest
+transcript since dispatch.
+
+After a model mismatch the native waiter is muted: the state carries
+`model.mismatch_reported: true`, and `boss status --json` reports `muted: true`
+with `waiter: "muted"`. The runtime clears the flag when the agent enters a new
+working phase; `boss wait <change>` acknowledges and clears it so the next
+settle wakes. `boss wait` only proves the waiter process lives, not that a wake
+will arrive. A `boss.toml` change does not reach a running apply on its own: the
+running apply keeps its frozen declaration and a corrected runner model needs a
+new dispatch (a retrigger clears the report and re-evaluates the gate only when
+the runner model changed).
 
 ### Error codes
 

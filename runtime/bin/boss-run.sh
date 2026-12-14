@@ -63,13 +63,15 @@ cmd_wait() {
   fi
   [ -n "$change" ] || usage_error "usage: boss wait <change> [--project <name|path>] | boss wait --all [--project <name|path> | --all-projects]"
 
-  local state_file agent pane_id res
+  local state_file agent pane_id res muted=false
   state_file="$(find_state_file "$change" "$project_name")" || exit 1
   agent="$(jq -r '.agent' "$state_file")"
   pane_id="$(jq -r '.pane_id' "$state_file")"
+  muted="$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)"
+  [ "$muted" = "true" ] || muted=false
   if [ "$(jq -r '.parked // false' "$state_file" 2>/dev/null || printf false)" = "true" ]; then
-    printf '%s\n' "$(jq -n --arg change "$change" --arg agent "$agent" \
-      '{change: $change, agent: $agent, waiter_pid: null, status: "parked"}')"
+    printf '%s\n' "$(jq -n --arg change "$change" --arg agent "$agent" --argjson muted "$muted" \
+      '{change: $change, agent: $agent, waiter_pid: null, status: "parked", muted: $muted}')"
     return 0
   fi
   if acp_is_acp "$state_file"; then
@@ -81,20 +83,31 @@ cmd_wait() {
       status="dead"
       acp_report_dead "$state_file"
     fi
+    if [ "$muted" = true ]; then
+      model_state_update "$state_file" '{"mismatch_reported": false}'
+      log "wait: cleared model.mismatch_reported"
+    fi
     log "wait: change=$change transport=acp supervisor=${transport_pid:-none} status=$status"
     printf '%s\n' "$(jq -n --arg change "$change" --arg agent "$agent" \
-      --arg pid "$transport_pid" --arg status "$status" \
+      --arg pid "$transport_pid" --arg status "$status" --argjson muted "$muted" \
       '{change: $change, agent: $agent, transport: "acp",
         supervisor_pid: (if $pid == "" then null else ($pid | tonumber? // $pid) end),
-        waiter_pid: null, status: $status}')"
+        waiter_pid: null, status: $status, muted: $muted,
+        waiter: (if $muted then "muted" else null end)}')"
     return 0
   fi
   herdr agent get "$pane_id" >/dev/null 2>&1 || die_json "agent_gone" "agent '$agent' no longer exists; start a new apply with 'boss dispatch $change'"
   res="$(ensure_waiter "$state_file")"
+  if [ "$muted" = true ]; then
+    model_state_update "$state_file" '{"mismatch_reported": false}'
+    log "wait: cleared model.mismatch_reported"
+  fi
   log "wait: change=$change agent=$agent waiter=$res"
   printf '%s\n' "$(jq -n --arg change "$change" --arg agent "$agent" \
-    --arg pid "${res%% *}" --arg status "${res##* }" \
-    '{change: $change, agent: $agent, waiter_pid: ($pid | tonumber? // $pid), status: $status}')"
+    --arg pid "${res%% *}" --arg status "${res##* }" --argjson muted "$muted" \
+    '{change: $change, agent: $agent, waiter_pid: ($pid | tonumber? // $pid),
+      status: $status, muted: $muted,
+      waiter: (if $muted then "muted" else null end)}')"
 }
 
 # cmd_wait_all -- re-arm every open apply after e.g. a reboot: for each state
@@ -104,7 +117,7 @@ cmd_wait() {
 # change with change/agent/waiter_pid/status.
 cmd_wait_all() {
   local scope_project="${1:-}" scope_ws="${2:-}" all_projects="${3:-0}"
-  local files state_file change agent pane_id pid status res json="[]"
+  local files state_file change agent pane_id pid status res muted json="[]"
   if [ "$all_projects" -ne 1 ] && [ -z "$scope_project" ] && [ -z "$scope_ws" ]; then
     log "wait --all: cannot determine project or workspace; pass --all-projects for a global pass"
     printf '[]\n'
@@ -126,6 +139,8 @@ cmd_wait_all() {
     agent="$(jq -r '.agent // empty' "$state_file")"
     pane_id="$(jq -r '.pane_id // empty' "$state_file")"
     pid="$(jq -r '.waiter_pid // empty' "$state_file")"
+    muted="$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)"
+    [ "$muted" = "true" ] || muted=false
     if [ "$(jq -r '.parked // false' "$state_file" 2>/dev/null || printf false)" = "true" ]; then
       status="parked"
       pid=""
@@ -147,10 +162,15 @@ cmd_wait_all() {
       status="agent_gone"
       pid=""
     fi
+    if [ "$muted" = true ] && [ "$status" != "parked" ]; then
+      model_state_update "$state_file" '{"mismatch_reported": false}'
+      log "wait --all: cleared model.mismatch_reported for $change"
+    fi
     log "wait --all: change=$change agent=$agent waiter=${pid:-none} status=$status"
     json="$(printf '%s' "$json" | jq -c \
       --arg change "$change" --arg agent "$agent" --arg pid "$pid" --arg status "$status" \
-      '. + [{change: $change, agent: $agent, waiter_pid: (if $pid == "" then null else ($pid | tonumber? // $pid) end), status: $status}]')"
+      --argjson muted "$muted" \
+      '. + [{change: $change, agent: $agent, waiter_pid: (if $pid == "" then null else ($pid | tonumber? // $pid) end), status: $status, muted: $muted, waiter: (if $muted then "muted" else null end)}]')"
   done
   printf '%s\n' "$json"
 }
@@ -295,17 +315,35 @@ cmd_retrigger() {
   pane_id="$(jq -r '.pane_id' "$state_file")"
   apply_cmd="$(jq -r '.apply_cmd' "$state_file")"
   project="$(jq -r '.project' "$state_file")"
-  # A retrigger is the explicit resume after an interrupt; the next settle is
-  # a normal completion again.
-  if jq -e 'has("interrupted")' "$state_file" >/dev/null 2>&1; then
-    local itmp
-    itmp="$(mktemp)"
-    if jq 'del(.interrupted, .interrupted_at, .interrupt_keys)' "$state_file" >"$itmp" 2>/dev/null; then
-      mv "$itmp" "$state_file"
-    else
-      rm -f "$itmp"
+
+  # Re-evaluate the model gate when the runner configuration now names a
+  # different model than the state's frozen declaration. Compute it before
+  # mutating the state so a refused gate leaves the state untouched.
+  local model_gate_json=""
+  if jq -e '(.model | type) == "object"' "$state_file" >/dev/null 2>&1; then
+    local state_declared retrigger_runner retrigger_model model_cfg model_gate_tmp
+    state_declared="$(jq -r '.model.declared // empty' "$state_file" 2>/dev/null || true)"
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
+    retrigger_model="$(printf '%s' "$retrigger_runner" | jq -r '.model // empty')"
+    if [ "$retrigger_model" != "$state_declared" ]; then
+      model_cfg="$(config_json)" || exit 1
+      model_gate_tmp="$(mktemp)"
+      model_gate_dispatch "$retrigger_runner" "$project" "$model_cfg" >"$model_gate_tmp"
+      model_gate_json="$(cat "$model_gate_tmp")"
+      rm -f "$model_gate_tmp"
     fi
   fi
+
+  # A retrigger is the explicit resume after an interrupt; the next settle is
+  # a normal completion again. Clear the mismatch report, reset the last state
+  # to retriggered, and replace the frozen model declaration with the new gate
+  # result (status pending) when the runner model changed.
+  acp_update_state "$state_file" '
+    del(.interrupted, .interrupted_at, .interrupt_keys)
+    | .last_state = "retriggered" | .last_state_at = $at
+    | (if (.model | type) == "object" then .model |= del(.mismatch_reported, .stop_reason) else . end)
+    | (if $gate != null then .model = $gate else . end)
+  ' --arg at "$(now_iso)" --argjson gate "${model_gate_json:-null}"
   if jq -e 'has("yield")' "$state_file" >/dev/null 2>&1; then
     runner_yield="$(jq -r '.yield' "$state_file")"
   else

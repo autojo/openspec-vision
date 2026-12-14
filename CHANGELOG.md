@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.8.1
+
+### Fixed
+
+- The native waiter no longer stays muted after a `model_mismatch` wake: it
+  clears `model.mismatch_reported` when the agent enters a new working phase,
+  and `boss retrigger` clears the report and `stop_reason`, sets
+  `last_state: "retriggered"`, and re-evaluates the model gate (status
+  `pending`) when the runner model changed.
+- Native model confirmation evaluates `[models.*].expect` globs with `fnmatch`
+  and records the matched full id. Claude transcripts are bound to the Herdr
+  agent session id when one is exposed; the newest-since-dispatch fallback is
+  used only without a session id.
+- `boss status` and `boss wait` report a muted waiter (`muted: true`,
+  `waiter: "muted"`); `boss wait <change>` acknowledges and clears the flag.
+  `boss status` remains read-only.
+- Wake-target metadata emits `name: null` for a nameless Explorer and keeps the
+  wake event valid; `boss_wakeup_check` falls back to the pane behind the
+  registry entry, and `boss doctor` reports a nameless Explorer pane.
+- The shared run procedure states that `boss wait` proves the waiter process
+  lives, not that a wake will arrive, allows one bounded `herdr agent wait` for
+  a named delivery gap, and says a `boss.toml` change does not reach a running
+  apply (a new dispatch is required for a different declared model).
+
+### Rollout
+
+- After installing, restart running native waiters or let the operator
+  finish/retrigger the affected applies; a running waiter keeps its loaded code
+  until it exits.
+
 ## 1.8.0
 
 ### Added

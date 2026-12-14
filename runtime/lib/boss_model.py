@@ -26,6 +26,7 @@ agent's store.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import json
 import os
@@ -133,22 +134,54 @@ def token_total(usage: dict) -> int | None:
     return total if found else None
 
 
-def claude_candidates(root: str, since: float | None) -> list[str]:
+def claude_candidates(root: str, since: float | None, session_id: str | None = None) -> list[str]:
     files: list[tuple[float, str]] = []
     for path in glob.iglob(os.path.join(root, "**", "*.jsonl"), recursive=True):
         try:
             mtime = os.path.getmtime(path)
         except OSError:
             continue
-        if since is not None and mtime + 1 < since:
+        if session_id is None and since is not None and mtime + 1 < since:
             continue
         files.append((mtime, path))
     files.sort(reverse=True)
-    return [path for _, path in files]
+    candidates = [path for _, path in files]
+    if not session_id:
+        return candidates
+    return [path for path in candidates if claude_transcript_matches(path, session_id)]
 
 
-def read_claude_record(root: str, since: float | None) -> dict:
-    """Read the newest Claude transcript that names a model.
+def claude_transcript_matches(path: str, session_id: str) -> bool:
+    """True when the transcript belongs to the Herdr agent session id."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if stem == session_id:
+        return True
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(record, dict):
+                    continue
+                for key in ("sessionId", "session_id"):
+                    if str(record.get(key) or "") == session_id:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def read_claude_record(root: str, since: float | None, session_id: str | None = None) -> dict:
+    """Read the Claude transcript that names a model.
+
+    With a known Herdr agent session id the transcript belonging to that
+    session is used, even when unrelated newer transcripts exist. Without a
+    session id the newest transcript since dispatch is the fallback.
 
     A transcript records the model per assistant message. A long session can
     contain a secondary model and `<synthetic>` entries; synthetic entries are
@@ -157,7 +190,14 @@ def read_claude_record(root: str, since: float | None) -> dict:
     """
     if not root or not os.path.isdir(root):
         return result("unverifiable", message=f"no Claude transcript directory at {root or '~/.claude/projects'}")
-    for path in claude_candidates(root, since):
+    candidates = claude_candidates(root, since, session_id)
+    if session_id and not candidates:
+        return result(
+            "unverifiable",
+            source="claude_transcript",
+            message=f"no Claude transcript for session {session_id}",
+        )
+    for path in candidates:
         counts: dict[str, int] = {}
         order: list[str] = []
         tokens = 0
@@ -285,22 +325,41 @@ def read_opencode_record(session_id: str) -> dict:
     )
 
 
-def confirm(declared: str | None, effort_declared: str | None, record: dict) -> dict:
+def confirm(
+    declared: str | None,
+    effort_declared: str | None,
+    record: dict,
+    expect: list[str] | None = None,
+) -> dict:
     status = str(record.get("status") or "unverifiable")
     if status != "confirmed" or not declared:
         return record
     model = record.get("model")
     effort = record.get("effort")
+    matched_alias = False
     if model != declared:
-        record["status"] = "mismatch"
-        record["message"] = f"declared model {declared!r}, the session record names {model!r}"
-        return record
+        patterns = expect if isinstance(expect, list) else []
+        if model is not None and any(
+            isinstance(pattern, str) and fnmatch.fnmatchcase(str(model), pattern)
+            for pattern in patterns
+        ):
+            matched_alias = True
+        else:
+            record["status"] = "mismatch"
+            record["message"] = f"declared model {declared!r}, the session record names {model!r}"
+            return record
     if effort_declared and effort and effort != effort_declared:
         record["status"] = "mismatch"
         record["message"] = f"declared effort {effort_declared!r}, the session record names {effort!r}"
         return record
     record["status"] = "confirmed"
-    record["message"] = f"the session record names {model}"
+    if matched_alias:
+        record["message"] = (
+            f"declared model {declared!r} matched {model!r} via expect; "
+            f"the session record names {model}"
+        )
+    else:
+        record["message"] = f"the session record names {model}"
     return record
 
 
@@ -312,6 +371,12 @@ def cmd_native_confirm(args) -> int:
     effort_declared = model_obj.get("effort_declared")
     if not declared:
         declared = runner.get("model")
+    expect: list[str] = []
+    for source in (model_obj.get("expect"), runner.get("expect")):
+        if isinstance(source, list):
+            for pattern in source:
+                if isinstance(pattern, str) and pattern not in expect:
+                    expect.append(pattern)
     since = epoch_of_iso(args.since) if args.since else None
     if since is None:
         since = epoch_of_iso(str(state.get("started_at") or ""))
@@ -323,8 +388,13 @@ def cmd_native_confirm(args) -> int:
         root = args.claude_dir or os.environ.get("BOSS_CLAUDE_PROJECTS_DIR") or os.path.join(
             os.path.expanduser("~"), ".claude", "projects"
         )
-        out = read_claude_record(root, since)
-        out = confirm(declared, effort_declared, out)
+        session_id = args.session_id or state.get("claude_session_id") or ""
+        if not session_id:
+            agent_session = state.get("agent_session")
+            if isinstance(agent_session, dict):
+                session_id = agent_session.get("value") or agent_session.get("id") or ""
+        out = read_claude_record(root, since, str(session_id) if session_id else None)
+        out = confirm(declared, effort_declared, out, expect)
     elif kind == "opencode":
         session_id = (
             args.session_id
@@ -337,7 +407,7 @@ def cmd_native_confirm(args) -> int:
         # The OpenCode session API is a detection path only: it can show that
         # another model ran, but it cannot make a declaration true or false in
         # advance, so a matching record stays "confirmed" only for quota models.
-        out = confirm(declared, effort_declared, out)
+        out = confirm(declared, effort_declared, out, expect)
     else:
         out = result("unverifiable", message=f"no session-record adapter for kind {kind or 'unknown'}")
     json.dump(out, sys.stdout, separators=(",", ":"))
