@@ -30,3 +30,21 @@
       wording
 - [x] 3.2 Add tests for the review wake, idempotent reuse and vendor map; run
       `./tests/run.sh` and `openspec validate --all --strict`; verify all green
+
+## 4. Review findings (P2 only)
+
+- [x] 4.1 P2: a same-SHA next round can take the previous round's verdict file.
+      Record a round-start baseline (mtime/existence or round token) and only
+      use the fast path for a file newer than it; add a two-round same-SHA test
+- [x] 4.2 P2: waiter arming and the one-wake guard are check-then-act. Serialize
+      the waiter claim under the sidecar lock, recheck the round before writing
+      waiter_pid, reserve wake_round atomically before delivering, and add
+      concurrent-start and stale-round-waiter tests
+
+## Accepted gaps (P3)
+
+- A wake-failure fallback notification calls a review wake an apply.
+- The review readiness poll can report wake none while the waiter is starting.
+- Some next-round/no-live-edit tests do not fail for the exact behaviours.
+- The add-to-your-boss.toml review snippet duplicates tables from the reference
+  example above it.

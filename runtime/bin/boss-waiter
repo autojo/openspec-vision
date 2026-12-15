@@ -44,6 +44,26 @@ review_verdict_of() {
   esac
 }
 
+# review_round_file_fresh <sidecar> <review-json> -- 0 when the report file
+# belongs to the current round: it did not exist when the round started, or it
+# is newer than the recorded round-start baseline. A same-SHA earlier round's
+# file must not satisfy the fast path.
+review_round_file_fresh() {
+  local sf="$1" file="$2" exists mtime current
+  [ -f "$file" ] || return 1
+  jq -e '.review_baseline | type == "object"' "$sf" >/dev/null 2>&1 || return 1
+  exists="$(jq -r 'if (.review_baseline.exists // false) == true then "true" else "false" end' \
+    "$sf" 2>/dev/null || printf false)"
+  if [ "$exists" != "true" ]; then
+    return 0
+  fi
+  mtime="$(jq -r '.review_baseline.mtime_ns // empty' "$sf" 2>/dev/null || true)"
+  case "$mtime" in ''|*[!0-9]*) return 1 ;; esac
+  current="$(file_mtime_ns "$file")"
+  case "$current" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$current" -gt "$mtime" ]
+}
+
 # review_agent_status <pane> -- Herdr agent status, or gone/unknown.
 review_agent_status() {
   local pane="$1" out
@@ -86,22 +106,73 @@ review_wait_settled() {
   done
 }
 
-# review_waiter_update <sidecar> <jq-filter> [<jq-args>...] -- locked atomic
-# read-modify-write of the review sidecar.
-review_waiter_update() {
-  local sf="$1" filter="$2" tmp lock acquired=0
-  shift 2
+# review_waiter_claim_pid <sidecar> <round> -- record this waiter's pid under
+# the sidecar lock, only while the sidecar still names the waiter's round.
+# Returns 0 recorded, 2 sidecar gone or round changed, 1 lock/write failure.
+review_waiter_claim_pid() {
+  local sf="$1" round="$2" lock tmp cur rc=0
   lock="$(state_lock "$sf")"
-  if lock_acquire "$lock"; then acquired=1; else log "warning: review state lock busy; updating without it"; fi
+  if ! lock_acquire "$lock"; then
+    log "review waiter: could not acquire the sidecar lock to record its pid"
+    return 1
+  fi
+  if [ ! -f "$sf" ]; then
+    lock_release "$lock"
+    return 2
+  fi
+  cur="$(jq -r '.round // 1' "$sf" 2>/dev/null || printf 1)"
+  if [ "$cur" != "$round" ]; then
+    lock_release "$lock"
+    return 2
+  fi
   tmp="$(mktemp)"
-  if jq "$@" "$filter" "$sf" >"$tmp" 2>/dev/null; then
+  if jq --argjson pid "$$" --argjson round "$round" \
+      '.waiter_pid = $pid | .waiter_round = $round
+       | .waiter_claim_round = null | .waiter_claim_at = null
+       | .waiter_claim_token = null' "$sf" >"$tmp" 2>/dev/null; then
     mv "$tmp" "$sf"
   else
     rm -f "$tmp"
-    log "warning: could not update review sidecar $sf"
+    rc=1
   fi
-  [ "$acquired" -eq 1 ] && lock_release "$lock"
-  return 0
+  lock_release "$lock"
+  return "$rc"
+}
+
+# review_waiter_reserve_wake <sidecar> <round> -- atomically reserve the
+# one-shot wake for this round under the sidecar lock before delivering it.
+# Returns 0 reserved, 2 sidecar gone or round changed, 3 already woke,
+# 1 lock/write failure.
+review_waiter_reserve_wake() {
+  local sf="$1" round="$2" lock tmp cur wake rc=0
+  lock="$(state_lock "$sf")"
+  if ! lock_acquire "$lock"; then
+    log "review waiter: could not acquire the sidecar lock to reserve its wake"
+    return 1
+  fi
+  if [ ! -f "$sf" ]; then
+    lock_release "$lock"
+    return 2
+  fi
+  cur="$(jq -r '.round // 1' "$sf" 2>/dev/null || printf 1)"
+  if [ "$cur" != "$round" ]; then
+    lock_release "$lock"
+    return 2
+  fi
+  wake="$(jq -r '.wake_round // empty' "$sf" 2>/dev/null || true)"
+  if [ -n "$wake" ] && [ "$wake" = "$round" ]; then
+    lock_release "$lock"
+    return 3
+  fi
+  tmp="$(mktemp)"
+  if jq --argjson round "$round" '.wake_round = $round' "$sf" >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$sf"
+  else
+    rm -f "$tmp"
+    rc=1
+  fi
+  lock_release "$lock"
+  return "$rc"
 }
 
 review_waiter_main() {
@@ -130,8 +201,13 @@ review_waiter_main() {
   exec 2>>"$log_file"
   log "review waiter start: change=$change agent=$agent round=$round project=$project"
 
-  review_waiter_update "$sf" '.waiter_pid = $pid | .waiter_round = $round' \
-    --argjson pid "$$" --argjson round "$round"
+  review_waiter_claim_pid "$sf" "$round"
+  rc=$?
+  case "$rc" in
+    0) ;;
+    2) log "review round changed or sidecar removed before pid claim; exiting without a wake"; exit 0 ;;
+    *) log "review waiter: could not claim its sidecar slot; exiting without a wake"; exit 0 ;;
+  esac
 
   root="$(jq -r '.review_root // .worktree // .project // empty' "$sf" 2>/dev/null || true)"
   review_json_rel="$(jq -r '.review_file // empty' "$sf" 2>/dev/null || true)"
@@ -154,11 +230,11 @@ review_waiter_main() {
   local need_wait=1
   case "$start_state" in
     idle|done|blocked)
-      if [ -n "$review_json" ] && [ -f "$review_json" ]; then
+      if [ -n "$review_json" ] && review_round_file_fresh "$sf" "$review_json"; then
         # A fast review may finish before the waiter starts.
         need_wait=0
       else
-        log "review start state '$start_state' is settled without a verdict file; waiting up to ${BOSS_WAITER_SETTLE_GRACE_MS}ms for activity"
+        log "review start state '$start_state' is settled without a current-round verdict file; waiting up to ${BOSS_WAITER_SETTLE_GRACE_MS}ms for activity"
         now_seq=""
         if [ "${BOSS_WAITER_SETTLE_GRACE_MS:-0}" -gt 0 ] \
            && herdr agent wait "$agent" --until working --until blocked --timeout "$BOSS_WAITER_SETTLE_GRACE_MS" >/dev/null 2>&1; then
@@ -197,20 +273,6 @@ review_waiter_main() {
     done
   fi
 
-  # Never wake for a sidecar that was removed or moved to a newer round.
-  [ -f "$sf" ] || { log "review sidecar removed before wake; exiting"; exit 0; }
-  local cur_round cur_wake_round
-  cur_round="$(jq -r '.round // 1' "$sf" 2>/dev/null || printf 1)"
-  if [ "$cur_round" != "$round" ]; then
-    log "review round changed ($round -> $cur_round) before wake; exiting"
-    exit 0
-  fi
-  cur_wake_round="$(jq -r '.wake_round // empty' "$sf" 2>/dev/null || true)"
-  if [ -n "$cur_wake_round" ] && [ "$cur_wake_round" = "$round" ]; then
-    log "review round $round already woke; exiting"
-    exit 0
-  fi
-
   verdict="$(review_verdict_of "$review_json")"
   if [ "$st" = "gone" ]; then
     printf -v text 'Review %s in %s: the review agent disappeared before settling. Verdict: %s; verdict file: %s; review file: %s. Next step: check the review tab and decide.' \
@@ -220,9 +282,16 @@ review_waiter_main() {
       "$change" "$project" "$verdict" "${review_json_rel:-$review_json}" "${review_md_rel:-$review_md}"
   fi
 
+  review_waiter_reserve_wake "$sf" "$round"
+  rc=$?
+  case "$rc" in
+    0) ;;
+    2) log "review round changed or sidecar removed before wake; exiting"; exit 0 ;;
+    3) log "review round $round already woke; exiting"; exit 0 ;;
+    *) log "review waiter: could not reserve the wake for round $round; exiting"; exit 0 ;;
+  esac
   rc=0
   boss_deliver "$sf" "$text" "review" || rc=$?
-  review_waiter_update "$sf" '.wake_round = $round' --argjson round "$round"
   log "review waiter: woke for round $round (delivery rc=$rc); exiting"
   exit 0
 }

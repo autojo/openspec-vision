@@ -252,6 +252,9 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$*" >>"$HERDR_PROMPT_LOG"
     fi
     [ -n "${HERDR_EVENT_LOG:-}" ] && printf 'prompt\n' >>"$HERDR_EVENT_LOG"
+    if [ -n "${HERDR_PROMPT_SLEEP:-}" ]; then
+      sleep "$HERDR_PROMPT_SLEEP"
+    fi
     if [ -n "${HERDR_PANE_APPEND_FILE:-}" ]; then
       printf '%s\n' "$*" >>"$HERDR_PANE_APPEND_FILE"
     fi
@@ -332,9 +335,14 @@ case "${1:-} ${2:-}" in
         if [ -n "${HERDR_AGENT_SEQ_FILE:-}" ] && [ -f "$HERDR_AGENT_SEQ_FILE" ]; then
           seq="$(cat "$HERDR_AGENT_SEQ_FILE" 2>/dev/null || printf '%s' "$seq")"
         fi
+        agent_status="${HERDR_AGENT_STATUS:-idle}"
+        if [ -n "${HERDR_AGENT_STATUS_FILE:-}" ] && [ -f "$HERDR_AGENT_STATUS_FILE" ]; then
+          agent_status="$(cat "$HERDR_AGENT_STATUS_FILE" 2>/dev/null || true)"
+          [ -n "$agent_status" ] || agent_status="${HERDR_AGENT_STATUS:-idle}"
+        fi
         session_json=""
         [ -n "${HERDR_AGENT_SESSION_ID:-}" ] && session_json=",\"agent_session\":{\"value\":\"$HERDR_AGENT_SESSION_ID\"}"
-        printf '{"result":{"agent":{"pane_id":"%s","agent_status":"%s","state_change_seq":%s%s}}}\n' "$id" "${HERDR_AGENT_STATUS:-idle}" "${seq:-1}" "$session_json"
+        printf '{"result":{"agent":{"pane_id":"%s","agent_status":"%s","state_change_seq":%s%s}}}\n' "$id" "$agent_status" "${seq:-1}" "$session_json"
         ;;
       *) exit 1 ;;
     esac
@@ -343,6 +351,50 @@ case "${1:-} ${2:-}" in
     if [ "${HERDR_AGENT_WAIT_FAIL:-0}" = "1" ]; then
       printf '%s\n' '{"error":{"code":"agent_not_found","message":"name lost"}}'
       exit 1
+    fi
+    if [ -n "${HERDR_AGENT_STATUS_FILE:-}" ]; then
+      untils=""
+      timeout_ms=""
+      i=3
+      while [ "$i" -le "$#" ]; do
+        eval "arg=\${$i}"
+        case "$arg" in
+          --until)
+            i=$((i + 1))
+            if [ "$i" -le "$#" ]; then eval "val=\${$i}"; untils="$untils $val"; fi
+            ;;
+          --timeout)
+            i=$((i + 1))
+            if [ "$i" -le "$#" ]; then eval "val=\${$i}"; timeout_ms="$val"; fi
+            ;;
+        esac
+        i=$((i + 1))
+      done
+      if [ -z "$untils" ]; then
+        printf '%s\n' '{"result":{}}'
+        exit 0
+      fi
+      case "$timeout_ms" in ''|*[!0-9]*) timeout_ms=0 ;; esac
+      if [ "$timeout_ms" -le 0 ]; then
+        printf '%s\n' '{"error":{"code":"timeout","message":"stub wait timeout"}}'
+        exit 1
+      fi
+      ticks=$(( (timeout_ms + 49) / 50 ))
+      while :; do
+        st="$(cat "$HERDR_AGENT_STATUS_FILE" 2>/dev/null || printf idle)"
+        for want in $untils; do
+          if [ "$st" = "$want" ]; then
+            printf '%s\n' '{"result":{}}'
+            exit 0
+          fi
+        done
+        if [ "$ticks" -le 0 ]; then
+          printf '%s\n' '{"error":{"code":"timeout","message":"stub wait timeout"}}'
+          exit 1
+        fi
+        ticks=$((ticks - 1))
+        sleep 0.05
+      done
     fi
     printf '%s\n' '{"result":{}}'
     ;;
@@ -810,6 +862,9 @@ EOF
 
 cat >"$BIN/setsid" <<'EOF'
 #!/usr/bin/env bash
+if [ -n "${BOSS_TEST_SETSID_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"$BOSS_TEST_SETSID_LOG"
+fi
 if [ "${BOSS_TEST_SETSID_BACKGROUND:-0}" = "1" ]; then
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -8977,6 +9032,193 @@ check_eq "review next round: sidecar session kept" "ses-rw-reuse" \
   "$(jq -r '.session_id' "$RW_SIDE_REUSE")"
 check_eq "review next round: old wake round kept" "1" \
   "$(jq -r '.wake_round' "$RW_SIDE_REUSE")"
+
+# A same-SHA next round must not take the previous round's verdict file on
+# the fast path; the waiter waits for activity and wakes with the new verdict.
+RW_BASE_STATE="$TMP/review-wake-base-state"; rw_make_state "$RW_BASE_STATE"
+RW_BASE_PROMPT="$TMP/rw-base-prompt.log"; : >"$RW_BASE_PROMPT"
+out="$(BOSS_CONFIG="$RW_CONF" HERDR_PROMPT_LOG="$RW_BASE_PROMPT" \
+  HERDR_TAB_CREATE_LOG="$TMP/rw-base-tab.log" HERDR_AGENT_START_LOG="$TMP/rw-base-start.log" \
+  HERDR_AGENT_SESSION_ID=ses-rw-base HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_BASE_STATE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "round baseline setup: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+RW_BASE_SIDE="$(printf '%s' "$out" | jq -r '.sidecar')"
+RW_BASE_SHA="$(git -C "$RW_PROJ" rev-parse HEAD)"
+RW_BASE_JSON="reviews/${RW_BASE_SHA}-independent.json"
+RW_BASE_MD="reviews/${RW_BASE_SHA}-independent.md"
+mkdir -p "$RW_PROJ/reviews"
+printf '{"verdict":"clean","findings":[],"reviewed_sha":"%s"}\n' "$RW_BASE_SHA" >"$RW_PROJ/$RW_BASE_JSON"
+printf '# old review round\n' >"$RW_PROJ/$RW_BASE_MD"
+RW_BASE_AGENTS="$(jq -nc --arg p "$RW_PROJ" '[
+  {name:"review-review-wake",pane_id:"pane-review-review-wake",tab_id:"tab-review-review-wake",
+   workspace_id:"ws-1",cwd:$p,agent_session:{value:"ses-rw-base"}},
+  {name:"boss-rw",pane_id:"p-boss-rw",workspace_id:"ws-1",cwd:$p}
+]')"
+RW_BASE_STATUS="$TMP/rw-base-status"; printf 'idle\n' >"$RW_BASE_STATUS"
+RW_BASE_WAKE="$TMP/rw-base-wake-prompt.log"; : >"$RW_BASE_WAKE"
+RW_BASE_EVENTS="$RW_BASE_STATE/cycles/$(run_lib sha1_hex "$RW_PROJ")-review-wake.events.jsonl"
+out="$(BOSS_TEST_SETSID_BACKGROUND=1 BOSS_CONFIG="$RW_CONF" \
+  HERDR_AGENTS_JSON="$RW_BASE_AGENTS" HERDR_PROMPT_LOG="$RW_BASE_WAKE" \
+  HERDR_AGENT_STATUS_FILE="$RW_BASE_STATUS" HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_BASE_STATE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "round baseline next: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "round baseline next: round" "2" "$(jq -r '.round' "$RW_BASE_SIDE")"
+check_eq "round baseline next: wake armed" "armed" "$(printf '%s' "$out" | jq -r '.wake')"
+check_eq "round baseline next: baseline recorded" "true" \
+  "$(jq -r '.review_baseline.exists' "$RW_BASE_SIDE")"
+sleep 0.2
+check_eq "round baseline next: no immediate stale wake" "0" \
+  "$(acp_count "$RW_BASE_EVENTS" wake)"
+printf 'working\n' >"$RW_BASE_STATUS"
+RW_BASE_GATE=0
+i=0
+while [ "$i" -lt 100 ]; do
+  if grep -qs "review gate: activity observed" "$RW_BASE_STATE"/logs/*.log 2>/dev/null; then
+    RW_BASE_GATE=1; break
+  fi
+  sleep 0.05
+  i=$((i + 1))
+done
+check_eq "round baseline next: waiter waited for activity" "1" "$RW_BASE_GATE"
+printf '{"verdict":"findings","findings":[{"severity":"P2","file":"x","line":2}],"reviewed_sha":"%s"}\n' \
+  "$RW_BASE_SHA" >"$RW_PROJ/$RW_BASE_JSON"
+printf '# new review round\n' >"$RW_PROJ/$RW_BASE_MD"
+printf 'idle\n' >"$RW_BASE_STATUS"
+acp_wait_event "$RW_BASE_EVENTS" wake 100 || true
+check_eq "round baseline next: one wake" "1" "$(acp_count "$RW_BASE_EVENTS" wake)"
+check_contains "round baseline next: new verdict" "Verdict: findings" "$(cat "$RW_BASE_WAKE")"
+check_not_contains "round baseline next: not old verdict" "Verdict: clean" "$(cat "$RW_BASE_WAKE")"
+check_eq "round baseline next: wake round" "2" "$(jq -r '.wake_round' "$RW_BASE_SIDE")"
+RW_BASE_PID="$(jq -r '.waiter_pid // empty' "$RW_BASE_SIDE")"
+if [ -n "$RW_BASE_PID" ]; then kill "$RW_BASE_PID" 2>/dev/null || true; fi
+
+# Concurrent starts for one working review round claim one waiter.
+RW_CONC_STATE="$TMP/review-wake-conc-state"; rw_make_state "$RW_CONC_STATE"
+RW_CONC_PROMPT="$TMP/rw-conc-prompt.log"; : >"$RW_CONC_PROMPT"
+out="$(BOSS_CONFIG="$RW_CONF" HERDR_PROMPT_LOG="$RW_CONC_PROMPT" \
+  HERDR_TAB_CREATE_LOG="$TMP/rw-conc-tab.log" HERDR_AGENT_START_LOG="$TMP/rw-conc-start.log" \
+  HERDR_AGENT_SESSION_ID=ses-rw-conc HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_CONC_STATE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "concurrent start setup: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+RW_CONC_SIDE="$(printf '%s' "$out" | jq -r '.sidecar')"
+RW_CONC_AGENTS="$(jq -nc --arg p "$RW_PROJ" '[
+  {name:"review-review-wake",pane_id:"pane-review-review-wake",tab_id:"tab-review-review-wake",
+   workspace_id:"ws-1",cwd:$p,agent_session:{value:"ses-rw-conc"}},
+  {name:"boss-rw",pane_id:"p-boss-rw",workspace_id:"ws-1",cwd:$p}
+]')"
+check_eq "concurrent start setup: no waiter pid" "null" "$(jq -r '.waiter_pid' "$RW_CONC_SIDE")"
+RW_CONC_PROMPTS_BEFORE="$(grep -c '^agent prompt ' "$RW_CONC_PROMPT" || true)"
+RW_CONC_SETLOG="$TMP/rw-conc-setsid.log"; : >"$RW_CONC_SETLOG"
+RW_CONC_LOCK="$RW_CONC_STATE/locks/$(run_lib sha1_hex "$RW_CONC_SIDE").lock"
+mkdir -p "$RW_CONC_LOCK"
+printf '%s\n' "$$" >"$RW_CONC_LOCK/pid"
+RW_CONC_OUT1="$TMP/rw-conc-out1"; RW_CONC_OUT2="$TMP/rw-conc-out2"
+BOSS_TEST_SETSID_BACKGROUND=1 BOSS_TEST_SETSID_LOG="$RW_CONC_SETLOG" \
+  BOSS_CONFIG="$RW_CONF" HERDR_AGENTS_JSON="$RW_CONC_AGENTS" \
+  HERDR_PROMPT_LOG="$RW_CONC_PROMPT" HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_CONC_STATE" review start review-wake --project "$RW_PROJ" --json \
+  >"$RW_CONC_OUT1" 2>"$RW_CONC_OUT1.err" &
+RW_CONC_P1=$!
+BOSS_TEST_SETSID_BACKGROUND=1 BOSS_TEST_SETSID_LOG="$RW_CONC_SETLOG" \
+  BOSS_CONFIG="$RW_CONF" HERDR_AGENTS_JSON="$RW_CONC_AGENTS" \
+  HERDR_PROMPT_LOG="$RW_CONC_PROMPT" HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_CONC_STATE" review start review-wake --project "$RW_PROJ" --json \
+  >"$RW_CONC_OUT2" 2>"$RW_CONC_OUT2.err" &
+RW_CONC_P2=$!
+sleep 0.3
+rm -rf "$RW_CONC_LOCK"
+wait "$RW_CONC_P1" || true
+wait "$RW_CONC_P2" || true
+check_eq "concurrent start: first status" "reused" "$(jq -r '.status // empty' "$RW_CONC_OUT1")"
+check_eq "concurrent start: second status" "reused" "$(jq -r '.status // empty' "$RW_CONC_OUT2")"
+check_eq "concurrent start: first wake armed" "armed" "$(jq -r '.wake // empty' "$RW_CONC_OUT1")"
+check_eq "concurrent start: second wake armed" "armed" "$(jq -r '.wake // empty' "$RW_CONC_OUT2")"
+check_eq "concurrent start: one waiter spawned" "1" \
+  "$(grep -c . "$RW_CONC_SETLOG" || true)"
+check_eq "concurrent start: no prompt sent" "$RW_CONC_PROMPTS_BEFORE" \
+  "$(grep -c '^agent prompt ' "$RW_CONC_PROMPT" || true)"
+RW_CONC_PID="$(jq -r '.waiter_pid // empty' "$RW_CONC_SIDE")"
+check_eq "concurrent start: waiter pid recorded" "1" \
+  "$([ -n "$RW_CONC_PID" ] && printf 1 || printf 0)"
+check_eq "concurrent start: waiter alive" "1" \
+  "$(kill -0 "$RW_CONC_PID" 2>/dev/null && printf 1 || printf 0)"
+check_eq "concurrent start: round kept" "1" "$(jq -r '.round' "$RW_CONC_SIDE")"
+if [ -n "$RW_CONC_PID" ]; then kill "$RW_CONC_PID" 2>/dev/null || true; fi
+
+# A slow waiter from an old round must not overwrite a newer round's waiter pid.
+RW_STALE_STATE="$TMP/review-wake-stale-state"; mkdir -p "$RW_STALE_STATE"
+RW_STALE_SIDE="$TMP/rw-stale-sidecar.json"
+jq '.round = 1 | .waiter_pid = null | .waiter_round = null
+    | .wake_round = null
+    | .waiter_claim_round = null | .waiter_claim_at = null | .waiter_claim_token = null' \
+  "$RW_CONC_SIDE" >"$RW_STALE_SIDE"
+RW_STALE_LOCK="$RW_STALE_STATE/locks/$(run_lib sha1_hex "$RW_STALE_SIDE").lock"
+mkdir -p "$RW_STALE_LOCK"
+printf '%s\n' "$$" >"$RW_STALE_LOCK/pid"
+RW_STALE_WAKE="$TMP/rw-stale-wake-prompt.log"; : >"$RW_STALE_WAKE"
+env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$RW_CONF" BOSS_STATE_DIR="$RW_STALE_STATE" \
+  HERDR_AGENT_STATUS=idle HERDR_LIVE_PANES=pane-review-review-wake \
+  HERDR_AGENTS_JSON="$RW_BASE_AGENTS" HERDR_PROMPT_LOG="$RW_STALE_WAKE" \
+  "$BIN/deadline" 10 bash "$ROOT/runtime/bin/boss-waiter" "$RW_STALE_SIDE" >/dev/null 2>&1 &
+RW_STALE_PID=$!
+RW_STALE_STARTED=0
+i=0
+while [ "$i" -lt 100 ]; do
+  if grep -qs "review waiter start:" "$RW_STALE_STATE"/logs/*.log 2>/dev/null; then
+    RW_STALE_STARTED=1; break
+  fi
+  sleep 0.05
+  i=$((i + 1))
+done
+check_eq "stale round waiter: started round 1" "1" "$RW_STALE_STARTED"
+jq '.round = 2 | .waiter_pid = 424242 | .waiter_round = 2' \
+  "$RW_STALE_SIDE" >"$RW_STALE_SIDE.tmp" && mv "$RW_STALE_SIDE.tmp" "$RW_STALE_SIDE"
+rm -rf "$RW_STALE_LOCK"
+wait "$RW_STALE_PID" || true
+check_eq "stale round waiter: newer waiter pid kept" "424242" \
+  "$(jq -r '.waiter_pid' "$RW_STALE_SIDE")"
+check_eq "stale round waiter: newer waiter round kept" "2" \
+  "$(jq -r '.waiter_round' "$RW_STALE_SIDE")"
+check_eq "stale round waiter: round 2 kept" "2" "$(jq -r '.round' "$RW_STALE_SIDE")"
+check_eq "stale round waiter: no wake reserved" "null" \
+  "$(jq -r '.wake_round // null' "$RW_STALE_SIDE")"
+RW_STALE_EVENTS="$RW_STALE_STATE/cycles/$(run_lib sha1_hex "$RW_PROJ")-review-wake.events.jsonl"
+check_eq "stale round waiter: no wake event" "0" "$(acp_count "$RW_STALE_EVENTS" wake)"
+check_eq "stale round waiter: no wake prompt" "" "$(cat "$RW_STALE_WAKE")"
+
+# Two concurrent waiters for one round reserve the single wake atomically.
+RW_ONE_STATE="$TMP/review-wake-one-state"; mkdir -p "$RW_ONE_STATE"
+RW_ONE_SIDE="$TMP/rw-one-sidecar.json"
+jq --arg rj "$RW_BASE_JSON" --arg rmd "$RW_BASE_MD" \
+  '.round = 3 | .waiter_pid = null | .waiter_round = null | .wake_round = null
+   | .waiter_claim_round = null | .waiter_claim_at = null | .waiter_claim_token = null
+   | .review_file = $rj | .review_md = $rmd
+   | .review_baseline = {exists: false, mtime_ns: null}' \
+  "$RW_CONC_SIDE" >"$RW_ONE_SIDE"
+RW_ONE_WAKE="$TMP/rw-one-wake-prompt.log"; : >"$RW_ONE_WAKE"
+RW_ONE_EVENTS="$RW_ONE_STATE/cycles/$(run_lib sha1_hex "$RW_PROJ")-review-wake.events.jsonl"
+env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$RW_CONF" BOSS_STATE_DIR="$RW_ONE_STATE" \
+  HERDR_AGENT_STATUS=idle HERDR_LIVE_PANES=pane-review-review-wake \
+  HERDR_AGENTS_JSON="$RW_BASE_AGENTS" HERDR_PROMPT_LOG="$RW_ONE_WAKE" \
+  HERDR_PROMPT_SLEEP=0.3 \
+  "$BIN/deadline" 5 bash "$ROOT/runtime/bin/boss-waiter" "$RW_ONE_SIDE" >/dev/null 2>&1 &
+RW_ONE_P1=$!
+env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$RW_CONF" BOSS_STATE_DIR="$RW_ONE_STATE" \
+  HERDR_AGENT_STATUS=idle HERDR_LIVE_PANES=pane-review-review-wake \
+  HERDR_AGENTS_JSON="$RW_BASE_AGENTS" HERDR_PROMPT_LOG="$RW_ONE_WAKE" \
+  HERDR_PROMPT_SLEEP=0.3 \
+  "$BIN/deadline" 5 bash "$ROOT/runtime/bin/boss-waiter" "$RW_ONE_SIDE" >/dev/null 2>&1 &
+RW_ONE_P2=$!
+wait "$RW_ONE_P1" || true
+wait "$RW_ONE_P2" || true
+check_eq "one wake: single wake event" "1" "$(acp_count "$RW_ONE_EVENTS" wake)"
+check_eq "one wake: single wake prompt" "1" \
+  "$(grep -c '^agent prompt ' "$RW_ONE_WAKE" || true)"
+check_eq "one wake: wake round recorded" "3" "$(jq -r '.wake_round' "$RW_ONE_SIDE")"
 
 # Vendor lookup stays strict: a missing vendor is unknown_vendor, and an
 # explicit vendor = "deepseek" against a DeepSeek apply is a same-vendor gap.

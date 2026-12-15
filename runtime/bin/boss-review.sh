@@ -270,24 +270,83 @@ EOF
 
 # ensure_review_waiter <review-sidecar> -- make sure one review waiter is alive
 # for this round; prints armed when a waiter lives, none when it could not be
-# armed. A live waiter is reused, never stacked.
+# armed. The waiter claim is serialized under the sidecar lock so overlapping
+# starts cannot stack two waiters for the same round.
 ensure_review_waiter() {
-  local f="$1" pid i=0
+  local f="$1" pid round wround claim_round claim_at claim_token token now lock tmp
+  local i=0 claimed=0 elapsed
+  round="$(jq -r '.round // 1' "$f" 2>/dev/null || printf 1)"
+  lock="$(state_lock "$f")"
+  if ! lock_acquire "$lock"; then
+    log "warning: review state lock busy; cannot claim the wake waiter"
+    printf 'none\n'
+    return 1
+  fi
   pid="$(jq -r '.waiter_pid // empty' "$f" 2>/dev/null || true)"
-  if waiter_alive "$pid"; then
+  wround="$(jq -r '.waiter_round // empty' "$f" 2>/dev/null || true)"
+  if waiter_alive "$pid" && { [ -z "$wround" ] || [ "$wround" = "$round" ]; }; then
+    lock_release "$lock"
     printf 'armed\n'
     return 0
   fi
-  detach_waiter "$f"
+  now="$(now_ms)"
+  claim_round="$(jq -r '.waiter_claim_round // empty' "$f" 2>/dev/null || true)"
+  claim_at="$(jq -r '.waiter_claim_at // empty' "$f" 2>/dev/null || true)"
+  case "$claim_at" in ''|*[!0-9]*) claim_at=0 ;; esac
+  elapsed=$(( now - claim_at ))
+  if [ "$claim_round" = "$round" ] && [ "$claim_at" -gt 0 ] \
+     && [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt 5000 ]; then
+    # Another start is arming this same round; wait for its waiter below.
+    lock_release "$lock"
+  else
+    token="$$-$now-$RANDOM"
+    tmp="$(mktemp)"
+    if jq --argjson round "$round" --argjson now "$now" --arg token "$token" \
+        '. + {waiter_claim_round: $round, waiter_claim_at: $now,
+               waiter_claim_token: $token, waiter_pid: null, waiter_round: null}' \
+        "$f" >"$tmp" 2>/dev/null; then
+      mv "$tmp" "$f"
+      claimed=1
+    else
+      rm -f "$tmp"
+    fi
+    lock_release "$lock"
+    if [ "$claimed" -ne 1 ]; then
+      printf 'none\n'
+      return 1
+    fi
+    detach_waiter "$f"
+  fi
   while [ "$i" -lt 10 ]; do
     pid="$(jq -r '.waiter_pid // empty' "$f" 2>/dev/null || true)"
-    if waiter_alive "$pid"; then
+    wround="$(jq -r '.waiter_round // empty' "$f" 2>/dev/null || true)"
+    if waiter_alive "$pid" && { [ -z "$wround" ] || [ "$wround" = "$round" ]; }; then
       printf 'armed\n'
       return 0
     fi
     sleep 0.05 2>/dev/null || sleep 1
     i=$((i + 1))
   done
+  if [ "$claimed" -eq 1 ] && [ -n "${token:-}" ]; then
+    # No waiter recorded a pid for our claim; release it so a later start can
+    # retry instead of waiting out the claim window.
+    if lock_acquire "$lock"; then
+      pid="$(jq -r '.waiter_pid // empty' "$f" 2>/dev/null || true)"
+      if ! waiter_alive "$pid"; then
+        tmp="$(mktemp)"
+        if jq --arg token "$token" \
+            'if (.waiter_claim_token // "") == $token then
+               .waiter_claim_round = null | .waiter_claim_at = null
+               | .waiter_claim_token = null
+             else . end' "$f" >"$tmp" 2>/dev/null; then
+          mv "$tmp" "$f"
+        else
+          rm -f "$tmp"
+        fi
+      fi
+      lock_release "$lock"
+    fi
+  fi
   printf 'none\n'
   return 1
 }
@@ -386,7 +445,7 @@ cmd_review_start() {
     tab_label="review-$(normalize_name "$change")"
   fi
 
-  local reviewed_sha review_json review_md
+  local reviewed_sha review_json review_md review_baseline=""
   reviewed_sha="$(git -C "$review_root" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$reviewed_sha" ] || reviewed_sha="unknown"
   if [ -n "$tag_norm" ]; then
@@ -501,17 +560,24 @@ cmd_review_start() {
         # A settled reviewer takes the next round: stop a leftover waiter from
         # the old round, prompt the same session for the new SHA and store the
         # new round with a fresh waiter slot.
-        local old_waiter new_round updated
+        local old_waiter new_round updated review_json_abs
         old_waiter="$(printf '%s' "$rs_json" | jq -r '.waiter_pid // empty')"
         if [ -n "$old_waiter" ]; then
           kill_waiter "$old_waiter" >/dev/null 2>&1 || true
         fi
+        review_json_abs="$review_json"
+        case "$review_json_abs" in
+          /*) ;;
+          *) review_json_abs="$review_root/$review_json_abs" ;;
+        esac
+        review_baseline="$(review_baseline_json "$review_json_abs")"
         send_prompt "$pane_id" "$prompt"
         new_round=$(( side_round + 1 ))
         [ "$new_round" -ge 1 ] || new_round=1
         updated="$(printf '%s' "$rs_json" | jq -c \
           --arg role "review" --arg root "$review_root" --argjson round "$new_round" \
           --arg sha "$reviewed_sha" --arg rj "$review_json" --arg rmd "$review_md" \
+          --argjson baseline "$review_baseline" \
           --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
           --argjson independent "$independent" --argjson gap "$gap" \
           --arg b "$dispatcher_boss" --arg bp "$dispatcher_pane" \
@@ -519,6 +585,7 @@ cmd_review_start() {
           --argjson cross "$dispatcher_cross" --argjson crossp "$dispatcher_cross_project" \
           '. + {role: $role, review_root: $root, round: $round,
                 reviewed_sha: $sha, review_file: $rj, review_md: $rmd,
+                review_baseline: $baseline,
                 review_vendor: (if $rv == "" then null else $rv end),
                 apply_vendor: (if $av == "" then null else $av end),
                 independent: $independent, gap: $gap,
@@ -527,7 +594,9 @@ cmd_review_start() {
                 boss_workspace: (if $bw == "" then null else $bw end),
                 boss_cwd: (if $bc == "" then null else $bc end),
                 boss_cross_workspace: $cross, boss_cross_project: $crossp,
-                waiter_pid: null}')"
+                waiter_pid: null, waiter_round: null,
+                waiter_claim_round: null, waiter_claim_at: null,
+                waiter_claim_token: null}')"
         review_state_write "$rs_sidecar" "$updated"
         status="reused"
       fi
@@ -592,6 +661,12 @@ cmd_review_start() {
 
     start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
     await_runner_ready "$agent_name" "$pane_id" "$review_runner"
+    local review_json_abs="$review_json"
+    case "$review_json_abs" in
+      /*) ;;
+      *) review_json_abs="$review_root/$review_json_abs" ;;
+    esac
+    review_baseline="$(review_baseline_json "$review_json_abs")"
     send_prompt "$agent_name" "$prompt"
     BOSS_FAILED_TAB=""
     status="started"
@@ -611,6 +686,7 @@ cmd_review_start() {
         --arg runner "$runner_out" --arg engine "$engine_out" \
         --arg tag "$tag" --arg profile "$selected_profile" \
         --arg label "$tab_label" --arg rj "$review_json" --arg rmd "$review_md" \
+        --argjson baseline "$review_baseline" \
         --arg rm "$requested_model" --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
         --arg am "$apply_model" --arg sha "$reviewed_sha" --arg sid "$started_session" \
         --arg root "$review_root" \
@@ -632,9 +708,12 @@ cmd_review_start() {
           apply_vendor: (if $av == "" then null else $av end),
           apply_model: (if $am == "" then null else $am end),
           review_file: $rj, review_md: $rmd,
+          review_baseline: $baseline,
           session_id: (if $sid == "" then null else $sid end),
           reviewed_sha: $sha, independent: $independent, gap: $gap,
-          round: 1, waiter_pid: null,
+          round: 1, waiter_pid: null, waiter_round: null,
+          waiter_claim_round: null, waiter_claim_at: null,
+          waiter_claim_token: null,
           boss: (if $b == "" then null else $b end),
           boss_pane: (if $bp == "" then null else $bp end),
           boss_workspace: (if $bw == "" then null else $bw end),

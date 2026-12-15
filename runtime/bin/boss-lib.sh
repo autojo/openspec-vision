@@ -997,6 +997,59 @@ review_state_remove() {
   done < <(review_state_files_for "$project" "$change")
 }
 
+# file_mtime_ns <path> -- modification time in integer nanoseconds, or empty
+# when the file does not exist or its mtime cannot be read. Keeps sub-second
+# precision where stat supports it so a same-SHA report rewrite is detectable.
+file_mtime_ns() {
+  local file="$1" out sec frac
+  [ -e "$file" ] || return 0
+  out="$(stat -c '%.9Y' "$file" 2>/dev/null || true)"
+  case "$out" in
+    *.*)
+      sec="${out%%.*}"
+      frac="${out#*.}"
+      case "$sec" in ''|*[!0-9]*) out="" ;; esac
+      if [ -n "$out" ]; then
+        frac="$(printf '%s' "$frac" | tr -cd '0-9' | cut -c1-9)"
+        while [ "${#frac}" -lt 9 ]; do frac="${frac}0"; done
+        printf '%s%s' "$sec" "$frac"
+        return 0
+      fi
+      ;;
+    *) out="" ;;
+  esac
+  out="$(stat -f '%m' "$file" 2>/dev/null || true)"
+  case "$out" in
+    ''|*[!0-9]*) out="" ;;
+  esac
+  if [ -n "$out" ]; then
+    printf '%s000000000' "$out"
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" <<'PY' 2>/dev/null || true
+import os, sys
+try:
+    print(os.stat(sys.argv[1]).st_mtime_ns)
+except OSError:
+    pass
+PY
+  fi
+}
+
+# review_baseline_json <path> -- round-start baseline of a review report path:
+# whether it existed and its modification time. The review waiter only takes
+# the fast path for a verdict file written after this baseline.
+review_baseline_json() {
+  local file="$1" exists=false mtime=""
+  if [ -e "$file" ]; then
+    exists=true
+    mtime="$(file_mtime_ns "$file")"
+  fi
+  jq -nc --argjson exists "$exists" --arg mtime "$mtime" \
+    '{exists: $exists, mtime_ns: (if $mtime == "" then null else $mtime end)}'
+}
+
 # review_state_write <file> <json> -- atomically persist the review tab state.
 review_state_write() {
   local file="$1" json="$2" tmp
