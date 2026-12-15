@@ -1,0 +1,41 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-model.sh",
+      "line": 269,
+      "title": "Start probe reports ok when the runner reaches blocked without a matched Claude dialog",
+      "description": "`model_check_start_json` calls `herdr agent wait \"$agent\" --until idle --until blocked --timeout ...` (boss-model.sh:269) and treats any zero exit that is not one of the two recognised pane strings as `status: \"ok\"` (boss-model.sh:273-291). `herdr agent wait --help` confirms `--until blocked` is a success match, so a blocked state whose pane lacks 'Bypass Permissions mode' or 'Do you trust the files in this folder?' (for example missing authentication, the other cause the new skill names, or any unknown dialog) exits 0 and is reported ready. The `agent_blocked` handling only runs in the `wait_rc != 0` branch (lines 278-287). Read the agent status after the wait (or wait only for idle and classify blocked separately) so blocked is never reported ok. The new tests use a stub wait that always succeeds and only exercise blocked via the known dialog text (tests/run.sh:9610-9623), so this path is untested."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-model.sh",
+      "line": 218,
+      "title": "Start probe runs Claude in a fresh throwaway cwd that can never satisfy the documented folder-trust remedy",
+      "description": "The probe creates a new `mktemp -d` directory on every run and passes it as `--cwd` to `herdr tab create` (boss-model.sh:218-230). Claude Code's interactive workspace trust dialog is keyed to the workspace path in `~/.claude.json` (`hasTrustDialogAccepted`), and the new remedy text tells the operator to trust the project or worktree root (boss-lib.sh:306-310, README.md:484-486). A fresh temp path is neither the project root nor a worktree root, and each run gets a new path, so trusting the project or worktree cannot make the probe pass: `--start` keeps reporting `blocked`/`trust_folder` even after applying the documented remedy. The tests only assert the cwd is temporary and removed (tests/run.sh:9602-9604) and the pane text is stubbed. Use the project or worktree root as the probe cwd (the probe sends no prompt), or otherwise separate the trust-root check from the throwaway probe; if the throwaway cwd stays, document that the trust remedy cannot clear the probe."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-model.sh",
+      "line": 243,
+      "title": "Start probe does not retry agent_pane_busy on its freshly created tab",
+      "description": "`start_herdr_agent` exists specifically to retry `herdr agent start` while a newly created shell pane reports `agent_pane_busy`, until `BOSS_AGENT_BUSY_RETRY_MS` (runtime/bin/boss-apply.sh:795-813). The new probe creates a brand-new tab and calls `herdr agent start` once (boss-model.sh:243-248), with no busy retry. A normal shell-startup race therefore becomes `status: fail` with the raw busy error instead of a real readiness result. Reuse the bounded busy-retry loop (without die_json) or call `start_herdr_agent`; add a busy-then-success stub test."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 295,
+      "title": "Doctor skips Claude runners that inherit the bypassPermissions default",
+      "description": "`runner_uses_claude_bypass` selects a runner only when `.permission_mode == \"bypassPermissions\"` or the literal string appears in `.args` (boss-doctor.sh:295-299). But the Claude tab adapter defaults an omitted `permission_mode` to `bypassPermissions` (runtime/bin/boss-lib.sh:1248-1249), and common configs (the README's `[runners.claude-opus]` example and `[runners.review-claude]` in the tests) omit the field. Those native Claude runners do use bypassPermissions for plan/review tabs and can hit the exact warning dialog this change diagnoses, yet `boss doctor` emits neither the bypass-settings warning nor the project/worktree trust warnings for them. The spec says every native Claude runner that uses bypassPermissions. Treat an absent permission_mode on a native claude runner as bypassPermissions (or inspect effective role-tab args), and add a doctor test for the omitted-field case."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 325,
+      "title": "herdr_error_extra loses the raw error for valid non-object JSON output",
+      "description": "`herdr_error_extra` first accepts any JSON with `jq -e .` (including arrays, strings, numbers and booleans), then indexes `.error`/`.code`; on scalar JSON jq exits 5 with no output. `die_json` sees an empty `extra` and silently omits `herdr_error`, so the error JSON loses the raw Herdr evidence required by the spec. For example `source runtime/bin/boss-lib.sh; herdr_error_extra '\"boom\"'` prints nothing and returns 5. Wrap the expression in an object-type guard so non-object JSON falls into `{herdr_error:{code:\"unknown\",message:tostring}}`, and test non-object output."
+    }
+  ],
+  "reviewed_sha": "0274c49dbad43420da2ecd3e57a85ce7e6318953"
+}
