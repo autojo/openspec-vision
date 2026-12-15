@@ -372,6 +372,30 @@ gap) or hand the decision to the operator. The runtime clears the flag when the
 agent enters a new working phase; `boss wait <change>` acknowledges it and
 clears the flag so the next settle wakes.
 
+### Start failures
+
+When a native start fails (`agent_not_ready` or a failed tab start), read the
+error's `pane_tail`, `dialog`/`remedy` and raw `herdr_error` first before
+retrying. Causes of `agent_not_ready` are: exhausted weekly quota, the Claude
+bypass-permissions warning, the Claude folder-trust dialog, and a missing
+binary or authentication. The runtime does not detect quota itself, so the
+quota message stays visible in the pane; do not retry the same quota or switch
+runners without an explicit operator decision.
+
+Known Claude start dialogs name the remedy and are never confirmed automatically:
+
+- `Bypass Permissions mode` -> set `skipDangerousModePermissionPrompt = true`
+  in `~/.claude/settings.json`.
+- `Do you trust the files in this folder?` -> trust the project or worktree
+  root by setting `projects.<path>.hasTrustDialogAccepted = true` (JSON:
+  `projects["<path>"].hasTrustDialogAccepted = true`) in `~/.claude.json`.
+
+`boss doctor` reports missing bypass or trust settings as read-only warnings
+for every native Claude runner that uses `bypassPermissions`, and
+`boss model check <runner> --start` starts a native runner in a throwaway tab,
+returns `ok`/`blocked`/`fail` with `pane_tail`, `dialog`, remedy and `argv`,
+sends no prompt and closes the tab.
+
 ### The mission loop
 
 1. **Reconcile before each dispatch.** After a change finished or was parked
@@ -1188,12 +1212,6 @@ or a tab. It is additive and no longer used by this skill for plan or review.
   selector, but the review vendor must differ from the apply vendor for an
   independent review. The root `opencode.jsonc` model does not retain a
   `#variant`, so pin it here or on the agent/session.
-
-Claude Opus runs on the Claude subscription. If its weekly quota is exhausted
-the tab start fails with `agent_not_ready` and the pane tail, or the quota
-message stays visible in the tab; the runtime does not detect quota itself and
-no plan or review turn runs. Switch `[roles.plan]` or `[roles.review]` to the
-GPT runner instead of retrying the same quota.
 
 ## Guardrails
 

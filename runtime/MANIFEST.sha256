@@ -1,14 +1,14 @@
 # SHA-256 of the vendored runtime, sorted by file name.
 # Regenerate with scripts/runtime-manifest.sh --write after an
 # intentional change to runtime/bin; CI verifies it.
-e504bdc8b71c84ad09baee267ab075ffa1275c0c127398f1fcbf0aecd409f9a9  runtime/bin/boss
+3f0cf7e1ca9aa6f72b3a85531615de18d72ef5435679aeeb9caffba1d0fdd85e  runtime/bin/boss
 a46d48c7cf45781c46ee313624b5972cc8848fea75555b2a2e2d6a0f76ebae4c  runtime/bin/boss-acp
-1802323628ae18a00379f47017ac77d331b3378808d5c35a3774774c9db3ee8f  runtime/bin/boss-apply.sh
-0c90595a9169ff93d6cdc927aa0d6cf319ef56f2b93b729fb50070e98d4acfec  runtime/bin/boss-doctor.sh
+ddd05d5cda9fb98b7a7cf109af82d8a8e5d7cb87b5b98a09ad6d4e910f141c4a  runtime/bin/boss-apply.sh
+a3b635e4b45e50b1ab8828133198f46f1014ecc5f89b8cc530a68036cb8ba916  runtime/bin/boss-doctor.sh
 b13c8c8263064a446f5148953de4e48c42a5f6b57c43c07f3946cbb3ad3f2989  runtime/bin/boss-jobs.sh
-dee2e98c2da8aaa8c4a032d30ffd83f0c8bacd383411b469e484e4854ea1e46e  runtime/bin/boss-lib.sh
+96730d94524d1fde850f6a044ead1eb5d6436e8504791343f84b48851db927de  runtime/bin/boss-lib.sh
 f5c64652660e892ad34c65bc9c01b37132e063042909cb6fd68d7fb908e1031a  runtime/bin/boss-mission.sh
-9890ea5dfdd78cbc04ced4e8a709e782258f6f4a0315d450bae5cdbc02432d65  runtime/bin/boss-model.sh
+f1e2772a232712731427f79af20d6e7afe7acb5028235eee3c14d4ef6107ea7e  runtime/bin/boss-model.sh
 b26057bd4d57b252991b25ec73f1703394f912226232634dd30d6e0519ff24dd  runtime/bin/boss-review.sh
 6cb36c86dfe2d8551f3d9711399a9bd1252df45d070ea16627e476ada6821fb9  runtime/bin/boss-run.sh
 03376dbaf6ec38ba309fb07e7b0712a24214e2ec79a0a6e1a00edbb824c3f390  runtime/bin/boss-status.sh

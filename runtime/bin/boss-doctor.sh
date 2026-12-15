@@ -286,6 +286,81 @@ doctor_check_acp_runners() {
   done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | to_entries[] | select((.value.start // "herdr") == "acp") | .key' 2>/dev/null || true)
 }
 
+# runner_uses_claude_bypass <runner-json> -- 0 when a native claude runner uses
+# bypassPermissions in its start args or its role-tab permission_mode.
+runner_uses_claude_bypass() {
+  local runner="$1"
+  [ "$(printf '%s' "$runner" | jq -r '.kind // empty' 2>/dev/null)" = "claude" ] || return 1
+  [ "$(runner_start_of "$runner")" != "acp" ] || return 1
+  printf '%s' "$runner" | jq -e '
+    ((.permission_mode // "") == "bypassPermissions")
+    or ((.args // []) | if type == "array" then
+          any(.[]; . == "bypassPermissions" or . == "--permission-mode=bypassPermissions")
+        else false end)' >/dev/null 2>&1
+}
+
+# doctor_check_claude_runners <project> <config-json> -- read-only warning for
+# every native claude runner with bypassPermissions: the bypass warning setting
+# in ~/.claude/settings.json and trust of the project and worktree roots in
+# ~/.claude.json. It never edits or creates either file.
+doctor_check_claude_runners() {
+  local project="$1" cfg="$2" name runner_json
+  local settings_file="$HOME/.claude/settings.json" claude_json="$HOME/.claude.json"
+  local project_canon hash wbase sf st_project wt wroot root entry
+  local seen_roots=" "
+  local -a roots=()
+  project_canon="$(canonical_path "$project")"
+  hash="$(sha1_hex "$project")"
+  wbase="$BOSS_WORKTREES_DIR/$hash"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    runner_json="$(printf '%s' "$cfg" | jq -c --arg n "$name" '.runners[$n] + {name: $n}')"
+    runner_uses_claude_bypass "$runner_json" || continue
+
+    if [ -f "$settings_file" ] \
+       && jq -e '.skipDangerousModePermissionPrompt == true' "$settings_file" >/dev/null 2>&1; then
+      doctor_add "claude_bypass_settings:$name" ok \
+        "skipDangerousModePermissionPrompt is true in ~/.claude/settings.json"
+    else
+      doctor_add "claude_bypass_settings:$name" warn \
+        "runner '$name' uses bypassPermissions; set skipDangerousModePermissionPrompt = true in ~/.claude/settings.json (boss doctor changed no file)"
+    fi
+
+    roots=()
+    seen_roots=" "
+    roots+=("$project_canon")
+    if [ -d "$BOSS_APPLIES_DIR" ]; then
+      for sf in "$BOSS_APPLIES_DIR"/*.json; do
+        [ -f "$sf" ] || continue
+        st_project="$(jq -r '.project // empty' "$sf" 2>/dev/null || true)"
+        [ -n "$st_project" ] || continue
+        [ "$(canonical_path "$st_project")" = "$project_canon" ] || continue
+        wt="$(jq -r '.worktree // empty' "$sf" 2>/dev/null || true)"
+        [ -n "$wt" ] && [ "$wt" != "null" ] && roots+=("$(canonical_path "$wt")")
+      done
+    fi
+    if [ -d "$wbase" ]; then
+      for wroot in "$wbase"/*; do
+        [ -d "$wroot" ] || continue
+        roots+=("$(canonical_path "$wroot")")
+      done
+    fi
+    for root in "${roots[@]}"; do
+      [ -n "$root" ] || continue
+      case "$seen_roots" in *" $root "*) continue ;; esac
+      seen_roots="$seen_roots$root "
+      if [ -f "$claude_json" ] \
+         && jq -e --arg p "$root" '.projects[$p].hasTrustDialogAccepted == true' "$claude_json" >/dev/null 2>&1; then
+        doctor_add "claude_trust:$name:$root" ok \
+          "projects[\"$root\"].hasTrustDialogAccepted is true in ~/.claude.json"
+      else
+        doctor_add "claude_trust:$name:$root" warn \
+          "runner '$name' uses bypassPermissions; trust root '$root' in ~/.claude.json by setting projects[\"$root\"].hasTrustDialogAccepted = true (boss doctor changed no file)"
+      fi
+    done
+  done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys[]' 2>/dev/null || true)
+}
+
 # doctor_check_model_runners <project> <config-json> -- the model-selection
 # preflight: unpinned runners and the open mission changes that use them, a
 # missing catalog entry or limit, an invalid or missing trial, a provider that
@@ -800,6 +875,10 @@ cmd_doctor() {
   # ACP runners are validated only when configured. The probe starts the real
   # command for the handshake; a bad model/mode names the offered values.
   doctor_check_acp_runners "$project" "$cfg"
+
+  # Native Claude bypass runners: read-only warnings for the bypass warning
+  # setting and the project/worktree trust entries.
+  doctor_check_claude_runners "$project" "$cfg"
 
   # Model selection: pinning, catalog, limits, providers, trials, helpers.
   doctor_check_model_runners "$project" "$cfg"

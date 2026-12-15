@@ -3,11 +3,13 @@
 # Contains only function definitions; nothing runs when this file is sourced.
 #
 #   boss model list  [--project <name|path>] [--json]
-#   boss model check <runner> [--project <name|path>] [--json]
+#   boss model check <runner> [--project <name|path>] [--start] [--json]
 #   boss model trial <runner> [--project <name|path>] [--confirm-spend <amount>] [--json]
 #
-# 'list' and 'check' never send a prompt. 'trial' sends one fixed prompt in an
-# empty temporary directory and only with an explicit spending confirmation.
+# 'list' and 'check' never send a prompt. 'check --start' starts a native runner
+# in a throwaway Herdr tab with a throwaway cwd, reads the pane, and closes the
+# tab; it sends no prompt. 'trial' sends one fixed prompt in an empty temporary
+# directory and only with an explicit spending confirmation.
 
 # model_list_json <project> <config-json> -- one row per configured runner.
 model_list_json() {
@@ -158,24 +160,189 @@ model_check_json() {
   printf '%s' "$out" | jq -c --arg runner "$name" '{runner: $runner} + .'
 }
 
-# cmd_model_check <runner> [--project] [--json]
+# model_check_start_json <project> <runner-json> [<workspace-id>] -- create a
+# throwaway tab with a temporary cwd in the current workspace, start a native
+# runner, wait briefly for ready or blocked, read the pane, close the tab, and
+# return JSON {status: ok|blocked|fail, dialog, remedy, pane_tail, argv, ...}.
+# It sends no prompt.
+model_check_start_json() {
+  local project="$1" runner="$2" workspace="${3:-}"
+  local name kind model effort pinned=false status="fail" message=""
+  local dialog="" remedy="" pane_tail="" tab_id="" pane_id="" tmpdir=""
+  local args_json="[]" extra="{}"
+  local -a argv=()
+  local a
+  name="$(printf '%s' "$runner" | jq -r '.name // "?"')"
+  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
+  model_runner_pinned "$runner" && pinned=true
+  while IFS= read -r a; do
+    [ -n "$a" ] && argv+=("$a")
+  done < <(runner_args_of "$runner" 0)
+  # Claude role tabs pass permission_mode and settings explicitly; include
+  # them in the probe when the runner's native args did not already carry them.
+  if [ "$kind" = "claude" ]; then
+    local has_mode=0 has_settings=0 mode settings i
+    i=0
+    while [ "$i" -lt "${#argv[@]}" ]; do
+      case "${argv[$i]}" in
+        --permission-mode|--permission-mode=*) has_mode=1 ;;
+        --settings|--settings=*) has_settings=1 ;;
+      esac
+      i=$((i + 1))
+    done
+    if [ "$has_mode" -eq 0 ]; then
+      mode="$(printf '%s' "$runner" | jq -r '.permission_mode // "bypassPermissions"')"
+      argv+=("--permission-mode" "$mode")
+    fi
+    settings="$(printf '%s' "$runner" | jq -r '.settings // empty')"
+    if [ "$has_settings" -eq 0 ] && [ -n "$settings" ]; then
+      argv+=("--settings" "$settings")
+    fi
+    # The deny block goes last because '--disallowedTools' consumes all
+    # following values until the next option; nothing may follow it.
+    while IFS= read -r a; do
+      [ -n "$a" ] && argv+=("$a")
+    done < <(policy_claude_args "$runner")
+  fi
+  if [ "${#argv[@]}" -gt 0 ]; then
+    args_json="$(printf '%s\n' "${argv[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+  fi
+
+  if [ -z "$kind" ] || ! command -v "$kind" >/dev/null 2>&1; then
+    message="the native command is not on PATH"
+  elif [ -z "$workspace" ]; then
+    message="HERDR_WORKSPACE_ID is not set; the start probe needs a Herdr workspace"
+  else
+    tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/boss-model-check.XXXXXX" 2>/dev/null || true)"
+    if [ -z "$tmpdir" ]; then
+      message="cannot create a temporary directory for the start probe"
+    else
+      local -a env_args=()
+      local env_entry
+      while IFS= read -r env_entry; do [ -n "$env_entry" ] && env_args+=(--env "$env_entry"); done < <(runner_env_of "$runner")
+      local created=""
+      if [ "${#env_args[@]}" -gt 0 ]; then
+        created="$(herdr tab create --workspace "$workspace" --cwd "$tmpdir" --label "model-check-$name" --no-focus "${env_args[@]}" 2>/dev/null || true)"
+      else
+        created="$(herdr tab create --workspace "$workspace" --cwd "$tmpdir" --label "model-check-$name" --no-focus 2>/dev/null || true)"
+      fi
+      pane_id="$(printf '%s' "$created" | jq -r '.result.root_pane.pane_id // empty' 2>/dev/null || true)"
+      tab_id="$(printf '%s' "$created" | jq -r '.result.tab.tab_id // .result.root_pane.tab_id // empty' 2>/dev/null || true)"
+      if [ -z "$pane_id" ] || [ -z "$tab_id" ]; then
+        message="herdr tab create failed for the start probe"
+      else
+        local slug agent start_out start_rc wait_out wait_rc raw_pane dialog_json code
+        slug="$(normalize_name "$name")"
+        [ -n "$slug" ] || slug="runner"
+        agent="model-check-$slug"
+        if [ "${#agent}" -gt 32 ]; then
+          agent="model-check-$(printf '%s' "$slug" | cut -c1-13)-$(sha1_hex "$slug" | cut -c1-6)"
+        fi
+        if [ "${#argv[@]}" -gt 0 ]; then
+          start_out="$(herdr agent start "$agent" --kind "$kind" --pane "$pane_id" --timeout "$BOSS_MODEL_CHECK_TIMEOUT_MS" -- "${argv[@]}" 2>&1)"
+        else
+          start_out="$(herdr agent start "$agent" --kind "$kind" --pane "$pane_id" --timeout "$BOSS_MODEL_CHECK_TIMEOUT_MS" 2>&1)"
+        fi
+        start_rc=$?
+        if [ "$start_rc" -ne 0 ]; then
+          raw_pane="$(herdr pane read "$pane_id" --source visible --lines 30 2>/dev/null || true)"
+          pane_tail="$(printf '%s' "$raw_pane" | grep -v '^[[:space:]]*$' | tail -n 30 || true)"
+          extra="$(herdr_error_extra "$start_out")"
+          code="$(printf '%s' "$start_out" | jq -r '.error.code // empty' 2>/dev/null || true)"
+          if dialog_json="$(claude_start_dialog_json "$raw_pane")"; then
+            status="blocked"
+            dialog="$(printf '%s' "$dialog_json" | jq -r '.dialog // empty')"
+            remedy="$(printf '%s' "$dialog_json" | jq -r '.remedy // empty')"
+            message="the native runner is blocked by a start dialog"
+          elif [ "$code" = "agent_blocked" ]; then
+            status="blocked"
+            message="the native runner reported agent_blocked"
+          else
+            local err_text
+            err_text="$(printf '%s' "$start_out" | jq -r '.error.message // .error.code // empty' 2>/dev/null || true)"
+            [ -n "$err_text" ] || err_text="$(printf '%s' "$start_out" | sed -n '1p')"
+            message="the native runner failed to start: ${err_text:-herdr agent start failed}"
+          fi
+        else
+          wait_out="$(herdr agent wait "$agent" --until idle --until blocked --timeout "$BOSS_MODEL_CHECK_TIMEOUT_MS" 2>&1)"
+          wait_rc=$?
+          raw_pane="$(herdr pane read "$pane_id" --source visible --lines 30 2>/dev/null || true)"
+          pane_tail="$(printf '%s' "$raw_pane" | grep -v '^[[:space:]]*$' | tail -n 30 || true)"
+          if dialog_json="$(claude_start_dialog_json "$raw_pane")"; then
+            status="blocked"
+            dialog="$(printf '%s' "$dialog_json" | jq -r '.dialog // empty')"
+            remedy="$(printf '%s' "$dialog_json" | jq -r '.remedy // empty')"
+            message="the native runner is blocked by a start dialog"
+          elif [ "$wait_rc" -ne 0 ]; then
+            code="$(printf '%s' "$wait_out" | jq -r '.error.code // empty' 2>/dev/null || true)"
+            extra="$(herdr_error_extra "$wait_out")"
+            if [ "$code" = "agent_blocked" ]; then
+              status="blocked"
+              message="the native runner reported agent_blocked"
+            else
+              status="fail"
+              message="the native runner did not become ready (${code:-timeout})"
+            fi
+          else
+            status="ok"
+            message="the native runner started ready; the probe sent no prompt"
+          fi
+        fi
+      fi
+    fi
+  fi
+
+  if [ -n "$tab_id" ]; then
+    herdr tab close "$tab_id" >/dev/null 2>&1 || true
+  fi
+  [ -n "$tmpdir" ] && rm -rf "$tmpdir" 2>/dev/null || true
+
+  jq -nc --arg runner "$name" --arg kind "$kind" --arg status "$status" \
+    --arg message "$message" --arg dialog "$dialog" --arg remedy "$remedy" \
+    --arg tail "$pane_tail" --argjson argv "$args_json" \
+    --arg model "$model" --arg effort "$effort" --argjson pinned "$pinned" \
+    --argjson extra "$extra" \
+    '{runner: $runner, transport: "herdr", kind: (if $kind == "" then null else $kind end),
+      status: $status,
+      pinned: $pinned, model: (if $model == "" then null else $model end),
+      effort: (if $effort == "" then null else $effort end),
+      dialog: (if $dialog == "" then null else $dialog end),
+      remedy: (if $remedy == "" then null else $remedy end),
+      pane_tail: $tail, argv: $argv,
+      message: (if $message == "" then null else $message end)} + $extra'
+}
+
+# cmd_model_check <runner> [--project] [--start] [--json]
 cmd_model_check() {
-  local runner_name="" project_name="" json_only=0 arg runner project out status
+  local runner_name="" project_name="" json_only=0 start_probe=0 arg runner project out status
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
+      --start) start_probe=1 ;;
       --json) json_only=1 ;;
       -h|--help) usage ;;
       --*) usage_error "unknown option: $arg" ;;
       *) if [ -z "$runner_name" ]; then runner_name="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
-  [ -n "$runner_name" ] || usage_error "usage: boss model check <runner> [--project <name|path>] [--json]"
+  [ -n "$runner_name" ] || usage_error "usage: boss model check <runner> [--project <name|path>] [--start] [--json]"
   ensure_config
   runner="$(resolve_runner "$runner_name")" || exit 1
   project="$(resolve_project "$project_name")" || exit 1
-  out="$(model_check_json "$project" "$runner")"
+  if [ "$start_probe" -eq 1 ]; then
+    if [ "$(runner_start_of "$runner")" = "acp" ]; then
+      out="$(jq -nc --arg runner "$(printf '%s' "$runner" | jq -r '.name // "?"')" \
+        '{runner: $runner, transport: "acp", status: "fail",
+          message: "--start probes Herdr-native runners only; the ACP check uses the handshake"}')"
+    else
+      out="$(model_check_start_json "$project" "$runner" "${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}")"
+    fi
+  else
+    out="$(model_check_json "$project" "$runner")"
+  fi
   status="$(printf '%s' "$out" | jq -r '.status')"
   if [ "$json_only" -eq 1 ]; then
     printf '%s\n' "$out"

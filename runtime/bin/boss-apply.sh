@@ -583,7 +583,8 @@ await_runner_ready() {
   local agent="$1" pane="$2" runner="$3" out rc code
   if ! out="$(herdr agent wait "$agent" --until idle --timeout "$BOSS_AGENT_TUI_TIMEOUT_MS" 2>&1)"; then
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
-    die_json "agent_not_ready" "agent '$agent' not ready before prompting ($code; pane $pane)"
+    die_json "agent_not_ready" "agent '$agent' not ready before prompting ($code; pane $pane)" \
+      "$(herdr_error_extra "$out")"
   fi
 
   local ready regex timeout
@@ -599,7 +600,8 @@ await_runner_ready() {
     rc=$?
     if [ "$rc" -ne 0 ]; then
       code="$(printf '%s' "$out" | jq -r '.error.code // "timeout"' 2>/dev/null || true)"
-      die_json "agent_not_ready" "runner ready marker '$ready' not seen within ${timeout}ms ($code; pane $pane)"
+      die_json "agent_not_ready" "runner ready marker '$ready' not seen within ${timeout}ms ($code; pane $pane)" \
+        "$(herdr_error_extra "$out")"
     fi
   fi
 
@@ -613,6 +615,12 @@ await_runner_ready() {
       for _ in 1 2 3; do
         visible="$(herdr pane read "$pane" --source visible --lines 30 2>/dev/null || true)"
         printf '%s' "$visible" | grep -qF -- "$match" || break
+        # Known Claude start dialogs are reported with their remedy and are
+        # never confirmed with keys, even if a generic dialog_match matches.
+        if claude_start_dialog_json "$visible" >/dev/null 2>&1; then
+          log "known Claude start dialog visible; not sending keys for '$match'"
+          die_json "agent_not_ready" "agent '$agent' is blocked by a known Claude start dialog; apply the pane remedy before retrying (pane $pane)"
+        fi
         herdr agent send-keys "$agent" "${keys[@]}" >/dev/null 2>&1 || true
         log "answered a runner dialog matching '$match'"
         sleep 1
@@ -808,7 +816,8 @@ start_herdr_agent() {
     if [ -n "$code" ] && [ "$code" != "agent_pane_busy" ]; then
       msg="agent '$agent_name' failed to start: $code"
     fi
-    die_json "agent_not_ready" "$msg (pane $pane_id, tab ${BOSS_FAILED_TAB:-} closed)"
+    die_json "agent_not_ready" "$msg (pane $pane_id, tab ${BOSS_FAILED_TAB:-} closed)" \
+      "$(herdr_error_extra "$out")"
   fi
   return 0
 }

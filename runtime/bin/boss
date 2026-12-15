@@ -49,7 +49,7 @@ Usage:
   boss review <change> [--project <name|path>] [--json]
   boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--json]
   boss model list [--project <name|path>] [--json]
-  boss model check <runner> [--project <name|path>] [--json]
+  boss model check <runner> [--project <name|path>] [--start] [--json]
   boss model trial <runner> [--project <name|path>] [--confirm-spend <amount>] [--json]
   boss wait <change> [--project <name|path>]
   boss wait --all [--project <name|path> | --all-projects]

@@ -473,11 +473,17 @@ never blocks a dispatch and `max_parallel = 4` still works.
 
 A Claude Code runner can host either tab: set `kind = "claude"` with `model`,
 `effort` and an optional `permission_mode`/`settings`. Claude Opus runs on the
-Claude subscription. If its weekly quota is exhausted the tab
-start fails with `agent_not_ready` and the pane tail, or the quota message stays
-visible in the tab; the runtime does not detect quota itself and no plan or
-review turn runs. Switch `[roles.plan]` or `[roles.review]` to the GPT runner
-instead of retrying the same quota.
+Claude subscription. A failed native start (`agent_not_ready`) returns the
+`pane_tail`, the raw Herdr `herdr_error`, and for a known Claude dialog the
+`dialog` and `remedy`; read the pane before retrying. Causes are exhausted
+weekly quota, the bypass-permissions warning, the folder-trust dialog, and a
+missing binary or authentication. The runtime does not detect quota itself and
+no plan or review turn runs. Known dialogs are never confirmed automatically:
+- `Bypass Permissions mode` -> set `skipDangerousModePermissionPrompt = true`
+  in `~/.claude/settings.json`.
+- `Do you trust the files in this folder?` -> trust the project or worktree
+  root by setting `projects["<path>"].hasTrustDialogAccepted = true` in
+  `~/.claude.json`.
 
 The tab adapters read the runner fields directly: an OpenCode tab uses
 `variant` (or a `model#variant` value) and `agent`, and a Claude tab uses
@@ -708,14 +714,19 @@ agent configuration sets for a runner.
 
 ```bash
 boss model list  [--project <name|path>] [--json]   # runners, models, billing, limits, trial state
-boss model check <runner> [--project <p>] [--json]  # handshake only; sends no prompt
+boss model check <runner> [--project <p>] [--start] [--json]  # handshake only; --start probes a native tab; sends no prompt
 boss model trial <runner> [--project <p>] --confirm-spend 0.10
 ```
 
 `list` and `check` are read-only. `check` probes the same configuration a
-dispatch uses and names the offered models, efforts and modes. A trial runs one
-fixed prompt in an empty temporary directory with its own limit, sends no
-project path or content, and writes a record under `$BOSS_STATE_DIR/models/`.
+dispatch uses and names the offered models, efforts and modes. For a native
+runner, `check` only verifies the command is on `PATH`; `check <runner>
+--start` creates a throwaway tab with a temporary cwd in the current workspace,
+starts the runner, waits briefly for ready or blocked, reads the pane, closes
+the tab and returns `status: ok|blocked|fail`, `dialog`, `remedy`,
+`pane_tail` and `argv`. It sends no prompt, so it causes no model spend. A trial
+runs one fixed prompt in an empty temporary directory with its own limit, sends
+no project path or content, and writes a record under `$BOSS_STATE_DIR/models/`.
 It needs `--confirm-spend <amount>` or a Spending / API cost amount in a mission
 charter. Doctor, status and dispatch never start a trial themselves.
 
@@ -1482,6 +1493,23 @@ the finished apply and for a later audit. Rotation keeps one previous file
 is an operator decision; no retention policy is implemented.
 
 ### Doctor and the effective policy
+
+`boss doctor` also checks every native Claude runner that uses
+`bypassPermissions` (in its `permission_mode` or `args`). It reads
+`~/.claude/settings.json` and `~/.claude.json` with `jq` and reports missing
+entries as warnings, never failures, without editing or creating either file:
+- set `skipDangerousModePermissionPrompt = true` in `~/.claude/settings.json`
+  to skip the bypass-permissions warning;
+- trust the project root and each worktree root with
+  `projects["<path>"].hasTrustDialogAccepted = true` in `~/.claude.json` to
+  skip the folder-trust dialog.
+
+The Claude start dialogs are never confirmed automatically. The runtime
+recognises `Bypass Permissions mode` and `Do you trust the files in this
+folder?` in the pane, returns the remedy with the failure, and closes the tab
+after reading the pane. `boss model check <runner> --start` exercises the same
+start in a throwaway tab and returns `ok`, `blocked` (with the `pane_tail` and
+remedy) or `fail` with `argv`; it sends no prompt.
 
 `boss doctor` validates every configured ACP runner: the command is on `PATH`,
 `isolate` is `false`, the handshake succeeds (`initialize` + `session/new`), and

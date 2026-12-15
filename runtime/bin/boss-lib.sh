@@ -40,6 +40,9 @@ BOSS_AGENT_START_TIMEOUT_MS="${BOSS_AGENT_START_TIMEOUT_MS:-120000}"
 BOSS_AGENT_BUSY_RETRY_MS="${BOSS_AGENT_BUSY_RETRY_MS:-30000}"
 BOSS_AGENT_TUI_TIMEOUT_MS="${BOSS_AGENT_TUI_TIMEOUT_MS:-60000}"
 BOSS_AGENT_PROMPT_TIMEOUT_MS="${BOSS_AGENT_PROMPT_TIMEOUT_MS:-90000}"
+# Short bounded probe for 'boss model check <runner> --start': the throwaway
+# tab only needs long enough to show ready or a start dialog.
+BOSS_MODEL_CHECK_TIMEOUT_MS="${BOSS_MODEL_CHECK_TIMEOUT_MS:-15000}"
 # Backoff between prompt retries, capped at 15 s. A test sets it to 0 so a
 # rejected prompt can be retried without waiting.
 BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-2}"
@@ -287,14 +290,78 @@ log() {
   fi
 }
 
+# claude_start_dialog_json <pane-text> -- recognise a known Claude start dialog
+# in visible pane text and print compact JSON {dialog, remedy}. Returns 1 for
+# an unknown pane. The runtime reports the remedy and never sends keys for
+# these two dialogs.
+claude_start_dialog_json() {
+  local text="${1:-}"
+  case "$text" in
+    *"Bypass Permissions mode"*)
+      jq -nc --arg dialog "bypass_permissions" \
+        --arg remedy "Set skipDangerousModePermissionPrompt = true in ~/.claude/settings.json; the bypass-permissions warning blocks the start and boss never confirms it automatically" \
+        '{dialog: $dialog, remedy: $remedy}'
+      return 0
+      ;;
+    *"Do you trust the files in this folder?"*)
+      jq -nc --arg dialog "trust_folder" \
+        --arg remedy 'Trust the project or worktree root in ~/.claude.json by setting projects["<path>"].hasTrustDialogAccepted = true; boss never confirms the dialog automatically' \
+        '{dialog: $dialog, remedy: $remedy}'
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# herdr_error_extra <raw-output> -- compact error-extra JSON carrying the raw
+# Herdr error code/message, so a failed native start or readiness wait keeps
+# the original evidence alongside pane_tail and any dialog remedy.
+herdr_error_extra() {
+  local out="${1:-}"
+  if [ -z "$out" ]; then
+    printf '%s' '{"herdr_error":{"code":"unknown","message":"herdr returned no error output"}}'
+    return 0
+  fi
+  if printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -c '
+      if (.error | type) == "object" then
+        {herdr_error: {code: (.error.code // "unknown"), message: (.error.message // (.error | tostring))}}
+      elif (.error | type) == "string" then
+        {herdr_error: {code: .error, message: (.message // .error)}}
+      elif (.code | type) == "string" then
+        {herdr_error: {code: .code, message: (.message // (. | tostring))}}
+      else
+        {herdr_error: {code: "unknown", message: tostring}}
+      end'
+  else
+    jq -nc --arg raw "$out" '{herdr_error: {code: "unknown", message: $raw}}'
+  fi
+}
+
 # die_json <code> <message> -- error JSON on stderr, exit 1.
 # When BOSS_FAILED_TAB/BOSS_FAILED_PANE are set (dispatch after tab create),
-# the tab is closed again and the pane's last visible lines are attached as
-# pane_tail, unless BOSS_KEEP_FAILED_TAB=1. The keep flag also suppresses the
-# worktree rollback, supervisor stop and state deletion for an ambiguous
-# prompt delivery, so a possibly live apply survives.
+# the pane is read before any cleanup can close its tab, the pane's last
+# visible lines are attached as pane_tail (even when empty), and the tab is
+# closed again unless BOSS_KEEP_FAILED_TAB=1. A known Claude start dialog in
+# the pane adds dialog and remedy fields and appends the remedy to message.
+# The keep flag also suppresses the worktree rollback, supervisor stop and
+# state deletion for an ambiguous prompt delivery, so a possibly live apply
+# survives.
 die_json() {
   local code="$1" msg="$2" extra="${3:-}" tail_json="null" keep_failed="${BOSS_KEEP_FAILED_TAB:-0}"
+  local pane_text="" pane_tail="" dialog_json="" remedy_text=""
+  # Read pane evidence before cleanup can close the tab or remove the worktree.
+  if [ -n "${BOSS_FAILED_TAB:-}" ] || [ -n "${BOSS_FAILED_PANE:-}" ]; then
+    pane_text="$(herdr pane read "${BOSS_FAILED_PANE:-}" --source visible --lines 15 2>/dev/null || true)"
+    pane_tail="$(printf '%s' "$pane_text" | grep -v '^[[:space:]]*$' | tail -n 15 || true)"
+    tail_json="$(printf '%s' "$pane_tail" | jq -Rs . 2>/dev/null || printf 'null')"
+    if dialog_json="$(claude_start_dialog_json "$pane_text")"; then
+      remedy_text="$(printf '%s' "$dialog_json" | jq -r '.remedy // empty')"
+      [ -z "$remedy_text" ] || msg="$msg; $remedy_text"
+    else
+      dialog_json=""
+    fi
+  fi
   # An ambiguous prompt delivery is not a failed launch: the agent may already
   # be working. Keep the tab, worktree, branch, supervisor and state for the
   # operator instead of rolling any of them back.
@@ -340,10 +407,6 @@ die_json() {
     BOSS_DISPATCH_LOCK=""
   fi
   if [ -n "${BOSS_FAILED_TAB:-}" ]; then
-    local tail
-    tail="$(herdr pane read "${BOSS_FAILED_PANE:-}" --source visible --lines 15 2>/dev/null \
-      | grep -v '^[[:space:]]*$' | tail -n 15 || true)"
-    tail_json="$(printf '%s' "$tail" | jq -Rs . 2>/dev/null || printf 'null')"
     if [ "$keep_failed" != "1" ]; then
       herdr tab close "$BOSS_FAILED_TAB" >/dev/null 2>&1 || true
       log "closed tab $BOSS_FAILED_TAB after failed dispatch ($code)"
@@ -354,6 +417,13 @@ die_json() {
     if ! printf '%s' "$extra" | jq -e . >/dev/null 2>&1; then
       log "warning: dropping malformed error extra for $code"
       extra=""
+    fi
+  fi
+  if [ -n "$dialog_json" ]; then
+    if [ -n "$extra" ]; then
+      extra="$(printf '%s' "$extra" | jq -c --argjson d "$dialog_json" '. + $d')"
+    else
+      extra="$dialog_json"
     fi
   fi
   if [ -n "$extra" ]; then

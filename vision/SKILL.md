@@ -701,6 +701,30 @@ gap) or hand the decision to the operator. The runtime clears the flag when the
 agent enters a new working phase; `boss wait <change>` acknowledges it and
 clears the flag so the next settle wakes.
 
+### Start failures
+
+When a native start fails (`agent_not_ready` or a failed tab start), read the
+error's `pane_tail`, `dialog`/`remedy` and raw `herdr_error` first before
+retrying. Causes of `agent_not_ready` are: exhausted weekly quota, the Claude
+bypass-permissions warning, the Claude folder-trust dialog, and a missing
+binary or authentication. The runtime does not detect quota itself, so the
+quota message stays visible in the pane; do not retry the same quota or switch
+runners without an explicit operator decision.
+
+Known Claude start dialogs name the remedy and are never confirmed automatically:
+
+- `Bypass Permissions mode` -> set `skipDangerousModePermissionPrompt = true`
+  in `~/.claude/settings.json`.
+- `Do you trust the files in this folder?` -> trust the project or worktree
+  root by setting `projects.<path>.hasTrustDialogAccepted = true` (JSON:
+  `projects["<path>"].hasTrustDialogAccepted = true`) in `~/.claude.json`.
+
+`boss doctor` reports missing bypass or trust settings as read-only warnings
+for every native Claude runner that uses `bypassPermissions`, and
+`boss model check <runner> --start` starts a native runner in a throwaway tab,
+returns `ok`/`blocked`/`fail` with `pane_tail`, `dialog`, remedy and `argv`,
+sends no prompt and closes the tab.
+
 ### The mission loop
 
 1. **Reconcile before each dispatch.** After a change finished or was parked

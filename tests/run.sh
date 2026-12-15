@@ -245,6 +245,10 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$*" >>"$HERDR_AGENT_START_LOG"
     fi
     [ -n "${HERDR_EVENT_LOG:-}" ] && printf 'start\n' >>"$HERDR_EVENT_LOG"
+    if [ "${HERDR_AGENT_START_FAIL:-0}" = "1" ]; then
+      printf '%s\n' '{"error":{"code":"agent_not_ready","message":"stub start blocked"}}'
+      exit 1
+    fi
     printf '%s\n' '{"result":{}}'
     ;;
   "agent prompt")
@@ -303,6 +307,7 @@ case "${1:-} ${2:-}" in
     printf '%s\n' '{"result":{}}'
     ;;
   "pane read")
+    [ -n "${HERDR_EVENT_LOG:-}" ] && printf 'read\n' >>"$HERDR_EVENT_LOG"
     if [ -n "${HERDR_PANE_READ_FILE:-}" ] && [ -f "$HERDR_PANE_READ_FILE" ]; then
       cat "$HERDR_PANE_READ_FILE"
     elif [ -n "${HERDR_PANE_READ_TEXT:-}" ]; then
@@ -438,6 +443,7 @@ case "${1:-} ${2:-}" in
     if [ -n "${HERDR_TAB_CLOSE_LOG:-}" ]; then
       printf '%s\n' "$id" >>"$HERDR_TAB_CLOSE_LOG"
     fi
+    [ -n "${HERDR_EVENT_LOG:-}" ] && printf 'close\n' >>"$HERDR_EVENT_LOG"
     case " ${HERDR_DEAD_TABS:-} " in
       *" $id "*) exit 1 ;;
     esac
@@ -943,6 +949,7 @@ run_boss() {
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
+    HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -996,6 +1003,7 @@ run_boss_fail() {
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
+    HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -1050,6 +1058,7 @@ run_boss_state() {
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
+    HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -1104,6 +1113,7 @@ run_boss_fail_state() {
     HERDR_RENAME_LOG="${HERDR_RENAME_LOG:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
+    HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -7352,8 +7362,11 @@ check_contains "roles doc: review workspace" "review-<change>\` in the apply or 
 check_contains "roles doc: V2 ignores config" "shared daemon ignores \`OPENCODE_CONFIG*\`" "$readme"
 check_contains "roles doc: standalone" "only \`--standalone\` honours it" "$readme"
 check_contains "roles doc: spike mini" "\`opencode mini\` is an interactive Herdr agent" "$readme"
-check_contains "roles doc: opus quota" "weekly quota is exhausted" "$readme"
+check_contains "roles doc: opus quota" "weekly quota" "$readme"
 check_contains "roles doc: quota no start" "starts nothing" "$readme"
+check_contains "roles doc: dialog no auto-confirm" "never confirmed automatically" "$readme"
+check_contains "roles doc: bypass remedy" "skipDangerousModePermissionPrompt" "$readme"
+check_contains "roles doc: trust remedy" "hasTrustDialogAccepted" "$readme"
 check_contains "roles doc: delivery check" "A delivered prompt is never sent twice" "$readme"
 check_contains "roles doc: tab variant" '`variant` (or a `model#variant` value)' "$readme"
 check_contains "roles doc: native args ignored" "ignored by the tab adapters" "$readme"
@@ -7402,7 +7415,7 @@ boss_doc="$(cat "$ROOT/boss/SKILL.md")"
 check_contains "roles skill (boss): cheap explorer" 'cheap `[roles.boss]` runner' "$boss_doc"
 check_contains "roles skill (boss): plan tab" "plan tab" "$boss_doc"
 check_contains "roles skill (boss): own review tab" "independent review each get their own Herdr" "$boss_doc"
-check_contains "roles skill (boss): quota caveat" "weekly quota is exhausted" "$boss_doc"
+check_contains "roles skill (boss): quota caveat" "weekly quota" "$boss_doc"
 check_contains "roles skill (boss): quota wording" "runtime does not detect quota itself" "$boss_doc"
 check_contains "roles skill (boss): plan tab workspace" "plan-<change>\` tab in the" "$boss_doc"
 check_contains "roles skill (boss): plan runner flag" "--runner <name>" "$boss_doc"
@@ -9365,6 +9378,296 @@ done
 diff -u <(awk '/<!-- shared:run:begin -->/{f=1;next} /<!-- shared:run:end -->/{f=0} f' "$ROOT/vision/SKILL.md") \
   <(awk '/<!-- shared:run:begin -->/{f=1;next} /<!-- shared:run:end -->/{f=0} f' "$ROOT/boss/SKILL.md") \
   >/dev/null && ok || bad "review wake skill: shared run blocks drifted"
+
+# 81. Start diagnostics: pane evidence, raw Herdr error, dialog remedies,
+# doctor read-only warnings and the optional native start probe.
+SD_P="$TMP/project-start-diag"
+make_git_project "$SD_P"
+make_change "$SD_P" sd-start '- [ ] 1.1 Do.'
+SD_CONF="$TMP/start-diag.toml"
+cat >"$SD_CONF" <<EOF
+default = "native"
+
+[projects]
+sd-diag = "$SD_P"
+
+[runners.native]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SD_ST="$TMP/start-diag-state"; mkdir -p "$SD_ST"
+SD_EV="$TMP/sd-event.log"; : >"$SD_EV"
+SD_CLOSE="$TMP/sd-close.log"; : >"$SD_CLOSE"
+SD_KEYS="$TMP/sd-keys.log"; : >"$SD_KEYS"
+SD_PANE="$TMP/sd-pane-bypass.txt"
+printf '%s\n' 'Claude Code running in Bypass Permissions mode' 'Press Enter to continue' >"$SD_PANE"
+err="$(BOSS_CONFIG="$SD_CONF" HERDR_AGENT_START_FAIL=1 HERDR_PANE_READ_FILE="$SD_PANE" \
+  HERDR_EVENT_LOG="$SD_EV" HERDR_TAB_CLOSE_LOG="$SD_CLOSE" HERDR_SEND_KEYS_LOG="$SD_KEYS" \
+  run_boss_fail_state "$SD_ST" dispatch sd-start --project sd-diag 2>&1)"
+check_eq "start diag: bypass error" "agent_not_ready" "$(printf '%s' "$err" | jq -r '.error')"
+check_eq "start diag: raw herdr code" "agent_not_ready" "$(printf '%s' "$err" | jq -r '.herdr_error.code')"
+check_eq "start diag: raw herdr message" "stub start blocked" "$(printf '%s' "$err" | jq -r '.herdr_error.message')"
+check_contains "start diag: bypass pane tail" "Bypass Permissions mode" "$(printf '%s' "$err" | jq -r '.pane_tail')"
+check_eq "start diag: bypass dialog" "bypass_permissions" "$(printf '%s' "$err" | jq -r '.dialog')"
+check_contains "start diag: bypass remedy key" "skipDangerousModePermissionPrompt" "$(printf '%s' "$err" | jq -r '.remedy')"
+check_contains "start diag: bypass remedy path" "~/.claude/settings.json" "$(printf '%s' "$err" | jq -r '.remedy')"
+check_contains "start diag: remedy in message" "skipDangerousModePermissionPrompt" "$(printf '%s' "$err" | jq -r '.message')"
+check_contains "start diag: tab closed after failure" "tab-sd-start" "$(cat "$SD_CLOSE")"
+check_eq "start diag: no keys on bypass" "" "$(cat "$SD_KEYS")"
+SD_READ_LINE="$(grep -n '^read$' "$SD_EV" | head -n 1 | cut -d: -f1)"
+SD_CLOSE_LINE="$(grep -n '^close$' "$SD_EV" | head -n 1 | cut -d: -f1)"
+check_eq "start diag: pane read before close" "1" \
+  "$([ -n "$SD_READ_LINE" ] && [ -n "$SD_CLOSE_LINE" ] && [ "$SD_READ_LINE" -lt "$SD_CLOSE_LINE" ] && printf 1 || printf 0)"
+
+SD_EV2="$TMP/sd-event-trust.log"; : >"$SD_EV2"
+SD_CLOSE2="$TMP/sd-close-trust.log"; : >"$SD_CLOSE2"
+SD_KEYS2="$TMP/sd-keys-trust.log"; : >"$SD_KEYS2"
+SD_TRUST_PANE="$TMP/sd-pane-trust.txt"
+printf '%s\n' 'Do you trust the files in this folder?' '1. Yes, proceed' >"$SD_TRUST_PANE"
+err="$(BOSS_CONFIG="$SD_CONF" HERDR_AGENT_START_FAIL=1 HERDR_PANE_READ_FILE="$SD_TRUST_PANE" \
+  HERDR_EVENT_LOG="$SD_EV2" HERDR_TAB_CLOSE_LOG="$SD_CLOSE2" HERDR_SEND_KEYS_LOG="$SD_KEYS2" \
+  run_boss_fail_state "$SD_ST" dispatch sd-start --project sd-diag 2>&1)"
+check_eq "start diag: trust dialog" "trust_folder" "$(printf '%s' "$err" | jq -r '.dialog')"
+check_contains "start diag: trust remedy key" "hasTrustDialogAccepted" "$(printf '%s' "$err" | jq -r '.remedy')"
+check_contains "start diag: trust remedy path" "~/.claude.json" "$(printf '%s' "$err" | jq -r '.remedy')"
+check_contains "start diag: trust pane tail" "Do you trust the files in this folder?" "$(printf '%s' "$err" | jq -r '.pane_tail')"
+check_eq "start diag: no keys on trust" "" "$(cat "$SD_KEYS2")"
+check_contains "start diag: trust tab closed" "tab-sd-start" "$(cat "$SD_CLOSE2")"
+
+SD_EMPTY="$TMP/sd-pane-empty.txt"; : >"$SD_EMPTY"
+SD_CLOSE3="$TMP/sd-close-empty.log"; : >"$SD_CLOSE3"
+err="$(BOSS_CONFIG="$SD_CONF" HERDR_AGENT_START_FAIL=1 HERDR_PANE_READ_FILE="$SD_EMPTY" \
+  HERDR_TAB_CLOSE_LOG="$SD_CLOSE3" run_boss_fail_state "$SD_ST" dispatch sd-start --project sd-diag 2>&1)"
+check_eq "start diag: empty pane tail" "" "$(printf '%s' "$err" | jq -r '.pane_tail')"
+check_eq "start diag: empty pane raw error" "stub start blocked" "$(printf '%s' "$err" | jq -r '.herdr_error.message')"
+check_eq "start diag: empty pane explanation" "1" \
+  "$([ -n "$(printf '%s' "$err" | jq -r '.message')" ] && printf 1 || printf 0)"
+
+# Even a configured dialog_match must never confirm a known Claude dialog.
+SD_DCONF="$TMP/start-diag-dialog.toml"
+cat >"$SD_DCONF" <<EOF
+default = "native"
+
+[projects]
+sd-diag = "$SD_P"
+
+[runners.native]
+kind = "opencode"
+args = []
+dialog_match = "Bypass Permissions mode"
+dialog_keys = ["enter"]
+apply = "/opsx-apply {change}"
+EOF
+SD_KEYS4="$TMP/sd-keys-generic.log"; : >"$SD_KEYS4"
+SD_EV4="$TMP/sd-event-generic.log"; : >"$SD_EV4"
+SD_CLOSE4="$TMP/sd-close-generic.log"; : >"$SD_CLOSE4"
+err="$(BOSS_CONFIG="$SD_DCONF" HERDR_PANE_READ_TEXT="Claude Code running in Bypass Permissions mode" \
+  HERDR_SEND_KEYS_LOG="$SD_KEYS4" HERDR_EVENT_LOG="$SD_EV4" HERDR_TAB_CLOSE_LOG="$SD_CLOSE4" \
+  run_boss_fail_state "$SD_ST" dispatch sd-start --project sd-diag 2>&1)"
+check_contains "start diag: generic known dialog fails" "agent_not_ready" "$err"
+check_eq "start diag: generic known dialog remedy" "bypass_permissions" "$(printf '%s' "$err" | jq -r '.dialog')"
+check_eq "start diag: generic known dialog no keys" "" "$(cat "$SD_KEYS4")"
+check_eq "start diag: generic known dialog no key event" "0" "$(grep -c '^keys$' "$SD_EV4" || true)"
+check_contains "start diag: generic known dialog tab closed" "tab-sd-start" "$(cat "$SD_CLOSE4")"
+
+# Doctor: read-only warnings for native Claude bypass settings and trust.
+SD_DOC_P="$TMP/project-claude-doctor"
+make_git_project "$SD_DOC_P"
+make_change "$SD_DOC_P" sd-doc '- [ ] 1.1 Do.'
+if [ ! -x "$BIN/claude" ]; then
+  cat >"$BIN/claude" <<'EOF'
+#!/usr/bin/env bash
+printf 'claude stub\n'
+EOF
+  chmod +x "$BIN/claude"
+fi
+SD_DOC_CONF="$TMP/sd-doctor.toml"
+cat >"$SD_DOC_CONF" <<EOF
+default = "claude-bypass"
+
+[projects]
+sd-doc = "$SD_DOC_P"
+
+[runners.claude-bypass]
+kind = "claude"
+model = "opus"
+permission_mode = "bypassPermissions"
+args = []
+apply = "/opsx:apply {change}"
+
+[runners.claude-args]
+kind = "claude"
+model = "opus"
+args = ["--permission-mode", "bypassPermissions"]
+apply = "/opsx:apply {change}"
+
+[runners.claude-plain]
+kind = "claude"
+model = "opus"
+args = ["--permission-mode", "dontAsk"]
+apply = "/opsx:apply {change}"
+EOF
+SD_DOC_ST="$TMP/sd-doctor-state"; mkdir -p "$SD_DOC_ST"
+SD_DOC_CANON="$(run_lib canonical_path "$SD_DOC_P")"
+SD_DOC_HASH="$(run_lib sha1_hex "$SD_DOC_P")"
+SD_WT="$SD_DOC_ST/worktrees/$SD_DOC_HASH/sd-wt"
+mkdir -p "$SD_WT"
+SD_WT_CANON="$(run_lib canonical_path "$SD_WT")"
+rm -f "$TMP/.claude/settings.json" "$TMP/.claude.json"
+doc="$(BOSS_CONFIG="$SD_DOC_CONF" run_boss_state "$SD_DOC_ST" doctor --project sd-doc --json 2>/dev/null)"
+check_eq "doctor claude: settings missing warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-bypass") | .status')"
+check_contains "doctor claude: settings names key" "skipDangerousModePermissionPrompt" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-bypass") | .hint')"
+check_contains "doctor claude: settings names path" "~/.claude/settings.json" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-bypass") | .hint')"
+check_eq "doctor claude: args runner warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-args") | .status')"
+check_eq "doctor claude: plain runner skipped" "0" \
+  "$(printf '%s' "$doc" | jq '[.checks[] | select(.id | startswith("claude_bypass_settings:claude-plain"))] | length')"
+check_eq "doctor claude: project trust warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_DOC_CANON" '.checks[] | select(.id==$id) | .status')"
+check_contains "doctor claude: trust names entry" "hasTrustDialogAccepted" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_DOC_CANON" '.checks[] | select(.id==$id) | .hint')"
+check_contains "doctor claude: trust names file" "~/.claude.json" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_DOC_CANON" '.checks[] | select(.id==$id) | .hint')"
+check_eq "doctor claude: worktree trust warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_WT_CANON" '.checks[] | select(.id==$id) | .status')"
+check_contains "doctor claude: worktree trust names path" "$SD_WT_CANON" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_WT_CANON" '.checks[] | select(.id==$id) | .hint')"
+check_eq "doctor claude: settings file untouched" "0" \
+  "$([ -e "$TMP/.claude/settings.json" ] && printf 1 || printf 0)"
+check_eq "doctor claude: claude.json untouched" "0" \
+  "$([ -e "$TMP/.claude.json" ] && printf 1 || printf 0)"
+mkdir -p "$TMP/.claude"
+printf '%s\n' '{"skipDangerousModePermissionPrompt": true}' >"$TMP/.claude/settings.json"
+jq -n --arg p "$SD_DOC_CANON" '{projects: {($p): {hasTrustDialogAccepted: true}}}' >"$TMP/.claude.json"
+SD_BEFORE_SETTINGS="$(cat "$TMP/.claude/settings.json")"
+SD_BEFORE_CLAUDE="$(cat "$TMP/.claude.json")"
+doc="$(BOSS_CONFIG="$SD_DOC_CONF" run_boss_state "$SD_DOC_ST" doctor --project sd-doc --json 2>/dev/null)"
+check_eq "doctor claude: settings true ok" "ok" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-bypass") | .status')"
+check_eq "doctor claude: project trust ok" "ok" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_DOC_CANON" '.checks[] | select(.id==$id) | .status')"
+check_eq "doctor claude: worktree trust still warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_WT_CANON" '.checks[] | select(.id==$id) | .status')"
+jq --arg p "$SD_DOC_CANON" --arg w "$SD_WT_CANON" \
+  '.projects[$p] = {hasTrustDialogAccepted: true} | .projects[$w] = {hasTrustDialogAccepted: true}' \
+  "$TMP/.claude.json" >"$TMP/.claude.json.new" && mv "$TMP/.claude.json.new" "$TMP/.claude.json"
+SD_BEFORE_CLAUDE="$(cat "$TMP/.claude.json")"
+doc="$(BOSS_CONFIG="$SD_DOC_CONF" run_boss_state "$SD_DOC_ST" doctor --project sd-doc --json 2>/dev/null)"
+check_eq "doctor claude: worktree trust ok" "ok" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_WT_CANON" '.checks[] | select(.id==$id) | .status')"
+check_eq "doctor claude: settings not modified" "$SD_BEFORE_SETTINGS" "$(cat "$TMP/.claude/settings.json")"
+check_eq "doctor claude: claude.json not modified" "$SD_BEFORE_CLAUDE" "$(cat "$TMP/.claude.json")"
+rm -f "$TMP/.claude/settings.json" "$TMP/.claude.json"
+
+# model check --start: throwaway tab, real native start, no prompt, tab closed.
+SD_MCONF="$TMP/sd-model-probe.toml"
+cat >"$SD_MCONF" <<EOF
+default = "claude-probe"
+
+[projects]
+sd-doc = "$SD_DOC_P"
+
+[runners.claude-probe]
+kind = "claude"
+model = "opus"
+effort = "xhigh"
+permission_mode = "bypassPermissions"
+args = []
+apply = "/opsx:apply {change}"
+EOF
+SD_MSTATE="$TMP/sd-model-state"; mkdir -p "$SD_MSTATE"
+SD_MTAB="$TMP/sd-model-tab.log"; : >"$SD_MTAB"
+SD_MSTART="$TMP/sd-model-start.log"; : >"$SD_MSTART"
+SD_MCLOSE="$TMP/sd-model-close.log"; : >"$SD_MCLOSE"
+SD_MPROMPT="$TMP/sd-model-prompt.log"; : >"$SD_MPROMPT"
+SD_MEV="$TMP/sd-model-event.log"; : >"$SD_MEV"
+out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$SD_MTAB" HERDR_AGENT_START_LOG="$SD_MSTART" \
+  HERDR_TAB_CLOSE_LOG="$SD_MCLOSE" HERDR_PROMPT_LOG="$SD_MPROMPT" HERDR_EVENT_LOG="$SD_MEV" \
+  HERDR_PANE_READ_TEXT="Claude Code is ready" \
+  run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --start --json)"
+check_eq "model check --start: ready status" "ok" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check --start: argv has permission mode" "true" \
+  "$(printf '%s' "$out" | jq -r '(.argv | index("--permission-mode")) != null')"
+check_contains "model check --start: argv value" "bypassPermissions" "$(printf '%s' "$out" | jq -c '.argv')"
+check_contains "model check --start: pane tail" "Claude Code is ready" "$(printf '%s' "$out" | jq -r '.pane_tail')"
+check_eq "model check --start: no dialog" "null" "$(printf '%s' "$out" | jq -r '.dialog')"
+check_contains "model check --start: workspace" "--workspace ws-1" "$(cat "$SD_MTAB")"
+check_contains "model check --start: kind logged" "--kind claude" "$(cat "$SD_MSTART")"
+check_contains "model check --start: argv logged" "--model opus --effort xhigh" "$(cat "$SD_MSTART")"
+check_contains "model check --start: permission logged" "--permission-mode bypassPermissions" "$(cat "$SD_MSTART")"
+SD_MCWD="$(sed -n 's/.*--cwd \([^ ]*\).*/\1/p' "$SD_MTAB" | head -n 1)"
+check_eq "model check --start: throwaway cwd removed" "1" \
+  "$([ -n "$SD_MCWD" ] && [ "$SD_MCWD" != "$SD_DOC_P" ] && [ ! -d "$SD_MCWD" ] && printf 1 || printf 0)"
+check_eq "model check --start: tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE")"
+check_eq "model check --start: no prompt file" "0" \
+  "$([ -s "$SD_MPROMPT" ] && printf 1 || printf 0)"
+check_eq "model check --start: no prompt event" "0" "$(grep -c '^prompt$' "$SD_MEV" || true)"
+
+SD_MCLOSE2="$TMP/sd-model-close-blocked.log"; : >"$SD_MCLOSE2"
+SD_MPROMPT2="$TMP/sd-model-prompt-blocked.log"; : >"$SD_MPROMPT2"
+out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$TMP/sd-model-tab-blocked.log" \
+  HERDR_TAB_CLOSE_LOG="$SD_MCLOSE2" HERDR_PROMPT_LOG="$SD_MPROMPT2" \
+  HERDR_PANE_READ_TEXT="Claude Code running in Bypass Permissions mode" \
+  run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --start --json)"
+check_eq "model check --start: blocked status" "blocked" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check --start: blocked dialog" "bypass_permissions" "$(printf '%s' "$out" | jq -r '.dialog')"
+check_contains "model check --start: blocked remedy" "skipDangerousModePermissionPrompt" \
+  "$(printf '%s' "$out" | jq -r '.remedy')"
+check_contains "model check --start: blocked pane tail" "Bypass Permissions mode" \
+  "$(printf '%s' "$out" | jq -r '.pane_tail')"
+check_eq "model check --start: blocked tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE2")"
+check_eq "model check --start: blocked no prompt" "0" \
+  "$([ -s "$SD_MPROMPT2" ] && printf 1 || printf 0)"
+
+SD_MCLOSE3="$TMP/sd-model-close-fail.log"; : >"$SD_MCLOSE3"
+SD_MPROMPT3="$TMP/sd-model-prompt-fail.log"; : >"$SD_MPROMPT3"
+out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$TMP/sd-model-tab-fail.log" \
+  HERDR_TAB_CLOSE_LOG="$SD_MCLOSE3" HERDR_PROMPT_LOG="$SD_MPROMPT3" \
+  HERDR_AGENT_WAIT_FAIL=1 HERDR_PANE_READ_FILE="$SD_EMPTY" \
+  run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --start --json)"
+check_eq "model check --start: fail status" "fail" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check --start: fail raw error" "agent_not_found" "$(printf '%s' "$out" | jq -r '.herdr_error.code')"
+check_eq "model check --start: fail argv present" "true" \
+  "$(printf '%s' "$out" | jq -r '(.argv | length) > 0')"
+check_eq "model check --start: fail tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE3")"
+check_eq "model check --start: fail no prompt" "0" \
+  "$([ -s "$SD_MPROMPT3" ] && printf 1 || printf 0)"
+
+SD_MTAB4="$TMP/sd-model-tab-no-start.log"; : >"$SD_MTAB4"
+out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$SD_MTAB4" \
+  run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --json)"
+check_eq "model check: no --start keeps PATH check" "ok" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check: no --start creates no tab" "" "$(cat "$SD_MTAB4")"
+
+# Documentation: shared skill cause list/remedies and README keys/paths.
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "start diag doc ($name): heading" "### Start failures" "$doc"
+  check_contains "start diag doc ($name): causes" "exhausted weekly quota" "$doc"
+  check_contains "start diag doc ($name): pane first" "read the" "$doc"
+  check_contains "start diag doc ($name): bypass dialog" "Bypass Permissions mode" "$doc"
+  check_contains "start diag doc ($name): bypass key" "skipDangerousModePermissionPrompt" "$doc"
+  check_contains "start diag doc ($name): bypass path" "~/.claude/settings.json" "$doc"
+  check_contains "start diag doc ($name): trust dialog" "Do you trust the files in this folder?" "$doc"
+  check_contains "start diag doc ($name): trust key" "hasTrustDialogAccepted" "$doc"
+  check_contains "start diag doc ($name): trust path" "~/.claude.json" "$doc"
+  check_contains "start diag doc ($name): no auto-confirm" "never confirmed automatically" "$doc"
+  check_contains "start diag doc ($name): doctor" "boss doctor" "$doc"
+  check_contains "start diag doc ($name): start probe" "boss model check <runner> --start" "$doc"
+done
+readme_sd="$(cat "$ROOT/README.md")"
+check_contains "start diag readme: bypass key" "skipDangerousModePermissionPrompt" "$readme_sd"
+check_contains "start diag readme: bypass path" "~/.claude/settings.json" "$readme_sd"
+check_contains "start diag readme: trust key" "hasTrustDialogAccepted" "$readme_sd"
+check_contains "start diag readme: trust path" "~/.claude.json" "$readme_sd"
+check_contains "start diag readme: probe flag" "boss model check <runner> --start" "$readme_sd"
+check_contains "start diag readme: doctor read-only" "without editing or creating either file" "$readme_sd"
+check_contains "start diag readme: no prompt" "sends no prompt" "$readme_sd"
 
 # --------------------------------------------------------------- result ---
 
