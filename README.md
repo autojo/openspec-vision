@@ -721,10 +721,12 @@ boss model trial <runner> [--project <p>] --confirm-spend 0.10
 `list` and `check` are read-only. `check` probes the same configuration a
 dispatch uses and names the offered models, efforts and modes. For a native
 runner, `check` only verifies the command is on `PATH`; `check <runner>
---start` creates a throwaway tab with a temporary cwd in the current workspace,
-starts the runner, waits briefly for ready or blocked, reads the pane, closes
-the tab and returns `status: ok|blocked|fail`, `dialog`, `remedy`,
-`pane_tail` and `argv`. It sends no prompt, so it causes no model spend. A trial
+--start` creates a throwaway tab in the current workspace at the project root
+(so the documented folder-trust entry applies), starts the runner, retries a
+fresh busy pane, waits briefly for ready or blocked, reads the pane, closes the
+tab and returns `status: ok|blocked|fail`, `dialog`, `remedy`, `pane_tail` and
+`argv`. A blocked result without a recognised dialog still reports `blocked`
+with the pane tail. It sends no prompt, so it causes no model spend. A trial
 runs one fixed prompt in an empty temporary directory with its own limit, sends
 no project path or content, and writes a record under `$BOSS_STATE_DIR/models/`.
 It needs `--confirm-spend <amount>` or a Spending / API cost amount in a mission
@@ -1495,7 +1497,8 @@ is an operator decision; no retention policy is implemented.
 ### Doctor and the effective policy
 
 `boss doctor` also checks every native Claude runner that uses
-`bypassPermissions` (in its `permission_mode` or `args`). It reads
+`bypassPermissions` (explicitly in `permission_mode` or `args`, or inherited
+from the Claude tab default when `permission_mode` is omitted). It reads
 `~/.claude/settings.json` and `~/.claude.json` with `jq` and reports missing
 entries as warnings, never failures, without editing or creating either file:
 - set `skipDangerousModePermissionPrompt = true` in `~/.claude/settings.json`

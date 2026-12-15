@@ -245,6 +245,17 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$*" >>"$HERDR_AGENT_START_LOG"
     fi
     [ -n "${HERDR_EVENT_LOG:-}" ] && printf 'start\n' >>"$HERDR_EVENT_LOG"
+    if [ -n "${HERDR_AGENT_START_BUSY_COUNT:-}" ]; then
+      busy_file="${HERDR_AGENT_START_BUSY_FILE:-$HOME/herdr-start-busy}"
+      bn=0
+      [ -f "$busy_file" ] && bn="$(wc -l <"$busy_file" | tr -d ' ')"
+      bn=$((bn + 1))
+      printf '%s\n' "$bn" >>"$busy_file"
+      if [ "$bn" -le "$HERDR_AGENT_START_BUSY_COUNT" ]; then
+        printf '%s\n' '{"error":{"code":"agent_pane_busy","message":"stub pane busy"}}'
+        exit 1
+      fi
+    fi
     if [ "${HERDR_AGENT_START_FAIL:-0}" = "1" ]; then
       printf '%s\n' '{"error":{"code":"agent_not_ready","message":"stub start blocked"}}'
       exit 1
@@ -950,6 +961,8 @@ run_boss() {
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
     HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
+    HERDR_AGENT_START_BUSY_COUNT="${HERDR_AGENT_START_BUSY_COUNT:-}" \
+    HERDR_AGENT_START_BUSY_FILE="${HERDR_AGENT_START_BUSY_FILE:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -1004,6 +1017,8 @@ run_boss_fail() {
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
     HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
+    HERDR_AGENT_START_BUSY_COUNT="${HERDR_AGENT_START_BUSY_COUNT:-}" \
+    HERDR_AGENT_START_BUSY_FILE="${HERDR_AGENT_START_BUSY_FILE:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -1059,6 +1074,8 @@ run_boss_state() {
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
     HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
+    HERDR_AGENT_START_BUSY_COUNT="${HERDR_AGENT_START_BUSY_COUNT:-}" \
+    HERDR_AGENT_START_BUSY_FILE="${HERDR_AGENT_START_BUSY_FILE:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -1114,6 +1131,8 @@ run_boss_fail_state() {
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_AGENT_START_LOG="${HERDR_AGENT_START_LOG:-}" \
     HERDR_AGENT_START_FAIL="${HERDR_AGENT_START_FAIL:-}" \
+    HERDR_AGENT_START_BUSY_COUNT="${HERDR_AGENT_START_BUSY_COUNT:-}" \
+    HERDR_AGENT_START_BUSY_FILE="${HERDR_AGENT_START_BUSY_FILE:-}" \
     HERDR_AGENT_WAIT_FAIL="${HERDR_AGENT_WAIT_FAIL:-}" \
     HERDR_EVENT_LOG="${HERDR_EVENT_LOG:-}" \
     HERDR_SEND_KEYS_LOG="${HERDR_SEND_KEYS_LOG:-}" \
@@ -9499,12 +9518,20 @@ apply = "/opsx:apply {change}"
 [runners.claude-args]
 kind = "claude"
 model = "opus"
+permission_mode = "dontAsk"
 args = ["--permission-mode", "bypassPermissions"]
+apply = "/opsx:apply {change}"
+
+[runners.claude-default]
+kind = "claude"
+model = "opus"
+args = []
 apply = "/opsx:apply {change}"
 
 [runners.claude-plain]
 kind = "claude"
 model = "opus"
+permission_mode = "dontAsk"
 args = ["--permission-mode", "dontAsk"]
 apply = "/opsx:apply {change}"
 EOF
@@ -9524,6 +9551,10 @@ check_contains "doctor claude: settings names path" "~/.claude/settings.json" \
   "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-bypass") | .hint')"
 check_eq "doctor claude: args runner warns" "warn" \
   "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-args") | .status')"
+check_eq "doctor claude: inherited bypass warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-default") | .status')"
+check_eq "doctor claude: inherited project trust warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-default:$SD_DOC_CANON" '.checks[] | select(.id==$id) | .status')"
 check_eq "doctor claude: plain runner skipped" "0" \
   "$(printf '%s' "$doc" | jq '[.checks[] | select(.id | startswith("claude_bypass_settings:claude-plain"))] | length')"
 check_eq "doctor claude: project trust warns" "warn" \
@@ -9548,6 +9579,8 @@ SD_BEFORE_CLAUDE="$(cat "$TMP/.claude.json")"
 doc="$(BOSS_CONFIG="$SD_DOC_CONF" run_boss_state "$SD_DOC_ST" doctor --project sd-doc --json 2>/dev/null)"
 check_eq "doctor claude: settings true ok" "ok" \
   "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-bypass") | .status')"
+check_eq "doctor claude: inherited settings true ok" "ok" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="claude_bypass_settings:claude-default") | .status')"
 check_eq "doctor claude: project trust ok" "ok" \
   "$(printf '%s' "$doc" | jq -r --arg id "claude_trust:claude-bypass:$SD_DOC_CANON" '.checks[] | select(.id==$id) | .status')"
 check_eq "doctor claude: worktree trust still warns" "warn" \
@@ -9587,6 +9620,7 @@ SD_MPROMPT="$TMP/sd-model-prompt.log"; : >"$SD_MPROMPT"
 SD_MEV="$TMP/sd-model-event.log"; : >"$SD_MEV"
 out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$SD_MTAB" HERDR_AGENT_START_LOG="$SD_MSTART" \
   HERDR_TAB_CLOSE_LOG="$SD_MCLOSE" HERDR_PROMPT_LOG="$SD_MPROMPT" HERDR_EVENT_LOG="$SD_MEV" \
+  HERDR_LIVE_PANES="model-check-claude-probe" \
   HERDR_PANE_READ_TEXT="Claude Code is ready" \
   run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --start --json)"
 check_eq "model check --start: ready status" "ok" "$(printf '%s' "$out" | jq -r '.status')"
@@ -9600,8 +9634,7 @@ check_contains "model check --start: kind logged" "--kind claude" "$(cat "$SD_MS
 check_contains "model check --start: argv logged" "--model opus --effort xhigh" "$(cat "$SD_MSTART")"
 check_contains "model check --start: permission logged" "--permission-mode bypassPermissions" "$(cat "$SD_MSTART")"
 SD_MCWD="$(sed -n 's/.*--cwd \([^ ]*\).*/\1/p' "$SD_MTAB" | head -n 1)"
-check_eq "model check --start: throwaway cwd removed" "1" \
-  "$([ -n "$SD_MCWD" ] && [ "$SD_MCWD" != "$SD_DOC_P" ] && [ ! -d "$SD_MCWD" ] && printf 1 || printf 0)"
+check_eq "model check --start: cwd is project root" "$SD_DOC_P" "$SD_MCWD"
 check_eq "model check --start: tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE")"
 check_eq "model check --start: no prompt file" "0" \
   "$([ -s "$SD_MPROMPT" ] && printf 1 || printf 0)"
@@ -9622,6 +9655,44 @@ check_contains "model check --start: blocked pane tail" "Bypass Permissions mode
 check_eq "model check --start: blocked tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE2")"
 check_eq "model check --start: blocked no prompt" "0" \
   "$([ -s "$SD_MPROMPT2" ] && printf 1 || printf 0)"
+
+# A runner that reaches blocked with no recognised Claude dialog must still be
+# reported blocked, never ok, with the pane tail and no prompt.
+SD_MSTATUS="$TMP/sd-model-blocked-status"; printf '%s\n' 'blocked' >"$SD_MSTATUS"
+SD_MCLOSE_BD="$TMP/sd-model-close-blocked-nodialog.log"; : >"$SD_MCLOSE_BD"
+SD_MPROMPT_BD="$TMP/sd-model-prompt-blocked-nodialog.log"; : >"$SD_MPROMPT_BD"
+out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$TMP/sd-model-tab-blocked-nodialog.log" \
+  HERDR_TAB_CLOSE_LOG="$SD_MCLOSE_BD" HERDR_PROMPT_LOG="$SD_MPROMPT_BD" \
+  HERDR_AGENT_STATUS_FILE="$SD_MSTATUS" HERDR_LIVE_PANES="model-check-claude-probe" \
+  HERDR_PANE_READ_TEXT="Authentication required: please sign in" \
+  run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --start --json)"
+check_eq "model check --start: blocked without dialog status" "blocked" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check --start: blocked without dialog dialog" "null" "$(printf '%s' "$out" | jq -r '.dialog')"
+check_contains "model check --start: blocked without dialog tail" "Authentication required" \
+  "$(printf '%s' "$out" | jq -r '.pane_tail')"
+check_contains "model check --start: blocked without dialog message" "blocked" \
+  "$(printf '%s' "$out" | jq -r '.message')"
+check_eq "model check --start: blocked without dialog tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE_BD")"
+check_eq "model check --start: blocked without dialog no prompt" "0" \
+  "$([ -s "$SD_MPROMPT_BD" ] && printf 1 || printf 0)"
+
+# A freshly created pane can briefly report agent_pane_busy; the probe retries
+# like start_herdr_agent and reaches ready on the next attempt.
+SD_MBUSY="$TMP/sd-model-busy.log"; rm -f "$SD_MBUSY"
+SD_MSTART_B="$TMP/sd-model-start-busy.log"; : >"$SD_MSTART_B"
+SD_MCLOSE_B="$TMP/sd-model-close-busy.log"; : >"$SD_MCLOSE_B"
+SD_MPROMPT_B="$TMP/sd-model-prompt-busy.log"; : >"$SD_MPROMPT_B"
+out="$(BOSS_CONFIG="$SD_MCONF" HERDR_TAB_CREATE_LOG="$TMP/sd-model-tab-busy.log" \
+  HERDR_AGENT_START_LOG="$SD_MSTART_B" HERDR_TAB_CLOSE_LOG="$SD_MCLOSE_B" \
+  HERDR_PROMPT_LOG="$SD_MPROMPT_B" HERDR_LIVE_PANES="model-check-claude-probe" \
+  HERDR_AGENT_START_BUSY_COUNT=1 HERDR_AGENT_START_BUSY_FILE="$SD_MBUSY" \
+  HERDR_PANE_READ_TEXT="Claude Code is ready" \
+  run_boss_state "$SD_MSTATE" model check claude-probe --project sd-doc --start --json)"
+check_eq "model check --start: busy-then-ready status" "ok" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check --start: busy retried" "2" "$(grep -c '^agent start ' "$SD_MSTART_B" || true)"
+check_eq "model check --start: busy tab closed" "tab-model-check-claude-probe" "$(cat "$SD_MCLOSE_B")"
+check_eq "model check --start: busy no prompt" "0" \
+  "$([ -s "$SD_MPROMPT_B" ] && printf 1 || printf 0)"
 
 SD_MCLOSE3="$TMP/sd-model-close-fail.log"; : >"$SD_MCLOSE3"
 SD_MPROMPT3="$TMP/sd-model-prompt-fail.log"; : >"$SD_MPROMPT3"

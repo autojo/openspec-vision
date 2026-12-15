@@ -287,13 +287,14 @@ doctor_check_acp_runners() {
 }
 
 # runner_uses_claude_bypass <runner-json> -- 0 when a native claude runner uses
-# bypassPermissions in its start args or its role-tab permission_mode.
+# bypassPermissions in its start args or inherited the role-tab default (an
+# absent permission_mode defaults to bypassPermissions).
 runner_uses_claude_bypass() {
   local runner="$1"
   [ "$(printf '%s' "$runner" | jq -r '.kind // empty' 2>/dev/null)" = "claude" ] || return 1
   [ "$(runner_start_of "$runner")" != "acp" ] || return 1
   printf '%s' "$runner" | jq -e '
-    ((.permission_mode // "") == "bypassPermissions")
+    ((.permission_mode // "bypassPermissions") == "bypassPermissions")
     or ((.args // []) | if type == "array" then
           any(.[]; . == "bypassPermissions" or . == "--permission-mode=bypassPermissions")
         else false end)' >/dev/null 2>&1
