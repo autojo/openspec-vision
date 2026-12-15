@@ -1,0 +1,48 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-waiter",
+      "line": 157,
+      "title": "A same-SHA next round can wake immediately with the previous round's verdict file",
+      "description": "`review_waiter_main` (boss-waiter:155-159) sets `need_wait=0` whenever the sidecar's `review_file` path exists, without checking that the file belongs to the current round. `boss review start` on a settled reviewer (boss-review.sh:500-531) increments `.round` but reuses the same `review_file` path when HEAD has not changed (for example a re-review of a clean/findings result without a new commit, or a reviewer that stopped without writing a new verdict) and records no baseline for the old file. When the new waiter starts while Herdr reports the reviewer idle/blocked/done, it treats the stale `reviews/<sha>-independent.json` as the new round's result, wakes the Explorer with the old verdict, writes `wake_round` for the new round and exits; the real second review then gets no wake. Record a round-start baseline (for example the file's existence/mtime or a round token stored at start) and only take the fast path when the file is newer than the baseline, or clear/ignore files from earlier rounds; add a two-round same-SHA test."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 281,
+      "title": "Waiter arming and the one-wake guard are check-then-act; overlapping starts can stack waiters and wake twice",
+      "description": "`ensure_review_waiter` (boss-review.sh:274-293) checks `.waiter_pid` and then calls `detach_waiter` with no lock or claim, so two overlapping `boss review start` calls on a working reviewer (the rapid double-call scenario this change targets) can both see no live waiter and start two waiters for the same round, despite the 'never stacked' comment. The one-wake guard is also non-atomic: each waiter checks `.wake_round` (boss-waiter:120-124 and 208-212), calls `boss_deliver` (224), and only then writes `.wake_round` (225) without holding the sidecar lock, so two waiters can both deliver a wake for one round. In addition, boss-waiter:133-134 writes `.waiter_pid = $$ | .waiter_round = $round` without rechecking that the sidecar still carries its round, so a late round-1 waiter can overwrite a newer round's waiter_pid and cause a further duplicate waiter to be spawned later. Serialize the waiter claim under `state_lock`, recheck the round before recording the pid, and reserve `wake_round` atomically (under the same lock) before delivering; add concurrent-start and stale-round-waiter tests."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 4097,
+      "title": "Wake-failure fallback notifications call a review wake an apply",
+      "description": "`boss_deliver` is shared by apply and review waiters, and its fallback notifications still hardcode `\"Boss: apply $change\"` and `\"Apply $change in $project: $st\"` at boss-lib.sh:4097, 4125 and 4137. For a review wake whose dispatcher is unreachable, the user sees an apply notification carrying state `review` although the wake text itself correctly says 'Review ...'. Use the sidecar role or the `state` argument to label the notification as a review (or neutrally as a change)."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 282,
+      "title": "Review readiness poll can report wake none while the waiter is actually starting",
+      "description": "After `detach_waiter`, `ensure_review_waiter` polls `.waiter_pid` for only 10 x 50 ms (boss-review.sh:282-290). A waiter that takes longer than about 0.5 s to source boss-lib and write its pid (slow host, cold cache, loaded CI) is reported as `wake: \"none\"` with the warning 'could not be armed; the review will not wake you' (boss-review.sh:535-538, 645-648) even though it is running and will wake the Explorer. The same warning is emitted when a waiter exits immediately because the round already woke, where the advice 'start the review again' cannot help while the reviewer is working. Give the waiter a deterministic readiness signal (or allow a realistic timeout), and distinguish failure to start from an already-woken round. The arm test (tests/run.sh:8831-8840) relies on the same 0.5 s window, making it timing-sensitive."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 8965,
+      "title": "Next-round and no-live-edit tests cannot fail for the behaviours they name",
+      "description": "The next-round test runs with the setsid stub that never starts a waiter and asserts `wake == \"none\"` (tests/run.sh:8960-8966) without checking `.warning` or that a waiter was detached, so a regression that stops arming waiters for new rounds still passes all its assertions; it should use the background setsid stub and expect `wake: \"armed\"` with a recorded waiter pid. The 'no live boss.toml edit' check (tests/run.sh:9103) only greps the docs for the phrase 'runtime never edits it', so it cannot detect a code change that writes boss.toml. No test covers the stale same-SHA verdict file (finding 1), overlapping starts or a late old-round waiter (finding 2), or the apply-worded notification fallback (finding 3)."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 423,
+      "title": "The add-to-your-boss.toml review snippet duplicates tables from the reference example directly above it",
+      "description": "The DeepSeek-only reference example (README.md:378-421; boss/SKILL.md:137-180; vision/SKILL.md:467-510) already defines `[runners.review-deepseek-tab]` and `[models.\"deepseek/deepseek-flash\"]`, and the following snippet (README.md:427-441; boss/SKILL.md:186-200; vision/SKILL.md:517-531) instructs the operator to add those same runner/model tables plus `[roles]` to their own boss.toml. Concatenating the two documented blocks is invalid TOML (duplicate table), and the test only parses the snippet in isolation (tests/run.sh:9075-9099). State that the block is a standalone alternative to the profile example, or show only the missing `[roles]` line for profile users."
+    }
+  ],
+  "reviewed_sha": "77503b79f69ae15d0e7ce4a9f404320dbf9a66af"
+}
