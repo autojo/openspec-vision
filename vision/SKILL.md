@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.9.0"
+  version: "1.10.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -910,6 +910,19 @@ missing worktree paths, conflicted, test-failed or test-timeout states,
 uncommitted change dirs, orphaned worktrees, a dirty base and an uncommitted
 plan. `boss doctor --fix` also closes orphaned apply tabs for the worktrees it
 removes, reports each closed tab, and leaves unrelated base tabs untouched.
+
+### Tests and the suite lock
+
+Apply agents run the project tests through `boss test <change> --project <p>`
+instead of `./tests/run.sh` or another raw test command; the apply prompt says
+the same. The Explorer uses `boss test <change> --project <p>` for its own
+suite runs so it shares the lock with apply agents, `boss review` and `boss
+finish`. One host-wide `flock` suite lock guards boss-managed test runs
+(`boss finish` takes it before the merge and holds it through the base test,
+and a wait past `BOSS_SUITE_LOCK_TIMEOUT_S` returns `suite_busy` without
+merging or marking a test failed). On a fast server the operator can switch
+the lock off with `[tests] suite_lock = false` or `BOSS_SUITE_LOCK=off` (the
+environment wins; `on`/`1` forces it on).
 
 ### Caller identity and wake targets
 

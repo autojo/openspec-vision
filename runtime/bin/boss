@@ -26,7 +26,7 @@ BIN_DIR="$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")"
 # The commands are split by area into modules next to this script. They only
 # define functions, so the order does not matter; splitting keeps one file from
 # growing past what a review can hold at once.
-for _boss_module in apply status review run doctor mission model jobs; do
+for _boss_module in apply status review run doctor mission model jobs test; do
   # shellcheck source=./boss-apply.sh
   . "$BOSS_LIB_DIR/boss-$_boss_module.sh"
 done
@@ -57,6 +57,7 @@ Usage:
   boss journal [--project <name|path>] [--change <change>] [--tag <tag>] <text>
   boss acp-event <state-file> <event> <state> <text>
   boss doctor [--project <name|path>] [--json] [--fix]
+  boss test [<change>] [--project <name|path>] [--json]
   boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]
   boss retarget <change> [--project <name|path>] [--to <pane|agent>]
   boss finish <change> [--project <name|path>] [--force] [--keep-worktree] [--no-merge] [--discard] [--lesson <text>] [--lesson-scope project|global] [--as <pane|agent>]
@@ -651,6 +652,7 @@ main() {
     journal) shift; cmd_journal "$@" ;;
     acp-event) shift; cmd_acp_event "$@" ;;
     doctor) shift; cmd_doctor "$@" ;;
+    test) shift; cmd_test "$@" ;;
     retrigger) shift; cmd_retrigger "$@" ;;
     retarget) shift; cmd_retarget "$@" ;;
     finish) shift; cmd_finish "$@" ;;

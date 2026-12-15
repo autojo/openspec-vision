@@ -874,9 +874,11 @@ cmd_review() {
   fi
   test_timeout="$(config_test_timeout "$project")"
   if [ -n "$test_cmd" ]; then
+    suite_lock_acquire "$project" "$change" "$test_cmd"
     test_log="$(test_log_file "$change" review)"
     [ -n "$test_log" ] || test_log="/dev/null"
     test_result="$(test_gate_run "$review_root" "$test_cmd" "$test_timeout" "$test_log")"
+    suite_lock_release
     test_count="$(test_executed_count "$test_log")"
   fi
 

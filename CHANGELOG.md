@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.10.0
+
+### Added
+
+- One host-wide `flock` suite lock (`$BOSS_STATE_DIR/locks/suite.lock`) guards
+  every boss-managed test run. It is on by default, writes holder metadata
+  (pid, boot id, project, change, command, started) into the lock file, reports
+  the holder while waiting, is released by the kernel on crash or reboot, and
+  fails with `suite_lock_unavailable` when `flock` is missing. The wait is
+  bounded by `BOSS_SUITE_LOCK_TIMEOUT_S` (default 3600) and a timeout returns
+  `suite_busy` without merging or marking a test failure.
+- `[tests] suite_lock = false` disables the lock; `BOSS_SUITE_LOCK=off|0` and
+  `on|1` override the config for one process (the environment wins). `boss
+  doctor` and `boss status` report `suite_lock: on|off` and the current holder.
+- `boss test [<change>] [--project <name|path>] [--json]` runs the configured
+  or detected test command in the apply's live worktree (or the project
+  checkout) under the suite lock, streams the output and exits 0/1/124. It
+  needs no Herdr claim and reports `test_command_missing` when no command is
+  available.
+- `boss review` holds the suite lock around its deterministic test run; the
+  apply prompt and the shared skill block route test runs through `boss test`.
+
+### Rollout
+
+- After installing, restart running waiters if needed; no `boss.toml` edit is
+  required because the lock defaults on.
+
 ## 1.9.0
 
 ### Added

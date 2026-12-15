@@ -4059,6 +4059,700 @@ check_eq "test gate base: retry finishes" "finished" "$(printf '%s' "$out" | jq 
 check_eq "test gate base: retry removes state" "0" "$([ -f "$TGB_SF" ] && printf 1 || printf 0)"
 
 
+# 65f. Shared suite lock core: flock, holder metadata, wait report, crash
+# release, missing flock and opt-out.
+SLK_HOLDER_SCRIPT="$TMP/suite-holder.sh"
+cat >"$SLK_HOLDER_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+. "$1/runtime/bin/boss-lib.sh"
+suite_lock_acquire "$2" "$3" "$4" || exit 1
+printf '%s\n' "$$" >"$5"
+if [ -n "${6:-}" ]; then sleep "$6"; exit 0; fi
+exec sleep 60
+EOF
+SLK_TRY_SCRIPT="$TMP/suite-try.sh"
+cat >"$SLK_TRY_SCRIPT" <<'EOF'
+#!/usr/bin/env bash
+. "$1/runtime/bin/boss-lib.sh"
+suite_lock_acquire "$2" "$3" "$4" "${5:-1}"
+EOF
+slk_start_holder() {
+  local st="$1" conf="$2" proj="$3" change="$4" cmd="$5" ready="$6" dur="${7:-}"
+  rm -f "$ready"
+  env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$conf" BOSS_STATE_DIR="$st" \
+    BOSS_SUITE_LOCK=on BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+    bash "$SLK_HOLDER_SCRIPT" "$ROOT" "$proj" "$change" "$cmd" "$ready" "$dur" >/dev/null 2>&1 &
+  SLK_HOLDER_PID=$!
+  local i=0
+  while [ ! -s "$ready" ] && [ "$i" -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+  if [ ! -s "$ready" ]; then bad "suite lock helper: holder did not start"; fi
+}
+slk_stop_holder() {
+  local pid="${1:-${SLK_HOLDER_PID:-}}"
+  [ -n "$pid" ] || return 0
+  kill -9 "$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
+}
+slk_boss_nh() {
+  local st="$1" conf="$2"; shift 2
+  env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$conf" BOSS_STATE_DIR="$st" HERDR_ENV=0 \
+    bash "$ROOT/runtime/bin/boss" "$@"
+}
+
+SLK_CORE_ST="$TMP/suite-lock-core-state"
+SLK_CORE_CONF="$TMP/suite-lock-core.toml"
+printf 'default = "opencode"\n[runners.opencode]\nkind = "opencode"\nargs = []\napply = "/opsx-apply {change}"\n' >"$SLK_CORE_CONF"
+SLK_CORE_READY="$TMP/suite-lock-core.ready"
+slk_start_holder "$SLK_CORE_ST" "$SLK_CORE_CONF" "proj-holder" "hold-change" "holder-command" "$SLK_CORE_READY"
+SLK_HOLDER_JSON="$(cat "$SLK_CORE_ST/locks/suite.lock" 2>/dev/null || true)"
+check_eq "suite lock: holder pid" "$SLK_HOLDER_PID" "$(printf '%s' "$SLK_HOLDER_JSON" | jq -r '.pid')"
+check_eq "suite lock: holder project" "proj-holder" "$(printf '%s' "$SLK_HOLDER_JSON" | jq -r '.project')"
+check_eq "suite lock: holder change" "hold-change" "$(printf '%s' "$SLK_HOLDER_JSON" | jq -r '.change')"
+check_eq "suite lock: holder command" "holder-command" "$(printf '%s' "$SLK_HOLDER_JSON" | jq -r '.command')"
+check_eq "suite lock: holder boot id present" "1" \
+  "$(printf '%s' "$SLK_HOLDER_JSON" | jq -r '(.boot_id // "") != "" | if . then 1 else 0 end')"
+check_eq "suite lock: holder started_at present" "1" \
+  "$(printf '%s' "$SLK_HOLDER_JSON" | jq -r '(.started_at // "") != "" | if . then 1 else 0 end')"
+SLK_TRY_ERR="$(env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_CORE_CONF" BOSS_STATE_DIR="$SLK_CORE_ST" \
+  BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "proj-2" "change-2" "cmd-2" 1 2>&1)"; SLK_TRY_RC=$?
+check_eq "suite lock: held lock refuses second holder" "1" "$SLK_TRY_RC"
+check_contains "suite lock: busy code" "suite_busy" "$SLK_TRY_ERR"
+check_contains "suite lock: waiting reports holder project" "project=proj-holder" "$SLK_TRY_ERR"
+check_contains "suite lock: waiting reports holder change" "change=hold-change" "$SLK_TRY_ERR"
+check_contains "suite lock: waiting reports holder pid" "pid=$SLK_HOLDER_PID" "$SLK_TRY_ERR"
+check_contains "suite lock: waiting reports holder start" "started_at=" "$SLK_TRY_ERR"
+check_contains "suite lock: waiting message" "waiting for suite lock held by" "$SLK_TRY_ERR"
+slk_stop_holder
+sleep 0.2
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_CORE_CONF" BOSS_STATE_DIR="$SLK_CORE_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "proj-3" "change-3" "cmd-3" 1 >/dev/null 2>&1; then ok
+else bad "suite lock: killed holder did not release the lock"; fi
+
+# Missing flock while the lock is enabled fails before running tests; the
+# opt-out needs neither flock nor the lock file.
+SLK_HIDE="$TMP/suite-no-flock-path"; mkdir -p "$SLK_HIDE"
+for slk_tool in env bash dirname tr jq python3 tee mktemp mkdir cat sed grep cut date timeout rm; do
+  slk_where="$(command -v "$slk_tool" 2>/dev/null || true)"
+  [ -n "$slk_where" ] && ln -sf "$slk_where" "$SLK_HIDE/$slk_tool"
+done
+P_SLKFLOCK="$TMP/project-suite-flock"
+make_project "$P_SLKFLOCK"
+SLK_FLOCK_MARK="$TMP/suite-flock-ran"
+SLK_FLOCK_CONF="$TMP/suite-flock.toml"
+cat >"$SLK_FLOCK_CONF" <<EOF
+default = "opencode"
+[projects]
+slkflock = "$P_SLKFLOCK"
+[tests.slkflock]
+command = "printf ran > '$SLK_FLOCK_MARK'; printf suite-ok"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_FLOCK_ST="$TMP/suite-flock-state"
+SLK_FLOCK_ERR="$(env PATH="$SLK_HIDE" HOME="$TMP" BOSS_CONFIG="$SLK_FLOCK_CONF" BOSS_STATE_DIR="$SLK_FLOCK_ST" \
+  HERDR_ENV=0 "$SLK_HIDE/bash" "$ROOT/runtime/bin/boss" test slkflock --project slkflock --json 2>&1)"; SLK_FLOCK_RC=$?
+check_eq "suite lock: missing flock exit code" "1" "$SLK_FLOCK_RC"
+check_contains "suite lock: missing flock code" "suite_lock_unavailable" "$SLK_FLOCK_ERR"
+check_eq "suite lock: missing flock runs no test" "0" "$([ -e "$SLK_FLOCK_MARK" ] && printf 1 || printf 0)"
+SLK_FLOCK_OFF_ERR="$TMP/suite-flock-off.err"
+SLK_FLOCK_OUT="$(env PATH="$SLK_HIDE" HOME="$TMP" BOSS_CONFIG="$SLK_FLOCK_CONF" BOSS_STATE_DIR="$SLK_FLOCK_ST" \
+  BOSS_SUITE_LOCK=off HERDR_ENV=0 "$SLK_HIDE/bash" "$ROOT/runtime/bin/boss" test slkflock --project slkflock --json 2>"$SLK_FLOCK_OFF_ERR")"; SLK_FLOCK_OFF_RC=$?
+check_eq "suite lock: off without flock runs" "0" "$SLK_FLOCK_OFF_RC"
+check_eq "suite lock: off without flock result" "pass" "$(printf '%s' "$SLK_FLOCK_OUT" | jq -r '.result')"
+check_eq "suite lock: off reports disabled" "false" "$(printf '%s' "$SLK_FLOCK_OUT" | jq -r '.lock.enabled')"
+check_eq "suite lock: off ran test" "1" "$([ -e "$SLK_FLOCK_MARK" ] && printf 1 || printf 0)"
+
+# 65g. Doctor and status show the lock state and holder; opt-out is not a
+# warning; env overrides config; the README snippet parses with [tests.<p>].
+P_SLKDOC="$TMP/project-suite-doc"
+make_project "$P_SLKDOC"
+make_change "$P_SLKDOC" doc-chg '- [ ] 1.1 Code.'
+SLK_DOC_CONF_OFF="$TMP/suite-doc-off.toml"
+cat >"$SLK_DOC_CONF_OFF" <<EOF
+default = "opencode"
+[projects]
+slkdoc = "$P_SLKDOC"
+[tests]
+suite_lock = false
+[tests.slkdoc]
+command = "printf doc-off"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_DOC_CONF_ON="$TMP/suite-doc-on.toml"
+cat >"$SLK_DOC_CONF_ON" <<EOF
+default = "opencode"
+[projects]
+slkdoc = "$P_SLKDOC"
+[tests.slkdoc]
+command = "printf doc-on"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_DOC_ST="$TMP/suite-doc-state"
+slk_doc_doctor() {
+  BOSS_CONFIG="$1" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" doctor --project slkdoc --json 2>/dev/null
+}
+slk_doc="$(slk_doc_doctor "$SLK_DOC_CONF_OFF")"
+check_eq "suite lock doctor: off check ok" "ok" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .status')"
+check_eq "suite lock doctor: off hint" "off" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .hint')"
+slk_doc_text="$(BOSS_CONFIG="$SLK_DOC_CONF_OFF" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" doctor --project slkdoc 2>/dev/null)"
+check_contains "suite lock doctor: text off" "suite_lock: off" "$slk_doc_text"
+slk_status_json="$(BOSS_CONFIG="$SLK_DOC_CONF_OFF" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" status --json 2>/dev/null)"
+check_eq "suite lock status: off enabled" "false" "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.enabled')"
+check_eq "suite lock status: off holder null" "true" "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.holder == null')"
+slk_status_text="$(BOSS_CONFIG="$SLK_DOC_CONF_OFF" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" status 2>/dev/null)"
+check_contains "suite lock status: text off" "suite_lock: off" "$slk_status_text"
+slk_doc="$(BOSS_CONFIG="$SLK_DOC_CONF_OFF" BOSS_SUITE_LOCK=on HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" doctor --project slkdoc --json 2>/dev/null)"
+check_contains "suite lock env: on overrides config off" "on" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .hint')"
+slk_doc="$(BOSS_CONFIG="$SLK_DOC_CONF_ON" BOSS_SUITE_LOCK=off HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" doctor --project slkdoc --json 2>/dev/null)"
+check_eq "suite lock env: off overrides config on" "off" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .hint')"
+slk_doc="$(BOSS_CONFIG="$SLK_DOC_CONF_OFF" BOSS_SUITE_LOCK=1 HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" doctor --project slkdoc --json 2>/dev/null)"
+check_contains "suite lock env: 1 enables" "on" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .hint')"
+slk_doc="$(BOSS_CONFIG="$SLK_DOC_CONF_ON" BOSS_SUITE_LOCK=0 HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" doctor --project slkdoc --json 2>/dev/null)"
+check_eq "suite lock env: 0 disables" "off" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .hint')"
+SLK_DOC_READY="$TMP/suite-doc-holder.ready"
+slk_start_holder "$SLK_DOC_ST" "$SLK_DOC_CONF_ON" "proj-holder" "hold-change" "hold-command" "$SLK_DOC_READY"
+slk_doc="$(slk_doc_doctor "$SLK_DOC_CONF_ON")"
+check_eq "suite lock doctor: held status ok" "ok" \
+  "$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .status')"
+slk_doc_hint="$(printf '%s' "$slk_doc" | jq -r '.checks[] | select(.id=="suite_lock") | .hint')"
+check_contains "suite lock doctor: held shows on" "on (holder:" "$slk_doc_hint"
+check_contains "suite lock doctor: held project" "project=proj-holder" "$slk_doc_hint"
+check_contains "suite lock doctor: held change" "change=hold-change" "$slk_doc_hint"
+check_contains "suite lock doctor: held pid" "pid=$SLK_HOLDER_PID" "$slk_doc_hint"
+check_contains "suite lock doctor: held start" "started_at=" "$slk_doc_hint"
+slk_status_json="$(BOSS_CONFIG="$SLK_DOC_CONF_ON" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" status --json 2>/dev/null)"
+check_eq "suite lock status: held enabled" "true" "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.enabled')"
+check_eq "suite lock status: held project" "proj-holder" "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.holder.project')"
+check_eq "suite lock status: held change" "hold-change" "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.holder.change')"
+check_eq "suite lock status: held pid" "$SLK_HOLDER_PID" "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.holder.pid')"
+slk_status_text="$(BOSS_CONFIG="$SLK_DOC_CONF_ON" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" status 2>/dev/null)"
+check_contains "suite lock status: text held" "suite_lock: on (holder:" "$slk_status_text"
+check_contains "suite lock status: text holder change" "change=hold-change" "$slk_status_text"
+slk_stop_holder
+slk_status_json="$(BOSS_CONFIG="$SLK_DOC_CONF_ON" HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_DOC_ST" status --json 2>/dev/null)"
+check_eq "suite lock status: crash holder is null" "true" \
+  "$(printf '%s' "$slk_status_json" | jq -r '.suite_lock.holder == null')"
+
+# The README snippet parses together with existing [tests.<project>] tables.
+SLK_README_SNIPPET="$(awk '/^### Shared suite lock/{f=1} f && /^```toml$/{inb=1; next} inb && /^```$/{exit} inb{print}' "$ROOT/README.md")"
+check_contains "suite lock README: key" "suite_lock = false" "$SLK_README_SNIPPET"
+check_contains "suite lock README: project table" "[tests.shop]" "$SLK_README_SNIPPET"
+check_contains "suite lock README: env opt-out" "BOSS_SUITE_LOCK=off" "$(cat "$ROOT/README.md")"
+check_contains "suite lock README: fast server" "fast server" "$(cat "$ROOT/README.md")"
+SLK_README_CONF="$TMP/suite-lock-readme.toml"
+{
+  printf 'default = "opencode"\n[projects]\ntg = "%s"\n' "$P_TG"
+  printf '%s\n' "$SLK_README_SNIPPET"
+  printf '[runners.opencode]\nkind = "opencode"\nargs = []\napply = "/opsx-apply {change}"\n'
+} >"$SLK_README_CONF"
+slk_cfg_out="$(BOSS_CONFIG="$SLK_README_CONF" run_boss config-json 2>/dev/null)"
+check_eq "suite lock README: suite_lock parses" "false" "$(printf '%s' "$slk_cfg_out" | jq -r '.tests.suite_lock')"
+check_eq "suite lock README: project table coexists" "npx vitest run" \
+  "$(printf '%s' "$slk_cfg_out" | jq -r '.tests.shop.command')"
+
+# 65h. boss test: worktree vs checkout, JSON/lock fields, no Herdr claim,
+# streaming, exit codes and test_command_missing.
+P_SLKWT="$TMP/project-suite-test-base"
+make_project "$P_SLKWT"
+make_change "$P_SLKWT" wt-chg '- [ ] 1.1 Code.'
+SLK_TEST_WT="$TMP/suite-test-worktree"
+mkdir -p "$SLK_TEST_WT/tests" "$SLK_TEST_WT/openspec/changes"
+printf '#!/bin/sh\nprintf "worktree-ran\\n"\n' >"$SLK_TEST_WT/tests/run.sh"
+chmod +x "$SLK_TEST_WT/tests/run.sh"
+SLK_TEST_CONF="$TMP/suite-test.toml"
+cat >"$SLK_TEST_CONF" <<EOF
+default = "opencode"
+[projects]
+slktest = "$P_SLKWT"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_TEST_ST="$TMP/suite-test-state"
+mkdir -p "$SLK_TEST_ST/applies"
+jq -n --arg p "$P_SLKWT" --arg w "$SLK_TEST_WT" --arg c "wt-chg" \
+  '{change:$c,project:$p,worktree:$w,agent:"apply-wt-chg",pane_id:null,tab_id:null,workspace_id:"ws-1",waiter_pid:null,merge_state:"none",merged:false,merge_test:"not_run"}' \
+  >"$SLK_TEST_ST/applies/$(run_lib sha1_hex "$P_SLKWT")-wt-chg.json"
+SLK_TEST_ERR="$TMP/suite-test.err"
+SLK_TEST_OUT="$(slk_boss_nh "$SLK_TEST_ST" "$SLK_TEST_CONF" test wt-chg --project slktest --json 2>"$SLK_TEST_ERR")"; SLK_TEST_RC=$?
+check_eq "boss test: worktree exit code" "0" "$SLK_TEST_RC"
+check_eq "boss test: worktree result" "pass" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.result')"
+check_eq "boss test: worktree command" "./tests/run.sh" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.command')"
+check_eq "boss test: worktree root" "$(run_lib canonical_path "$SLK_TEST_WT")" \
+  "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.root')"
+check_eq "boss test: worktree timeout" "300" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.timeout_s')"
+check_eq "boss test: worktree exit_code" "0" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.exit_code')"
+check_eq "boss test: worktree log exists" "1" \
+  "$([ -f "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.log')" ] && printf 1 || printf 0)"
+check_contains "boss test: worktree streamed output" "worktree-ran" "$(cat "$SLK_TEST_ERR")"
+check_eq "boss test: lock enabled" "true" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.lock.enabled')"
+check_eq "boss test: lock acquired" "true" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.lock.acquired')"
+check_eq "boss test: lock path" "$SLK_TEST_ST/locks/suite.lock" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.lock.path')"
+check_eq "boss test: lock wait default" "3600" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.lock.wait_timeout_s')"
+check_eq "boss test: no Herdr claim" "0" "$([ -e "$SLK_TEST_ST/bosses" ] && printf 1 || printf 0)"
+SLK_TEST_OUT="$(cd "$SLK_TEST_WT" && env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_TEST_CONF" \
+  BOSS_STATE_DIR="$SLK_TEST_ST" HERDR_ENV=0 bash "$ROOT/runtime/bin/boss" test wt-chg --json 2>/dev/null)"
+check_eq "boss test: from worktree maps base" "$(run_lib canonical_path "$SLK_TEST_WT")" \
+  "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.root')"
+check_eq "boss test: from worktree result" "pass" "$(printf '%s' "$SLK_TEST_OUT" | jq -r '.result')"
+
+P_SLKMISS="$TMP/project-suite-missing"
+make_project "$P_SLKMISS"
+SLK_MISS_CONF="$TMP/suite-missing.toml"
+cat >"$SLK_MISS_CONF" <<EOF
+default = "opencode"
+[projects]
+slkmiss = "$P_SLKMISS"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_MISS_ST="$TMP/suite-missing-state"
+SLK_MISS_ERR="$(slk_boss_nh "$SLK_MISS_ST" "$SLK_MISS_CONF" test --project slkmiss --json 2>&1)"; SLK_MISS_RC=$?
+check_eq "boss test: missing command exit code" "1" "$SLK_MISS_RC"
+check_contains "boss test: missing command code" "test_command_missing" "$SLK_MISS_ERR"
+check_eq "boss test: missing command opens no lock" "0" \
+  "$([ -e "$SLK_MISS_ST/locks/suite.lock" ] && printf 1 || printf 0)"
+
+P_SLKRUN="$TMP/project-suite-run"
+make_project "$P_SLKRUN"
+SLK_RUN_CONF="$TMP/suite-run.toml"
+cat >"$SLK_RUN_CONF" <<EOF
+default = "opencode"
+[projects]
+slkrun = "$P_SLKRUN"
+[tests.slkrun]
+command = "printf out; printf err >&2"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_RUN_ST="$TMP/suite-run-state"
+SLK_RUN_ERR="$TMP/suite-run.err"
+SLK_RUN_OUT="$(BOSS_SUITE_LOCK_TIMEOUT_S=5 slk_boss_nh "$SLK_RUN_ST" "$SLK_RUN_CONF" test --project slkrun --json 2>"$SLK_RUN_ERR")"; SLK_RUN_RC=$?
+check_eq "boss test: base checkout exit code" "0" "$SLK_RUN_RC"
+check_eq "boss test: base checkout result" "pass" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.result')"
+check_eq "boss test: base checkout root" "$(run_lib canonical_path "$P_SLKRUN")" \
+  "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.root')"
+check_eq "boss test: base checkout command" "printf out; printf err >&2" \
+  "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.command')"
+check_eq "boss test: base checkout timeout_s" "5" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.timeout_s')"
+check_eq "boss test: env lock wait timeout" "5" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.lock.wait_timeout_s')"
+check_contains "boss test: streamed stdout json" "out" "$(cat "$SLK_RUN_ERR")"
+check_contains "boss test: streamed stderr json" "err" "$(cat "$SLK_RUN_ERR")"
+SLK_RUN_STREAM="$(slk_boss_nh "$SLK_RUN_ST" "$SLK_RUN_CONF" test --project slkrun 2>/dev/null)"
+check_contains "boss test: non-json streamed output" "outerr" "$SLK_RUN_STREAM"
+sed -i 's/command = "printf out; printf err >&2"/command = "exit 1"/' "$SLK_RUN_CONF" 2>/dev/null \
+  || python3 - "$SLK_RUN_CONF" <<'PY'
+import sys
+p = sys.argv[1]
+s = open(p).read().replace('command = "printf out; printf err >&2"', 'command = "exit 1"')
+open(p, "w").write(s)
+PY
+SLK_RUN_OUT="$(slk_boss_nh "$SLK_RUN_ST" "$SLK_RUN_CONF" test --project slkrun --json 2>/dev/null)"; SLK_RUN_RC=$?
+check_eq "boss test: fail exit code" "1" "$SLK_RUN_RC"
+check_eq "boss test: fail result" "fail" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.result')"
+check_eq "boss test: fail json exit_code" "1" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.exit_code')"
+cat >"$SLK_RUN_CONF" <<EOF
+default = "opencode"
+[projects]
+slkrun = "$P_SLKRUN"
+[tests.slkrun]
+command = "printf start; sleep 2"
+timeout_s = 1
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_RUN_OUT="$(slk_boss_nh "$SLK_RUN_ST" "$SLK_RUN_CONF" test --project slkrun --json 2>/dev/null)"; SLK_RUN_RC=$?
+check_eq "boss test: timeout exit code" "124" "$SLK_RUN_RC"
+check_eq "boss test: timeout result" "timeout" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.result')"
+check_eq "boss test: timeout json exit_code" "124" "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.exit_code')"
+check_contains "boss test: timeout log" "start" "$(cat "$(printf '%s' "$SLK_RUN_OUT" | jq -r '.log')" 2>/dev/null)"
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_RUN_CONF" BOSS_STATE_DIR="$SLK_RUN_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "p" "c" "cmd" 0 >/dev/null 2>&1; then ok
+else bad "boss test: lock not released after timeout"; fi
+
+# 65i. boss test lock semantics: two concurrent runs serialize; busy waits and
+# fails with suite_busy; disabled lock runs unlocked; env wins over config.
+P_SLKSER="$TMP/project-suite-serialize"
+make_project "$P_SLKSER"
+SLK_SER_ORDER="$TMP/suite-serialize-order"
+mkdir -p "$P_SLKSER/tests"
+cat >"$P_SLKSER/tests/run.sh" <<EOF
+#!/bin/sh
+printf 'start %s\n' "\$\$" >> "$SLK_SER_ORDER"
+sleep 1
+printf 'end %s\n' "\$\$" >> "$SLK_SER_ORDER"
+EOF
+chmod +x "$P_SLKSER/tests/run.sh"
+SLK_SER_CONF="$TMP/suite-serialize.toml"
+cat >"$SLK_SER_CONF" <<EOF
+default = "opencode"
+[projects]
+slkser = "$P_SLKSER"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_SER_ST="$TMP/suite-serialize-state"
+(slk_boss_nh "$SLK_SER_ST" "$SLK_SER_CONF" test --project slkser --json >"$TMP/slk-ser1.out" 2>"$TMP/slk-ser1.err"; printf '%s' "$?" >"$TMP/slk-ser1.rc") &
+SLK_SER_P1=$!
+(slk_boss_nh "$SLK_SER_ST" "$SLK_SER_CONF" test --project slkser --json >"$TMP/slk-ser2.out" 2>"$TMP/slk-ser2.err"; printf '%s' "$?" >"$TMP/slk-ser2.rc") &
+SLK_SER_P2=$!
+wait "$SLK_SER_P1" "$SLK_SER_P2"
+check_eq "suite lock serialize: first rc" "0" "$(cat "$TMP/slk-ser1.rc" 2>/dev/null)"
+check_eq "suite lock serialize: second rc" "0" "$(cat "$TMP/slk-ser2.rc" 2>/dev/null)"
+check_eq "suite lock serialize: first result" "pass" "$(jq -r '.result' "$TMP/slk-ser1.out" 2>/dev/null)"
+check_eq "suite lock serialize: second result" "pass" "$(jq -r '.result' "$TMP/slk-ser2.out" 2>/dev/null)"
+check_eq "suite lock serialize: order lines" "4" "$(wc -l <"$SLK_SER_ORDER" 2>/dev/null | tr -d ' ')"
+check_eq "suite lock serialize: start,end,start,end" "start end start end" \
+  "$(awk '{printf "%s%s", $1, (NR==4 ? "" : " ")}' "$SLK_SER_ORDER" 2>/dev/null)"
+
+P_SLKBUSY="$TMP/project-suite-busy"
+make_project "$P_SLKBUSY"
+SLK_BUSY_MARK="$TMP/suite-busy-ran"
+SLK_BUSY_CONF="$TMP/suite-busy.toml"
+cat >"$SLK_BUSY_CONF" <<EOF
+default = "opencode"
+[projects]
+slkbusy = "$P_SLKBUSY"
+[tests.slkbusy]
+command = "printf ran > '$SLK_BUSY_MARK'; printf busy-ok"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_BUSY_OFF_CONF="$TMP/suite-busy-off.toml"
+cat >"$SLK_BUSY_OFF_CONF" <<EOF
+default = "opencode"
+[projects]
+slkbusy = "$P_SLKBUSY"
+[tests]
+suite_lock = false
+[tests.slkbusy]
+command = "printf ran > '$SLK_BUSY_MARK'; printf busy-ok"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_BUSY_ST="$TMP/suite-busy-state"
+SLK_BUSY_READY="$TMP/suite-busy-holder.ready"
+slk_start_holder "$SLK_BUSY_ST" "$SLK_BUSY_CONF" "proj-busy" "hold-busy" "apply-suite" "$SLK_BUSY_READY"
+rm -f "$SLK_BUSY_MARK"
+SLK_BUSY_ERR="$TMP/suite-busy.err"
+SLK_BUSY_OUT="$(BOSS_CONFIG="$SLK_BUSY_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=1 \
+  slk_boss_nh "$SLK_BUSY_ST" "$SLK_BUSY_CONF" test slkbusy --project slkbusy --json 2>"$SLK_BUSY_ERR")"; SLK_BUSY_RC=$?
+check_eq "boss test busy: exit code" "1" "$SLK_BUSY_RC"
+check_contains "boss test busy: code" "suite_busy" "$(cat "$SLK_BUSY_ERR")"
+check_contains "boss test busy: waiting message" "waiting for suite lock held by" "$(cat "$SLK_BUSY_ERR")"
+check_contains "boss test busy: holder project" "project=proj-busy" "$(cat "$SLK_BUSY_ERR")"
+check_contains "boss test busy: holder change" "change=hold-busy" "$(cat "$SLK_BUSY_ERR")"
+check_contains "boss test busy: holder pid" "pid=$SLK_HOLDER_PID" "$(cat "$SLK_BUSY_ERR")"
+check_eq "boss test busy: ran no test" "0" "$([ -e "$SLK_BUSY_MARK" ] && printf 1 || printf 0)"
+SLK_BUSY_OUT="$(BOSS_CONFIG="$SLK_BUSY_OFF_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=0 \
+  slk_boss_nh "$SLK_BUSY_ST" "$SLK_BUSY_OFF_CONF" test slkbusy --project slkbusy --json 2>"$SLK_BUSY_ERR")"; SLK_BUSY_RC=$?
+check_eq "boss test disabled: runs unlocked" "0" "$SLK_BUSY_RC"
+check_eq "boss test disabled: result" "pass" "$(printf '%s' "$SLK_BUSY_OUT" | jq -r '.result')"
+check_eq "boss test disabled: lock false" "false" "$(printf '%s' "$SLK_BUSY_OUT" | jq -r '.lock.enabled')"
+check_eq "boss test disabled: no lock path" "null" "$(printf '%s' "$SLK_BUSY_OUT" | jq -r '.lock.path')"
+check_eq "boss test disabled: not acquired" "false" "$(printf '%s' "$SLK_BUSY_OUT" | jq -r '.lock.acquired')"
+check_eq "boss test disabled: ran test" "1" "$([ -e "$SLK_BUSY_MARK" ] && printf 1 || printf 0)"
+check_not_contains "boss test disabled: no wait" "waiting for suite lock" "$(cat "$SLK_BUSY_ERR")"
+rm -f "$SLK_BUSY_MARK"
+SLK_BUSY_ON_ERR="$(BOSS_CONFIG="$SLK_BUSY_OFF_CONF" BOSS_SUITE_LOCK=on BOSS_SUITE_LOCK_TIMEOUT_S=1 \
+  slk_boss_nh "$SLK_BUSY_ST" "$SLK_BUSY_OFF_CONF" test slkbusy --project slkbusy --json 2>&1)"; SLK_BUSY_RC=$?
+check_eq "boss test env: on wins over config off" "1" "$SLK_BUSY_RC"
+check_contains "boss test env: on suites busy" "suite_busy" "$SLK_BUSY_ON_ERR"
+check_eq "boss test env: on ran no test" "0" "$([ -e "$SLK_BUSY_MARK" ] && printf 1 || printf 0)"
+SLK_BUSY_OUT="$(BOSS_CONFIG="$SLK_BUSY_CONF" BOSS_SUITE_LOCK=off BOSS_SUITE_LOCK_TIMEOUT_S=0 \
+  slk_boss_nh "$SLK_BUSY_ST" "$SLK_BUSY_CONF" test slkbusy --project slkbusy --json 2>"$SLK_BUSY_ERR")"; SLK_BUSY_RC=$?
+check_eq "boss test env: off wins over config on" "0" "$SLK_BUSY_RC"
+check_eq "boss test env: off result" "pass" "$(printf '%s' "$SLK_BUSY_OUT" | jq -r '.result')"
+check_eq "boss test env: off lock false" "false" "$(printf '%s' "$SLK_BUSY_OUT" | jq -r '.lock.enabled')"
+slk_stop_holder
+
+# 65j. boss finish holds the suite lock across the merge and the base test;
+# suite_busy stops before merging; normal pass/fail/timeout release it; lock
+# wait is not counted against the test timeout; opt-out skips the lock.
+P_SLKFIN="$TMP/project-suite-finish"
+make_git_project "$P_SLKFIN"
+make_change "$P_SLKFIN" slk-fin '- [ ] 1.1 Code.'
+plan_commit "$P_SLKFIN" slk-fin >/dev/null
+SLK_FIN_CONF="$TMP/suite-fin.toml"
+cat >"$SLK_FIN_CONF" <<EOF
+default = "opencode"
+[projects]
+slkfin = "$P_SLKFIN"
+[tests.slkfin]
+command = "printf finish-passed"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+[missions]
+worktrees = "auto"
+EOF
+SLK_FIN_ST="$TMP/suite-fin-state"; mkdir -p "$SLK_FIN_ST"
+SLK_FIN_OUT="$(BOSS_CONFIG="$SLK_FIN_CONF" run_boss_state "$SLK_FIN_ST" dispatch slk-fin --project slkfin --worktree)"
+SLK_FIN_WT="$(printf '%s' "$SLK_FIN_OUT" | jq -r '.worktree')"
+if [ -z "$SLK_FIN_WT" ] || [ ! -d "$SLK_FIN_WT" ]; then bad "suite finish: no worktree"; SLK_FIN_WT="$TMP/missing-suite-fin-wt"; fi
+printf 'fin\n' >"$SLK_FIN_WT/fin.txt"
+git -C "$SLK_FIN_WT" add -A 2>/dev/null; git -C "$SLK_FIN_WT" commit -qm "finish work" 2>/dev/null
+SLK_FIN_SF="$SLK_FIN_ST/applies/$(run_lib sha1_hex "$P_SLKFIN")-slk-fin.json"
+SLK_FIN_HEAD="$(git -C "$P_SLKFIN" rev-parse HEAD)"
+SLK_FIN_READY="$TMP/suite-fin-holder.ready"
+slk_start_holder "$SLK_FIN_ST" "$SLK_FIN_CONF" "$P_SLKFIN" "slk-fin" "finish-suite" "$SLK_FIN_READY"
+SLK_FIN_ERR="$(BOSS_CONFIG="$SLK_FIN_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=1 \
+  HERDR_LIVE_PANES=pane-slk-fin run_boss_fail_state "$SLK_FIN_ST" finish slk-fin --project "$P_SLKFIN")"; SLK_FIN_RC=$?
+check_eq "suite finish busy: exit code" "1" "$SLK_FIN_RC"
+check_contains "suite finish busy: code" "suite_busy" "$SLK_FIN_ERR"
+check_eq "suite finish busy: base not merged" "$SLK_FIN_HEAD" "$(git -C "$P_SLKFIN" rev-parse HEAD)"
+check_eq "suite finish busy: base has no change file" "0" "$([ -e "$P_SLKFIN/fin.txt" ] && printf 1 || printf 0)"
+check_eq "suite finish busy: state untouched merge_state" "none" "$(jq -r '.merge_state' "$SLK_FIN_SF" 2>/dev/null)"
+check_eq "suite finish busy: state untouched merged" "false" "$(jq -r '.merged' "$SLK_FIN_SF" 2>/dev/null)"
+check_eq "suite finish busy: worktree kept" "1" "$([ -d "$SLK_FIN_WT" ] && printf 1 || printf 0)"
+slk_stop_holder
+sleep 0.2
+SLK_FIN_OUT="$(BOSS_CONFIG="$SLK_FIN_CONF" run_boss_state "$SLK_FIN_ST" finish slk-fin --project "$P_SLKFIN")"
+check_eq "suite finish: pass finishes" "finished" "$(printf '%s' "$SLK_FIN_OUT" | jq -r '.status')"
+check_eq "suite finish: pass merged base" "1" "$([ -e "$P_SLKFIN/fin.txt" ] && printf 1 || printf 0)"
+check_eq "suite finish: pass removes worktree" "0" "$([ -e "$SLK_FIN_WT" ] && printf 1 || printf 0)"
+check_eq "suite finish: pass removes state" "0" "$([ -f "$SLK_FIN_SF" ] && printf 1 || printf 0)"
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_FIN_CONF" BOSS_STATE_DIR="$SLK_FIN_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "p" "c" "cmd" 0 >/dev/null 2>&1; then ok
+else bad "suite finish: lock not released after pass"; fi
+
+# Finish fail and timeout leave the state and release the lock.
+P_SLKFINB="$TMP/project-suite-finish-base"
+make_project "$P_SLKFINB"
+make_change "$P_SLKFINB" slk-finb '- [ ] 1.1 Code.'
+SLK_FINB_CONF="$TMP/suite-fin-base.toml"
+cat >"$SLK_FINB_CONF" <<EOF
+default = "opencode"
+[projects]
+slkfinb = "$P_SLKFINB"
+[tests.slkfinb]
+command = "exit 1"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_FINB_ST="$TMP/suite-fin-base-state"; mkdir -p "$SLK_FINB_ST"
+SLK_FINB_OUT="$(BOSS_CONFIG="$SLK_FINB_CONF" run_boss_state "$SLK_FINB_ST" dispatch slk-finb --project "$P_SLKFINB")"
+check_eq "suite finish base: dispatch base checkout" "null" "$(printf '%s' "$SLK_FINB_OUT" | jq -r '.worktree')"
+SLK_FINB_SF="$SLK_FINB_ST/applies/$(run_lib sha1_hex "$P_SLKFINB")-slk-finb.json"
+SLK_FINB_ERR="$(BOSS_CONFIG="$SLK_FINB_CONF" run_boss_fail_state "$SLK_FINB_ST" finish slk-finb --project "$P_SLKFINB")"
+check_contains "suite finish fail: code" "merge_test_failed" "$SLK_FINB_ERR"
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_FINB_CONF" BOSS_STATE_DIR="$SLK_FINB_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "p" "c" "cmd" 0 >/dev/null 2>&1; then ok
+else bad "suite finish: lock not released after fail"; fi
+cat >"$SLK_FINB_CONF" <<EOF
+default = "opencode"
+[projects]
+slkfinb = "$P_SLKFINB"
+[tests.slkfinb]
+command = "printf start; sleep 2"
+timeout_s = 1
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_FINB_ERR="$(BOSS_CONFIG="$SLK_FINB_CONF" run_boss_fail_state "$SLK_FINB_ST" finish slk-finb --project "$P_SLKFINB")"
+check_contains "suite finish timeout: code" "merge_test_timeout" "$SLK_FINB_ERR"
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_FINB_CONF" BOSS_STATE_DIR="$SLK_FINB_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "p" "c" "cmd" 0 >/dev/null 2>&1; then ok
+else bad "suite finish: lock not released after timeout"; fi
+
+# Lock wait does not count against the test timeout.
+P_SLKFINW="$TMP/project-suite-finish-wait"
+make_git_project "$P_SLKFINW"
+make_change "$P_SLKFINW" slk-finw '- [ ] 1.1 Code.'
+plan_commit "$P_SLKFINW" slk-finw >/dev/null
+SLK_FINW_CONF="$TMP/suite-fin-wait.toml"
+cat >"$SLK_FINW_CONF" <<EOF
+default = "opencode"
+[projects]
+slkfinw = "$P_SLKFINW"
+[tests.slkfinw]
+command = "sleep 1; printf waited-then-passed"
+timeout_s = 2
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+[missions]
+worktrees = "auto"
+EOF
+SLK_FINW_ST="$TMP/suite-fin-wait-state"; mkdir -p "$SLK_FINW_ST"
+SLK_FINW_OUT="$(BOSS_CONFIG="$SLK_FINW_CONF" run_boss_state "$SLK_FINW_ST" dispatch slk-finw --project slkfinw --worktree)"
+SLK_FINW_WT="$(printf '%s' "$SLK_FINW_OUT" | jq -r '.worktree')"
+if [ -z "$SLK_FINW_WT" ] || [ ! -d "$SLK_FINW_WT" ]; then bad "suite finish wait: no worktree"; SLK_FINW_WT="$TMP/missing-suite-finw-wt"; fi
+printf 'wait\n' >"$SLK_FINW_WT/wait.txt"
+git -C "$SLK_FINW_WT" add -A 2>/dev/null; git -C "$SLK_FINW_WT" commit -qm "wait work" 2>/dev/null
+SLK_FINW_READY="$TMP/suite-finw-holder.ready"
+slk_start_holder "$SLK_FINW_ST" "$SLK_FINW_CONF" "$P_SLKFINW" "slk-finw" "waiter-suite" "$SLK_FINW_READY" 2
+SLK_FINW_ERR="$TMP/suite-finw.err"
+SLK_FINW_OUT="$(BOSS_CONFIG="$SLK_FINW_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=10 \
+  run_boss_state "$SLK_FINW_ST" finish slk-finw --project "$P_SLKFINW" 2>"$SLK_FINW_ERR")"
+SLK_FINW_RC=$?
+check_contains "suite finish wait: reports holder" "waiting for suite lock held by" "$(cat "$SLK_FINW_ERR")"
+check_eq "suite finish wait: lock wait does not count as test timeout" "finished" \
+  "$(printf '%s' "$SLK_FINW_OUT" | jq -r '.status')"
+wait "$SLK_HOLDER_PID" 2>/dev/null || true
+
+# Finish opt-out with config suite_lock = false while another suite holds the
+# lock.
+P_SLKFINOFF="$TMP/project-suite-finish-off"
+make_project "$P_SLKFINOFF"
+make_change "$P_SLKFINOFF" slk-finoff '- [ ] 1.1 Code.'
+SLK_FINOFF_CONF="$TMP/suite-fin-off.toml"
+cat >"$SLK_FINOFF_CONF" <<EOF
+default = "opencode"
+[projects]
+slkfinoff = "$P_SLKFINOFF"
+[tests]
+suite_lock = false
+[tests.slkfinoff]
+command = "printf off-ok"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_FINOFF_ST="$TMP/suite-fin-off-state"; mkdir -p "$SLK_FINOFF_ST"
+BOSS_CONFIG="$SLK_FINOFF_CONF" run_boss_state "$SLK_FINOFF_ST" dispatch slk-finoff --project "$P_SLKFINOFF" >/dev/null
+SLK_FINOFF_READY="$TMP/suite-finoff-holder.ready"
+slk_start_holder "$SLK_FINOFF_ST" "$SLK_FINOFF_CONF" "other" "other-change" "other-suite" "$SLK_FINOFF_READY"
+SLK_FINOFF_OUT="$(BOSS_CONFIG="$SLK_FINOFF_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=0 \
+  run_boss_state "$SLK_FINOFF_ST" finish slk-finoff --project "$P_SLKFINOFF" 2>/dev/null)"
+check_eq "suite finish opt-out: finishes unlocked" "finished" \
+  "$(printf '%s' "$SLK_FINOFF_OUT" | jq -r '.status')"
+slk_stop_holder
+
+# 65k. boss review holds the suite lock around its test run: waits for an
+# apply test, reports suite_busy without a test failure, releases on failure,
+# and skips the lock when disabled.
+P_SLKREV="$TMP/project-suite-review"
+make_project "$P_SLKREV"
+make_change "$P_SLKREV" slk-rev '- [ ] 1.1 Code.'
+SLK_REV_MARK="$TMP/suite-review-ran"
+SLK_REV_CONF="$TMP/suite-review.toml"
+cat >"$SLK_REV_CONF" <<EOF
+default = "opencode"
+[projects]
+slkrev = "$P_SLKREV"
+[tests.slkrev]
+command = "printf review-ran > '$SLK_REV_MARK'; sleep 1; printf review-passed"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_REV_ST="$TMP/suite-review-state"
+make_review_state "$SLK_REV_ST" "$P_SLKREV" slk-rev
+SLK_REV_SF="$SLK_REV_ST/applies/$(run_lib sha1_hex "$P_SLKREV")-slk-rev.json"
+SLK_REV_READY="$TMP/suite-rev-holder.ready"
+slk_start_holder "$SLK_REV_ST" "$SLK_REV_CONF" "$P_SLKREV" "slk-rev" "apply-test" "$SLK_REV_READY" 1.5
+SLK_REV_ERR="$TMP/suite-review.err"
+SLK_REV_OUT="$(BOSS_CONFIG="$SLK_REV_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=10 \
+  HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_REV_ST" review slk-rev --project "$P_SLKREV" --json 2>"$SLK_REV_ERR")"
+check_eq "suite review wait: tests pass" "pass" "$(printf '%s' "$SLK_REV_OUT" | jq -r '.quality.tests.result')"
+check_contains "suite review wait: waited for holder" "waiting for suite lock held by" "$(cat "$SLK_REV_ERR")"
+check_contains "suite review wait: holder named" "change=slk-rev" "$(cat "$SLK_REV_ERR")"
+check_eq "suite review wait: test ran after release" "review-ran" "$(cat "$SLK_REV_MARK" 2>/dev/null)"
+wait "$SLK_HOLDER_PID" 2>/dev/null || true
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_REV_CONF" BOSS_STATE_DIR="$SLK_REV_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "p" "c" "cmd" 0 >/dev/null 2>&1; then ok
+else bad "suite review: lock not released after pass"; fi
+
+rm -f "$SLK_REV_MARK"
+SLK_REV_READY="$TMP/suite-rev-busy.ready"
+slk_start_holder "$SLK_REV_ST" "$SLK_REV_CONF" "$P_SLKREV" "slk-rev" "apply-test" "$SLK_REV_READY"
+cp "$SLK_REV_SF" "$TMP/suite-rev-state.before"
+SLK_REV_ERR="$(BOSS_CONFIG="$SLK_REV_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=1 \
+  HERDR_AGENTS_JSON='[]' run_boss_fail_state "$SLK_REV_ST" review slk-rev --project "$P_SLKREV" --json 2>&1)"
+check_contains "suite review busy: code" "suite_busy" "$SLK_REV_ERR"
+check_eq "suite review busy: test not run" "0" "$([ -e "$SLK_REV_MARK" ] && printf 1 || printf 0)"
+if cmp -s "$SLK_REV_SF" "$TMP/suite-rev-state.before"; then ok; else bad "suite review busy: state changed"; fi
+slk_stop_holder
+
+cat >"$SLK_REV_CONF" <<EOF
+default = "opencode"
+[projects]
+slkrev = "$P_SLKREV"
+[tests.slkrev]
+command = "exit 1"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_REV_OUT="$(BOSS_CONFIG="$SLK_REV_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=1 \
+  HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_REV_ST" review slk-rev --project "$P_SLKREV" --json 2>/dev/null)"
+check_eq "suite review fail: tests fail" "fail" "$(printf '%s' "$SLK_REV_OUT" | jq -r '.quality.tests.result')"
+if env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$SLK_REV_CONF" BOSS_STATE_DIR="$SLK_REV_ST" \
+    BOSS_SUITE_LOCK=on bash "$SLK_TRY_SCRIPT" "$ROOT" "p" "c" "cmd" 0 >/dev/null 2>&1; then ok
+else bad "suite review: lock not released after failure"; fi
+
+rm -f "$SLK_REV_MARK"
+SLK_REV_OFF_CONF="$TMP/suite-review-off.toml"
+cat >"$SLK_REV_OFF_CONF" <<EOF
+default = "opencode"
+[projects]
+slkrev = "$P_SLKREV"
+[tests]
+suite_lock = false
+[tests.slkrev]
+command = "printf review-off > '$SLK_REV_MARK'; printf review-off-passed"
+timeout_s = 5
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_REV_READY="$TMP/suite-rev-off.ready"
+slk_start_holder "$SLK_REV_ST" "$SLK_REV_OFF_CONF" "other" "other-change" "other-suite" "$SLK_REV_READY"
+SLK_REV_OUT="$(BOSS_CONFIG="$SLK_REV_OFF_CONF" BOSS_SUITE_LOCK_TIMEOUT_S=0 \
+  HERDR_AGENTS_JSON='[]' run_boss_state "$SLK_REV_ST" review slk-rev --project "$P_SLKREV" --json 2>/dev/null)"
+check_eq "suite review opt-out: tests pass unlocked" "pass" "$(printf '%s' "$SLK_REV_OUT" | jq -r '.quality.tests.result')"
+check_eq "suite review opt-out: test ran" "review-off" "$(cat "$SLK_REV_MARK" 2>/dev/null)"
+slk_stop_holder
+
 # 65d. A timed-out apply consumes a slot and status names it separately.
 TGC_ST="$TMP/test-timeout-count-state"
 mkdir -p "$TGC_ST/applies"
@@ -4771,7 +5465,7 @@ mkdir -p "$IR"
 if out="$(install_in "$IR")"; then ok; else bad "installer runtime: run failed: $out"; fi
 check_contains "installer runtime: install reported" "installed the boss runtime into" "$out"
 for name in boss boss-lib.sh boss-waiter boss-apply.sh boss-status.sh \
-  boss-review.sh boss-run.sh boss-doctor.sh boss-mission.sh; do
+  boss-review.sh boss-run.sh boss-doctor.sh boss-mission.sh boss-test.sh; do
   if [ -x "$IR/.local/bin/$name" ] && [ ! -L "$IR/.local/bin/$name" ]; then ok; else
     bad "installer runtime: $name is missing, not executable or a symlink"
   fi
@@ -5992,7 +6686,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.9.0" "1.9.0" "$out"
+check_contains "runtime: --version names 1.10.0" "1.10.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
