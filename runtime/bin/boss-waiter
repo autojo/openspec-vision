@@ -25,10 +25,218 @@ BOSS_LIB_DIR="$(cd "$(dirname "$BOSS_SELF")" && pwd -P)" || exit 1
 BIN_DIR="$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")"
 unset BOSS_SELF BOSS_LINK BOSS_LIB_DIR
 
+# --- review role: one-shot wake ------------------------------------------
+# A review sidecar carries role "review". Unlike the apply waiter, the review
+# waiter wakes the dispatcher once for its round, with the verdict JSON and
+# the review file, and exits. A later round is armed by a new review start.
+
+# review_verdict_of <path> -- clean, findings, missing or invalid.
+review_verdict_of() {
+  local file="$1" verdict
+  if [ ! -f "$file" ]; then
+    printf 'missing'
+    return 0
+  fi
+  verdict="$(jq -r '.verdict // empty' "$file" 2>/dev/null || true)"
+  case "$verdict" in
+    clean|findings) printf '%s' "$verdict" ;;
+    *) printf 'invalid' ;;
+  esac
+}
+
+# review_agent_status <pane> -- Herdr agent status, or gone/unknown.
+review_agent_status() {
+  local pane="$1" out
+  if out="$(herdr agent get "$pane" 2>&1)"; then
+    printf '%s' "$out" | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || printf 'unknown'
+  elif boss_agent_alive_pane "$(boss_agents)" "$pane"; then
+    printf 'unknown'
+  else
+    printf 'gone'
+  fi
+}
+
+# review_wait_settled <pane> <sidecar> <round> -- wait for one settled state.
+# Returns 0 settled, 2 round changed/sidecar gone, 3 agent gone.
+review_wait_settled() {
+  local pane="$1" sf="$2" round="$3" out_file rc out code cur_round child_pid
+  while :; do
+    [ -f "$sf" ] || return 2
+    cur_round="$(jq -r '.round // 1' "$sf" 2>/dev/null || printf 1)"
+    [ "$cur_round" = "$round" ] || return 2
+    out_file="$(mktemp)"
+    herdr agent wait "$pane" >"$out_file" 2>&1 &
+    child_pid=$!
+    wait "$child_pid"
+    rc=$?
+    out="$(cat "$out_file")"
+    rm -f "$out_file"
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    code="$(printf '%s' "$out" | jq -r '.error.code // "wait_failed"' 2>/dev/null || true)"
+    if herdr agent get "$pane" >/dev/null 2>&1 \
+       || boss_agent_alive_pane "$(boss_agents)" "$pane"; then
+      log "review agent wait failed: $code; pane $pane still hosts an agent, retrying"
+      sleep 1
+      continue
+    fi
+    log "review agent wait failed: $code (no agent on pane $pane)"
+    return 3
+  done
+}
+
+# review_waiter_update <sidecar> <jq-filter> [<jq-args>...] -- locked atomic
+# read-modify-write of the review sidecar.
+review_waiter_update() {
+  local sf="$1" filter="$2" tmp lock acquired=0
+  shift 2
+  lock="$(state_lock "$sf")"
+  if lock_acquire "$lock"; then acquired=1; else log "warning: review state lock busy; updating without it"; fi
+  tmp="$(mktemp)"
+  if jq "$@" "$filter" "$sf" >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$sf"
+  else
+    rm -f "$tmp"
+    log "warning: could not update review sidecar $sf"
+  fi
+  [ "$acquired" -eq 1 ] && lock_release "$lock"
+  return 0
+}
+
+review_waiter_main() {
+  local sf="$1"
+  local change project agent round root review_json_rel review_md_rel review_json review_md
+  local wake_round log_file start_json start_state start_seq now_json now_seq st rc
+  local verdict text child_pid
+  change="$(jq -r '.change // empty' "$sf" 2>/dev/null || true)"
+  project="$(jq -r '.project // empty' "$sf" 2>/dev/null || true)"
+  agent="$(jq -r '.pane_id // .agent // empty' "$sf" 2>/dev/null || true)"
+  round="$(jq -r '.round // 1' "$sf" 2>/dev/null || printf 1)"
+  if [ -z "$change" ] || [ -z "$project" ] || [ -z "$agent" ]; then
+    printf 'review waiter: sidecar %s lacks change, project or agent\n' "$sf" >&2
+    exit 2
+  fi
+  wake_round="$(jq -r '.wake_round // empty' "$sf" 2>/dev/null || true)"
+  if [ -n "$wake_round" ] && [ "$wake_round" = "$round" ]; then
+    printf 'review waiter: round %s already woke; exiting\n' "$round" >&2
+    exit 0
+  fi
+
+  log_file="$BOSS_LOGS_DIR/$change-review-$(date '+%Y%m%dT%H%M%S').log"
+  mkdir -p "$BOSS_LOGS_DIR" || exit 1
+  # shellcheck disable=SC2034  # read by log() in boss-lib.sh
+  BOSS_LOG_FILE="$log_file"
+  exec 2>>"$log_file"
+  log "review waiter start: change=$change agent=$agent round=$round project=$project"
+
+  review_waiter_update "$sf" '.waiter_pid = $pid | .waiter_round = $round' \
+    --argjson pid "$$" --argjson round "$round"
+
+  root="$(jq -r '.review_root // .worktree // .project // empty' "$sf" 2>/dev/null || true)"
+  review_json_rel="$(jq -r '.review_file // empty' "$sf" 2>/dev/null || true)"
+  review_md_rel="$(jq -r '.review_md // empty' "$sf" 2>/dev/null || true)"
+  case "$review_json_rel" in
+    "") review_json="" ;;
+    /*) review_json="$review_json_rel" ;;
+    *) review_json="$root/$review_json_rel" ;;
+  esac
+  case "$review_md_rel" in
+    "") review_md="" ;;
+    /*) review_md="$review_md_rel" ;;
+    *) review_md="$root/$review_md_rel" ;;
+  esac
+
+  start_json="$(herdr agent get "$agent" 2>/dev/null || true)"
+  start_state="$(printf '%s' "$start_json" | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || true)"
+  [ -n "$start_state" ] || start_state="gone"
+  start_seq="$(printf '%s' "$start_json" | jq -r '.result.agent.state_change_seq // empty' 2>/dev/null || true)"
+  local need_wait=1
+  case "$start_state" in
+    idle|done|blocked)
+      if [ -n "$review_json" ] && [ -f "$review_json" ]; then
+        # A fast review may finish before the waiter starts.
+        need_wait=0
+      else
+        log "review start state '$start_state' is settled without a verdict file; waiting up to ${BOSS_WAITER_SETTLE_GRACE_MS}ms for activity"
+        now_seq=""
+        if [ "${BOSS_WAITER_SETTLE_GRACE_MS:-0}" -gt 0 ] \
+           && herdr agent wait "$agent" --until working --until blocked --timeout "$BOSS_WAITER_SETTLE_GRACE_MS" >/dev/null 2>&1; then
+          log "review gate: activity observed after start"
+        else
+          now_json="$(herdr agent get "$agent" 2>/dev/null || true)"
+          now_seq="$(printf '%s' "$now_json" | jq -r '.result.agent.state_change_seq // empty' 2>/dev/null || true)"
+          if [ -n "$now_seq" ] && [ -n "$start_seq" ] && [ "$now_seq" != "$start_seq" ]; then
+            log "review gate: state_change_seq moved $start_seq -> $now_seq"
+          else
+            log "review gate: no activity within the grace; treating '$start_state' as settled"
+            need_wait=0
+          fi
+        fi
+      fi
+      ;;
+  esac
+
+  st="$start_state"
+  if [ "$need_wait" -eq 1 ]; then
+    while :; do
+      if review_wait_settled "$agent" "$sf" "$round"; then
+        :
+      else
+        rc=$?
+        case "$rc" in
+          2) log "review round changed or sidecar removed; exiting without a wake"; exit 0 ;;
+          3) st="gone"; break ;;
+        esac
+      fi
+      st="$(review_agent_status "$agent")"
+      case "$st" in
+        idle|done|blocked|gone) break ;;
+        *) sleep 0.1 2>/dev/null || sleep 1 ;;
+      esac
+    done
+  fi
+
+  # Never wake for a sidecar that was removed or moved to a newer round.
+  [ -f "$sf" ] || { log "review sidecar removed before wake; exiting"; exit 0; }
+  local cur_round cur_wake_round
+  cur_round="$(jq -r '.round // 1' "$sf" 2>/dev/null || printf 1)"
+  if [ "$cur_round" != "$round" ]; then
+    log "review round changed ($round -> $cur_round) before wake; exiting"
+    exit 0
+  fi
+  cur_wake_round="$(jq -r '.wake_round // empty' "$sf" 2>/dev/null || true)"
+  if [ -n "$cur_wake_round" ] && [ "$cur_wake_round" = "$round" ]; then
+    log "review round $round already woke; exiting"
+    exit 0
+  fi
+
+  verdict="$(review_verdict_of "$review_json")"
+  if [ "$st" = "gone" ]; then
+    printf -v text 'Review %s in %s: the review agent disappeared before settling. Verdict: %s; verdict file: %s; review file: %s. Next step: check the review tab and decide.' \
+      "$change" "$project" "$verdict" "${review_json_rel:-$review_json}" "${review_md_rel:-$review_md}"
+  else
+    printf -v text 'Review %s in %s settled. Verdict: %s; verdict file: %s; review file: %s. Next step: read the verdict and the review file, then decide on a fix or finish.' \
+      "$change" "$project" "$verdict" "${review_json_rel:-$review_json}" "${review_md_rel:-$review_md}"
+  fi
+
+  rc=0
+  boss_deliver "$sf" "$text" "review" || rc=$?
+  review_waiter_update "$sf" '.wake_round = $round' --argjson round "$round"
+  log "review waiter: woke for round $round (delivery rc=$rc); exiting"
+  exit 0
+}
+
 state_file="${1:-}"
 if [ -z "$state_file" ] || [ ! -f "$state_file" ]; then
   printf 'usage: boss-waiter <state-file>\n' >&2
   exit 2
+fi
+
+role="$(jq -r '.role // empty' "$state_file" 2>/dev/null || true)"
+if [ "$role" = "review" ]; then
+  review_waiter_main "$state_file"
+  exit $?
 fi
 
 change="$(jq -r '.change' "$state_file")"

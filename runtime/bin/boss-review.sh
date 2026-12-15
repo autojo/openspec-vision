@@ -268,11 +268,38 @@ usage:
 EOF
 }
 
+# ensure_review_waiter <review-sidecar> -- make sure one review waiter is alive
+# for this round; prints armed when a waiter lives, none when it could not be
+# armed. A live waiter is reused, never stacked.
+ensure_review_waiter() {
+  local f="$1" pid i=0
+  pid="$(jq -r '.waiter_pid // empty' "$f" 2>/dev/null || true)"
+  if waiter_alive "$pid"; then
+    printf 'armed\n'
+    return 0
+  fi
+  detach_waiter "$f"
+  while [ "$i" -lt 10 ]; do
+    pid="$(jq -r '.waiter_pid // empty' "$f" 2>/dev/null || true)"
+    if waiter_alive "$pid"; then
+      printf 'armed\n'
+      return 0
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+    i=$((i + 1))
+  done
+  printf 'none\n'
+  return 1
+}
+
 # cmd_review_start <change> [--project <name|path>] [--runner <name>]
 # [--profile <name>] [--json] -- open (or re-prompt) the independent review tab
 # in the apply's workspace. The tab is the review session: no job state and no
-# boss job is created. A named agent tags its tab, sidecar, wakes and report
-# files so several reviewers can review one change side by side.
+# boss job is created. Each round arms a one-shot waiter that wakes the
+# dispatcher once with the verdict and review file; a repeated start while the
+# reviewer is working is a prompt-free reuse. A named agent tags its tab,
+# sidecar, wakes and report files so several reviewers can review one change
+# side by side.
 cmd_review_start() {
   local change="" project_name="" runner_name="" profile_explicit="" json_only=0 arg
   while [ $# -gt 0 ]; do
@@ -301,10 +328,18 @@ cmd_review_start() {
 
   local review_root="$project" worktree="$located_worktree" workspace_id=""
   local apply_model="" apply_vendor=""
+  local dispatcher_boss="" dispatcher_pane="" dispatcher_workspace="" dispatcher_cwd=""
+  local dispatcher_cross="false" dispatcher_cross_project="false"
   if [ -n "$state_file" ] && [ -f "$state_file" ]; then
     workspace_id="$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)"
     apply_model="$(jq -r '.model.declared // empty' "$state_file" 2>/dev/null || true)"
     apply_vendor="$(apply_vendor_from_state "$state_file" "$(config_json)")"
+    dispatcher_boss="$(jq -r '.boss // empty' "$state_file" 2>/dev/null || true)"
+    dispatcher_pane="$(jq -r '.boss_pane // empty' "$state_file" 2>/dev/null || true)"
+    dispatcher_workspace="$(jq -r '.boss_workspace // empty' "$state_file" 2>/dev/null || true)"
+    dispatcher_cwd="$(jq -r '.boss_cwd // empty' "$state_file" 2>/dev/null || true)"
+    dispatcher_cross="$(jq -r 'if (.boss_cross_workspace // false) == true then "true" else "false" end' "$state_file" 2>/dev/null || printf false)"
+    dispatcher_cross_project="$(jq -r 'if (.boss_cross_project // false) == true then "true" else "false" end' "$state_file" 2>/dev/null || printf false)"
     [ -n "$worktree" ] || worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
     if [ -n "$worktree" ]; then
       review_root="$worktree"
@@ -313,6 +348,24 @@ cmd_review_start() {
     fi
   fi
   [ -d "$review_root" ] || die_json "worktree_missing" "the review root $review_root for '$change' is missing"
+  # The review waiter wakes the caller that started it. Fall back to the
+  # verified caller identity when the apply state predates the dispatcher
+  # fields, and record the cross-workspace/cross-project scope explicitly.
+  [ -n "$dispatcher_pane" ] || dispatcher_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  [ -n "$dispatcher_workspace" ] || dispatcher_workspace="${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
+  [ -n "$dispatcher_cwd" ] || dispatcher_cwd="${BOSS_CALLER_CWD:-}"
+  if [ -z "$dispatcher_boss" ]; then
+    dispatcher_boss="${BOSS_CALLER_AGENT:-}"
+    [ -n "$dispatcher_boss" ] || dispatcher_boss="$(boss_agent_name "$dispatcher_workspace")"
+  fi
+  if [ "$dispatcher_cross" != "true" ] && [ -n "$dispatcher_workspace" ] \
+     && [ -n "$workspace_id" ] && [ "$dispatcher_workspace" != "$workspace_id" ]; then
+    dispatcher_cross="true"
+  fi
+  if [ "$dispatcher_cross_project" != "true" ] && [ -n "$dispatcher_cwd" ] \
+     && ! boss_cwd_related "$dispatcher_cwd" "$project"; then
+    dispatcher_cross_project="true"
+  fi
 
   # The apply vendor comes only from the model the dispatch recorded. A state
   # without .model is unknown: substituting today's role/default would compare
@@ -347,7 +400,7 @@ cmd_review_start() {
   prompt="$(review_prompt_for "$change" "$review_root" "$review_root/$review_json" "$review_root/$review_md")"
 
   local agent_name existing pane_id tab_id status runner_out engine_out
-  local review_vendor_out apply_vendor_out rs_sidecar
+  local review_vendor_out apply_vendor_out rs_sidecar wake_status="none" wake_warning=""
   agent_name="$(review_agent_name "$change" "$tag")"
   rs_sidecar="$(review_state_file_for "$project" "$change" "$tag")"
   existing="$(find_review_agent "$change" "$review_root" "$workspace_id" "$tag")"
@@ -359,6 +412,10 @@ cmd_review_start() {
     pane_id="$(printf '%s' "$existing" | jq -r '.pane_id // empty')"
     tab_id="$(printf '%s' "$existing" | jq -r '.tab_id // empty')"
     workspace_id="$(printf '%s' "$existing" | jq -r '.workspace_id // empty')"
+    if [ "$dispatcher_cross" != "true" ] && [ -n "$dispatcher_workspace" ] \
+       && [ -n "$workspace_id" ] && [ "$dispatcher_workspace" != "$workspace_id" ]; then
+      dispatcher_cross="true"
+    fi
     # The result must describe the live session, not the requested config.
     local rs_file rs_json
     rs_file="$rs_sidecar"
@@ -395,7 +452,7 @@ cmd_review_start() {
       fi
     fi
     if [ "$matched" = "1" ]; then
-      local stored_model
+      local stored_model live_state side_round side_sha side_rj side_rmd
       runner_out="$(printf '%s' "$rs_json" | jq -r '.runner // empty')"
       engine_out="$(printf '%s' "$rs_json" | jq -r '.engine // empty')"
       # The reviewer model pinned at start is the only model identity a reused
@@ -407,16 +464,94 @@ cmd_review_start() {
       independent="$(printf '%s' "$independence" | jq -c '.independent')"
       gap="$(printf '%s' "$independence" | jq -c '.gap')"
       apply_vendor_out="$apply_vendor"
-      send_prompt "$pane_id" "$prompt"
-      status="reused"
+      live_state="$(herdr agent get "$pane_id" 2>/dev/null | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || true)"
+      [ -n "$live_state" ] || live_state="unknown"
+      side_round="$(printf '%s' "$rs_json" | jq -r '.round // 0')"
+      case "$side_round" in ''|*[!0-9]*) side_round=0 ;; esac
+      side_sha="$(printf '%s' "$rs_json" | jq -r '.reviewed_sha // empty')"
+      side_rj="$(printf '%s' "$rs_json" | jq -r '.review_file // empty')"
+      side_rmd="$(printf '%s' "$rs_json" | jq -r '.review_md // empty')"
+      if [ "$live_state" = "working" ]; then
+        # A repeated call while the reviewer is working keeps the round: no
+        # prompt is sent and the existing waiter is not replaced.
+        [ -n "$side_sha" ] && reviewed_sha="$side_sha"
+        [ -n "$side_rj" ] && review_json="$side_rj"
+        [ -n "$side_rmd" ] && review_md="$side_rmd"
+        if ! printf '%s' "$rs_json" | jq -e \
+            '(.role // "") == "review" and (.round != null) and (.round > 0) and (.review_root // "") != "" and has("boss_pane")' \
+            >/dev/null 2>&1; then
+          local upgraded_round="$side_round"
+          [ "$upgraded_round" -ge 1 ] || upgraded_round=1
+          rs_json="$(printf '%s' "$rs_json" | jq -c \
+            --arg role "review" --arg root "$review_root" --argjson round "$upgraded_round" \
+            --arg b "$dispatcher_boss" --arg bp "$dispatcher_pane" \
+            --arg bw "$dispatcher_workspace" --arg bc "$dispatcher_cwd" \
+            --argjson cross "$dispatcher_cross" --argjson crossp "$dispatcher_cross_project" \
+            '. + {role: $role, review_root: $root, round: $round,
+                  boss: (if .boss != null then .boss elif $b == "" then null else $b end),
+                  boss_pane: (if .boss_pane != null then .boss_pane elif $bp == "" then null else $bp end),
+                  boss_workspace: (if .boss_workspace != null then .boss_workspace elif $bw == "" then null else $bw end),
+                  boss_cwd: (if .boss_cwd != null then .boss_cwd elif $bc == "" then null else $bc end),
+                  boss_cross_workspace: $cross, boss_cross_project: $crossp,
+                  waiter_pid: (.waiter_pid // null)}')"
+          review_state_write "$rs_sidecar" "$rs_json"
+        fi
+        status="reused"
+      else
+        # A settled reviewer takes the next round: stop a leftover waiter from
+        # the old round, prompt the same session for the new SHA and store the
+        # new round with a fresh waiter slot.
+        local old_waiter new_round updated
+        old_waiter="$(printf '%s' "$rs_json" | jq -r '.waiter_pid // empty')"
+        if [ -n "$old_waiter" ]; then
+          kill_waiter "$old_waiter" >/dev/null 2>&1 || true
+        fi
+        send_prompt "$pane_id" "$prompt"
+        new_round=$(( side_round + 1 ))
+        [ "$new_round" -ge 1 ] || new_round=1
+        updated="$(printf '%s' "$rs_json" | jq -c \
+          --arg role "review" --arg root "$review_root" --argjson round "$new_round" \
+          --arg sha "$reviewed_sha" --arg rj "$review_json" --arg rmd "$review_md" \
+          --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
+          --argjson independent "$independent" --argjson gap "$gap" \
+          --arg b "$dispatcher_boss" --arg bp "$dispatcher_pane" \
+          --arg bw "$dispatcher_workspace" --arg bc "$dispatcher_cwd" \
+          --argjson cross "$dispatcher_cross" --argjson crossp "$dispatcher_cross_project" \
+          '. + {role: $role, review_root: $root, round: $round,
+                reviewed_sha: $sha, review_file: $rj, review_md: $rmd,
+                review_vendor: (if $rv == "" then null else $rv end),
+                apply_vendor: (if $av == "" then null else $av end),
+                independent: $independent, gap: $gap,
+                boss: (if $b == "" then (.boss // null) else $b end),
+                boss_pane: (if $bp == "" then null else $bp end),
+                boss_workspace: (if $bw == "" then null else $bw end),
+                boss_cwd: (if $bc == "" then null else $bc end),
+                boss_cross_workspace: $cross, boss_cross_project: $crossp,
+                waiter_pid: null}')"
+        review_state_write "$rs_sidecar" "$updated"
+        status="reused"
+      fi
+      wake_status="$(ensure_review_waiter "$rs_sidecar")" || true
+      if [ "$wake_status" != "armed" ]; then
+        wake_status="none"
+        wake_warning="the review wake waiter could not be armed; the review will not wake you (watch the review tab or start the review again)"
+      fi
     else
       runner_out=""
       engine_out=""
       review_vendor_out=""
       independent="null"
       status="unverified"
+      local unverified_pid=""
+      [ -f "$rs_sidecar" ] && unverified_pid="$(jq -r '.waiter_pid // empty' "$rs_sidecar" 2>/dev/null || true)"
+      if [ -n "$unverified_pid" ] && waiter_alive "$unverified_pid"; then
+        wake_status="armed"
+      else
+        wake_status="none"
+        wake_warning="no review wake waiter is armed for the unverified reviewer"
+      fi
     fi
-    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=$status runner=${runner_out:-unknown}${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile}${gap:+ gap=$gap}"
+    log "review: change=$change project=$project agent=$agent_name tab=$tab_id pane=$pane_id workspace=$workspace_id status=$status runner=${runner_out:-unknown}${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile}${gap:+ gap=$gap} wake=$wake_status"
   else
     kind="$(printf '%s' "$review_runner" | jq -r '.kind // empty')"
     requested_model="$(printf '%s' "$review_runner" | jq -r '.model // empty')"
@@ -435,6 +570,10 @@ cmd_review_start() {
     while IFS= read -r a; do [ -n "$a" ] && agent_args+=("$a"); done <<<"$engine_args"
 
     [ -n "$workspace_id" ] || workspace_id="$(ensure_workspace "$review_root" "$(basename "$review_root")")"
+    if [ "$dispatcher_cross" != "true" ] && [ -n "$dispatcher_workspace" ] \
+       && [ -n "$workspace_id" ] && [ "$dispatcher_workspace" != "$workspace_id" ]; then
+      dispatcher_cross="true"
+    fi
 
     local -a env_args=()
     while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$review_runner")
@@ -474,8 +613,14 @@ cmd_review_start() {
         --arg label "$tab_label" --arg rj "$review_json" --arg rmd "$review_md" \
         --arg rm "$requested_model" --arg rv "$review_vendor_out" --arg av "$apply_vendor_out" \
         --arg am "$apply_model" --arg sha "$reviewed_sha" --arg sid "$started_session" \
+        --arg root "$review_root" \
+        --arg b "$dispatcher_boss" --arg bp "$dispatcher_pane" \
+        --arg bw "$dispatcher_workspace" --arg bc "$dispatcher_cwd" \
+        --argjson cross "$dispatcher_cross" --argjson crossp "$dispatcher_cross_project" \
         --argjson independent "$independent" --argjson gap "$gap" \
-        '{change: $change, project: $project, workspace_id: $workspace,
+        '{role: "review",
+          change: $change, project: $project, workspace_id: $workspace,
+          review_root: $root,
           agent: $agent, pane_id: $pane, tab_id: $tab,
           tag: (if $tag == "" then null else $tag end),
           profile: (if $profile == "" then null else $profile end),
@@ -489,12 +634,26 @@ cmd_review_start() {
           review_file: $rj, review_md: $rmd,
           session_id: (if $sid == "" then null else $sid end),
           reviewed_sha: $sha, independent: $independent, gap: $gap,
+          round: 1, waiter_pid: null,
+          boss: (if $b == "" then null else $b end),
+          boss_pane: (if $bp == "" then null else $bp end),
+          boss_workspace: (if $bw == "" then null else $bw end),
+          boss_cwd: (if $bc == "" then null else $bc end),
+          boss_cross_workspace: $cross, boss_cross_project: $crossp,
           created_at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-    log "review: change=$change project=$project runner=$runner_out agent=$agent_name${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile} tab=$tab_id pane=$pane_id workspace=$workspace_id"
+    wake_status="$(ensure_review_waiter "$rs_sidecar")" || true
+    if [ "$wake_status" != "armed" ]; then
+      wake_status="none"
+      wake_warning="the review wake waiter could not be armed; the review will not wake you (watch the review tab or start the review again)"
+    fi
+    log "review: change=$change project=$project runner=$runner_out agent=$agent_name${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile} tab=$tab_id pane=$pane_id workspace=$workspace_id wake=$wake_status"
   fi
 
   if [ "$independent" = "false" ] && [ "$gap" = '"same_vendor"' ]; then
     log "warning: review runner ${runner_out:-unknown} uses the same vendor as the apply; reporting a gap, not an independent review"
+  fi
+  if [ -n "$wake_warning" ]; then
+    log "warning: $wake_warning"
   fi
 
   if [ "$json_only" -eq 1 ]; then
@@ -507,6 +666,7 @@ cmd_review_start() {
       --arg tag "$tag" --arg profile "$selected_profile" --arg label "$tab_label" \
       --arg sidecar "$rs_sidecar" \
       --arg apply_model "$apply_model" \
+      --arg wake "$wake_status" --arg warning "$wake_warning" \
       --argjson independent "$independent" --argjson gap "$gap" \
       --argjson vendors "$independence" \
       '{change: $change, project: $project, status: $status,
@@ -522,10 +682,13 @@ cmd_review_start() {
         apply_model: (if $apply_model == "" then null else $apply_model end),
         review_file: $review_json, review_md: $review_md,
         independent: $independent, gap: $gap,
-        review_vendor: $vendors.review_vendor, apply_vendor: $vendors.apply_vendor}')"
+        review_vendor: $vendors.review_vendor, apply_vendor: $vendors.apply_vendor,
+        wake: $wake, warning: (if $warning == "" then null else $warning end)}')"
   else
     printf 'review tab for %s: agent %s (runner %s, tab %s, status %s)\n' \
       "$change" "$agent_name" "${runner_out:-unknown}" "$tab_id" "$status"
+    printf 'wake: %s\n' "$wake_status"
+    [ -n "$wake_warning" ] && printf 'warning: %s\n' "$wake_warning"
     [ "$independent" = "false" ] && printf 'warning: %s review (review vendor %s, apply vendor %s)\n' \
       "$(printf '%s' "$independence" | jq -r '.gap // "unknown"')" \
       "$(printf '%s' "$independence" | jq -r '.review_vendor // "unknown"')" \

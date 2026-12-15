@@ -4,7 +4,7 @@ description: Plans a very large software project feature by feature and then run
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "1.8.0"
+  version: "1.9.0"
   sharedRun: "shared:run block, identical in vision/SKILL.md and boss/SKILL.md"
 ---
 
@@ -488,6 +488,11 @@ policy = "allow"
 isolate = false
 apply = "/opsx-apply {change}"
 
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+
 [agents.plan.deepseek]
 runner = "plan-deepseek-tab"
 
@@ -502,6 +507,30 @@ plan = "deepseek"
 review = "deepseek"
 apply = "deepseek"
 ```
+
+For a native DeepSeek review tab, add the `[roles.review]` entry, the
+`review-deepseek-tab` runner and its explicit model vendor to your own
+`boss.toml` (the runtime never edits it):
+
+```toml
+[roles]
+review = "review-deepseek-tab"
+
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+```
+
+Without `vendor = "deepseek"` the review vendor lookup reports
+`unknown_vendor`; a DeepSeek review against a DeepSeek apply reports
+`gap: "same_vendor"` rather than an independent review.
 
 ### OpenCode V1 and V2
 
@@ -1146,6 +1175,14 @@ After the Explorer's review passes and the work is committed, and before
 its own Herdr tab with `boss review start <change>` on a model of another
 vendor - the `review` role (profile agent, then `[roles.review]`, then
 `default`), for example `openai/gpt-6.2-sol` against a DeepSeek apply.
+Each round arms a one-shot wake: call `boss review start <change>` once per
+round and wait for its wake instead of calling it again while the reviewer is
+`working` (a repeated start while `working` returns `status: "reused"` without
+sending the prompt again). The start reports `wake: "armed"` when its waiter is
+running, or `wake: "none"` with a warning when no waiter could be armed. When
+the review wake arrives, read the verdict and the review file
+`reviews/<sha>-independent.md` (or the tagged report) before deciding on a fix
+or a finish. `boss plan start` still arms no waiter.
 The tab reuses a living `review-<change>` agent for the fix round; a named
 reviewer uses its tagged `review-<tag>--<change>` tab, sidecar and wake. Several
 reviewers may review the same change side by side: start each with its named

@@ -126,7 +126,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.8.1"
+BOSS_VERSION="1.9.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -1185,13 +1185,15 @@ plan_prompt_for() {
 # review_prompt_for <change> <review-root> <review-json> <review-md> -- the
 # independent-review prompt. It asks for the same two files on every round, so
 # a fix round writes next to the earlier review instead of replacing a finding
-# with prose.
+# with prose. The final line names the callback the review waiter implements:
+# settling after writing both files wakes the Explorer once with the verdict
+# and the review file named here.
 review_prompt_for() {
   local change="$1" root="$2" review_json="$3" review_md="$4"
   printf 'Independently review the committed OpenSpec change %s in %s.\n' "$change" "$root"
   printf 'Read the proposal, specs, design, tasks, the committed diff, the tests and AGENTS.md. Do not edit code.\n'
   printf 'Write %s as JSON {"verdict":"clean"|"findings","findings":[],"reviewed_sha":"<sha>"} and %s as Markdown starting with "# Independent review by <model> - not a verdict".\n' "$review_json" "$review_md"
-  printf 'End your turn after writing both files.\n'
+  printf 'End your turn after writing both files: that settle is the callback, and it wakes the Explorer once with the verdict from %s and the review file %s.\n' "$review_json" "$review_md"
 }
 
 # vendor_for_model <model> <config-json> -- the model vendor from the explicit

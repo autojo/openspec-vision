@@ -810,6 +810,16 @@ EOF
 
 cat >"$BIN/setsid" <<'EOF'
 #!/usr/bin/env bash
+if [ "${BOSS_TEST_SETSID_BACKGROUND:-0}" = "1" ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -f) shift ;;
+      *) break ;;
+    esac
+  done
+  "$@" >/dev/null 2>&1 &
+  exit 0
+fi
 exit 0
 EOF
 
@@ -5898,7 +5908,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.8.1" "1.8.1" "$out"
+check_contains "runtime: --version names 1.9.0" "1.9.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -8762,6 +8772,357 @@ HERDR_AGENTS_JSON="$ACP_AGENTS" BOSS_CONFIG="$WM_APCONF" \
   run_boss_state "$WM_APST" finish acp-model-change --project acp-test >/dev/null 2>&1 || true
 kill_acp_supervisor "$WM_APSF" 2>/dev/null || true
 
+
+# -------------------------------------------------- boss-review-wake ---
+# 88. Review start arms a one-shot waiter with its sidecar, reports wake
+# armed/none, wakes once with the verdict and review file, reuses while working
+# without a prompt, starts the next round after idle, and uses the explicit
+# model vendor map.
+RW_PROJ="$TMP/review-wake-project"
+make_git_project "$RW_PROJ"
+make_change "$RW_PROJ" review-wake '- [ ] 1.1 Code.'
+plan_commit "$RW_PROJ" review-wake >/dev/null
+RW_SHA="$(git -C "$RW_PROJ" rev-parse HEAD)"
+RW_CONF="$TMP/review-wake.toml"
+cat >"$RW_CONF" <<EOF
+default = "native-boss"
+
+[projects]
+rw = "$RW_PROJ"
+
+[roles]
+review = "review-deepseek-tab"
+
+[runners.native-boss]
+kind = "opencode"
+args = []
+
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+EOF
+rw_make_state() {
+  local st="$1" sf
+  mkdir -p "$st"
+  make_review_state "$st" "$RW_PROJ" review-wake
+  sf="$st/applies/$(run_lib sha1_hex "$RW_PROJ")-review-wake.json"
+  jq --arg p "$RW_PROJ" '. + {
+    model:{status:"confirmed",declared:"deepseek/deepseek-flash",confirmed:"deepseek/deepseek-flash",provider:"deepseek"},
+    boss:"boss-rw",boss_pane:"p-boss-rw",boss_workspace:"ws-1",boss_cwd:$p,
+    boss_cross_workspace:false,boss_cross_project:false}' "$sf" >"$sf.tmp" && mv "$sf.tmp" "$sf"
+}
+
+# Creation arms a real detached waiter (the test setsid stub runs it in the
+# background), reports armed, and writes the full review sidecar.
+RW_STATE_ARM="$TMP/review-wake-arm-state"; rw_make_state "$RW_STATE_ARM"
+RW_TAB="$TMP/rw-arm-tab.log"; RW_START="$TMP/rw-arm-start.log"; RW_PROMPT="$TMP/rw-arm-prompt.log"
+: >"$RW_TAB"; : >"$RW_START"; : >"$RW_PROMPT"
+out="$(BOSS_TEST_SETSID_BACKGROUND=1 BOSS_CONFIG="$RW_CONF" HERDR_TAB_CREATE_LOG="$RW_TAB" \
+  HERDR_AGENT_START_LOG="$RW_START" HERDR_PROMPT_LOG="$RW_PROMPT" \
+  HERDR_AGENT_SESSION_ID=ses-rw-arm HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_STATE_ARM" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "review wake arm: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review wake arm: wake armed" "armed" "$(printf '%s' "$out" | jq -r '.wake')"
+check_eq "review wake arm: no warning" "null" "$(printf '%s' "$out" | jq -r '.warning')"
+check_eq "review wake arm: review vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.review_vendor')"
+check_eq "review wake arm: apply vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
+check_eq "review wake arm: same vendor gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+check_eq "review wake arm: not independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
+RW_SIDE_ARM="$(printf '%s' "$out" | jq -r '.sidecar')"
+check_eq "review wake sidecar: role" "review" "$(jq -r '.role' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: round" "1" "$(jq -r '.round' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: reviewed sha" "$RW_SHA" "$(jq -r '.reviewed_sha' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: review root" "$RW_PROJ" "$(jq -r '.review_root' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: dispatcher" "boss-rw" "$(jq -r '.boss' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: dispatcher pane" "p-boss-rw" "$(jq -r '.boss_pane' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: dispatcher workspace" "ws-1" "$(jq -r '.boss_workspace' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: dispatcher cwd" "$RW_PROJ" "$(jq -r '.boss_cwd' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: cross workspace" "false" "$(jq -r '.boss_cross_workspace' "$RW_SIDE_ARM")"
+RW_MD_REL="$(jq -r '.review_md' "$RW_SIDE_ARM")"
+RW_JSON_REL="$(jq -r '.review_file' "$RW_SIDE_ARM")"
+check_eq "review wake sidecar: json path" "reviews/${RW_SHA}-independent.json" "$RW_JSON_REL"
+check_eq "review wake sidecar: md path" "reviews/${RW_SHA}-independent.md" "$RW_MD_REL"
+# The prompt names the same verdict/file callback the handler reads.
+check_contains "review prompt: callback" "callback" "$(cat "$RW_PROMPT")"
+check_contains "review prompt: verdict callback json" "$RW_PROJ/$RW_JSON_REL" "$(cat "$RW_PROMPT")"
+check_contains "review prompt: review file callback md" "$RW_PROJ/$RW_MD_REL" "$(cat "$RW_PROMPT")"
+check_contains "review prompt: wake once wording" "wakes the Explorer once with the verdict from" "$(cat "$RW_PROMPT")"
+RW_ARM_PID="$(jq -r '.waiter_pid // empty' "$RW_SIDE_ARM")"
+check_eq "review wake arm: waiter pid recorded" "1" \
+  "$([ -n "$RW_ARM_PID" ] && printf 1 || printf 0)"
+check_eq "review wake arm: waiter alive" "1" \
+  "$(kill -0 "$RW_ARM_PID" 2>/dev/null && printf 1 || printf 0)"
+kill "$RW_ARM_PID" 2>/dev/null || true
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  kill -0 "$RW_ARM_PID" 2>/dev/null || break
+  sleep 0.05
+done
+
+# The real review waiter wakes once with the verdict and both report paths,
+# exits, and a second run for the same round sends no wake.
+mkdir -p "$RW_PROJ/reviews"
+printf '{"verdict":"findings","findings":[{"severity":"P2","file":"x","line":1}],"reviewed_sha":"%s"}\n' \
+  "$RW_SHA" >"$RW_PROJ/$RW_JSON_REL"
+printf '# Independent review by deepseek - not a verdict\n' >"$RW_PROJ/$RW_MD_REL"
+RW_BOSS_AGENTS="$(jq -nc --arg p "$RW_PROJ" \
+  '[{name:"boss-rw",pane_id:"p-boss-rw",workspace_id:"ws-1",cwd:$p}]')"
+RW_WAKE_LOG="$TMP/rw-wake-prompt.log"; : >"$RW_WAKE_LOG"
+RW_EVENTS="$RW_STATE_ARM/cycles/$(run_lib sha1_hex "$RW_PROJ")-review-wake.events.jsonl"
+rw_run_waiter() {
+  env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$RW_CONF" BOSS_STATE_DIR="$RW_STATE_ARM" \
+    HERDR_AGENT_STATUS=idle HERDR_LIVE_PANES=pane-review-review-wake \
+    HERDR_AGENTS_JSON="$RW_BOSS_AGENTS" HERDR_PROMPT_LOG="$RW_WAKE_LOG" \
+    "$BIN/deadline" 5 bash "$ROOT/runtime/bin/boss-waiter" "$RW_SIDE_ARM" >/dev/null 2>&1
+}
+rw_rc=0; rw_run_waiter || rw_rc=$?
+check_eq "review waiter: single run exits ok" "0" "$rw_rc"
+check_eq "review waiter: one wake event" "1" "$(acp_count "$RW_EVENTS" wake)"
+check_eq "review waiter: wake state" "review" \
+  "$(jq -r 'select(.event=="wake") | .state' "$RW_EVENTS" 2>/dev/null | head -n 1)"
+check_contains "review waiter: wake names verdict" "Verdict: findings" "$(cat "$RW_WAKE_LOG")"
+check_contains "review waiter: wake names verdict file" "$RW_JSON_REL" "$(cat "$RW_WAKE_LOG")"
+check_contains "review waiter: wake names review file" "$RW_MD_REL" "$(cat "$RW_WAKE_LOG")"
+check_contains "review waiter: wake targets dispatcher" "boss-rw" "$(cat "$RW_WAKE_LOG")"
+check_eq "review waiter: wake round recorded" "1" "$(jq -r '.wake_round' "$RW_SIDE_ARM")"
+: >"$RW_WAKE_LOG"
+rw_rc=0; rw_run_waiter || rw_rc=$?
+check_eq "review waiter: second run exits ok" "0" "$rw_rc"
+check_eq "review waiter: no second wake event" "1" "$(acp_count "$RW_EVENTS" wake)"
+check_eq "review waiter: no second wake prompt" "" "$(cat "$RW_WAKE_LOG")"
+
+# When no waiter can be armed, review start reports wake none and a warning in
+# JSON and text output.
+RW_STATE_NONE="$TMP/review-wake-none-state"; rw_make_state "$RW_STATE_NONE"
+RW_PROMPT_NONE="$TMP/rw-none-prompt.log"; : >"$RW_PROMPT_NONE"
+out="$(BOSS_CONFIG="$RW_CONF" HERDR_PROMPT_LOG="$RW_PROMPT_NONE" \
+  HERDR_AGENT_SESSION_ID=ses-rw-none HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_STATE_NONE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "review wake none: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review wake none: wake" "none" "$(printf '%s' "$out" | jq -r '.wake')"
+check_contains "review wake none: warning field" "could not be armed" \
+  "$(printf '%s' "$out" | jq -r '.warning // empty')"
+RW_STATE_NONE_TXT="$TMP/review-wake-none-text-state"; rw_make_state "$RW_STATE_NONE_TXT"
+: >"$RW_PROMPT_NONE"
+outtxt="$(BOSS_CONFIG="$RW_CONF" HERDR_PROMPT_LOG="$RW_PROMPT_NONE" \
+  HERDR_AGENT_SESSION_ID=ses-rw-none-txt HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_STATE_NONE_TXT" review start review-wake --project "$RW_PROJ")"
+check_contains "review wake none text: wake line" "wake: none" "$outtxt"
+check_contains "review wake none text: warning line" \
+  "warning: the review wake waiter could not be armed" "$outtxt"
+
+# Reuse while the reviewer is working: a second start sends no prompt and
+# keeps the existing waiter; after the reviewer is idle the next round prompts
+# the same session for the new SHA.
+RW_STATE_REUSE="$TMP/review-wake-reuse-state"; rw_make_state "$RW_STATE_REUSE"
+RW_REPROMPT="$TMP/rw-reuse-prompt.log"; : >"$RW_REPROMPT"
+out="$(BOSS_CONFIG="$RW_CONF" HERDR_PROMPT_LOG="$RW_REPROMPT" \
+  HERDR_TAB_CREATE_LOG="$TMP/rw-reuse-tab.log" HERDR_AGENT_START_LOG="$TMP/rw-reuse-start.log" \
+  HERDR_AGENT_SESSION_ID=ses-rw-reuse HERDR_LIVE_PANES=pane-review-review-wake \
+  run_boss_state "$RW_STATE_REUSE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "review reuse setup: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review reuse setup: one prompt" "1" "$(grep -c '^agent prompt ' "$RW_REPROMPT" || true)"
+RW_SIDE_REUSE="$(printf '%s' "$out" | jq -r '.sidecar')"
+RW_REUSE_AGENTS="$(jq -nc --arg p "$RW_PROJ" \
+  '[{name:"review-review-wake",pane_id:"pane-review-review-wake",tab_id:"tab-review-review-wake",workspace_id:"ws-1",cwd:$p,agent_session:{value:"ses-rw-reuse"}}]')"
+bash -c 'exec -a boss-waiter sleep 30' &
+RW_DUMMY=$!
+jq --argjson pid "$RW_DUMMY" '.waiter_pid = $pid' "$RW_SIDE_REUSE" >"$RW_SIDE_REUSE.tmp" \
+  && mv "$RW_SIDE_REUSE.tmp" "$RW_SIDE_REUSE"
+out="$(BOSS_CONFIG="$RW_CONF" HERDR_AGENTS_JSON="$RW_REUSE_AGENTS" \
+  HERDR_LIVE_PANES=pane-review-review-wake HERDR_AGENT_STATUS=working \
+  HERDR_PROMPT_LOG="$RW_REPROMPT" \
+  run_boss_state "$RW_STATE_REUSE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "review reuse working: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review reuse working: still one prompt after double call" "1" \
+  "$(grep -c '^agent prompt ' "$RW_REPROMPT" || true)"
+check_eq "review reuse working: wake armed" "armed" "$(printf '%s' "$out" | jq -r '.wake')"
+check_eq "review reuse working: waiter kept" "$RW_DUMMY" "$(jq -r '.waiter_pid' "$RW_SIDE_REUSE")"
+check_eq "review reuse working: round kept" "1" "$(jq -r '.round' "$RW_SIDE_REUSE")"
+check_eq "review reuse working: reviewed sha kept" "$RW_SHA" \
+  "$(jq -r '.reviewed_sha' "$RW_SIDE_REUSE")"
+check_eq "review reuse working: old waiter alive" "1" \
+  "$(kill -0 "$RW_DUMMY" 2>/dev/null && printf 1 || printf 0)"
+kill "$RW_DUMMY" 2>/dev/null || true
+printf 'fix\n' >>"$RW_PROJ/README.md"
+git -C "$RW_PROJ" add README.md
+git -C "$RW_PROJ" commit -qm "fix after review"
+RW_SHA2="$(git -C "$RW_PROJ" rev-parse HEAD)"
+jq '.wake_round = 1' "$RW_SIDE_REUSE" >"$RW_SIDE_REUSE.tmp" && mv "$RW_SIDE_REUSE.tmp" "$RW_SIDE_REUSE"
+: >"$RW_REPROMPT"
+out="$(BOSS_CONFIG="$RW_CONF" HERDR_AGENTS_JSON="$RW_REUSE_AGENTS" \
+  HERDR_LIVE_PANES=pane-review-review-wake HERDR_AGENT_STATUS=idle \
+  HERDR_PROMPT_LOG="$RW_REPROMPT" \
+  run_boss_state "$RW_STATE_REUSE" review start review-wake --project "$RW_PROJ" --json)"
+check_eq "review next round: status" "reused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review next round: wake none" "none" "$(printf '%s' "$out" | jq -r '.wake')"
+check_eq "review next round: one prompt" "1" "$(grep -c '^agent prompt ' "$RW_REPROMPT" || true)"
+check_contains "review next round: prompts same pane" "pane-review-review-wake" "$(cat "$RW_REPROMPT")"
+check_contains "review next round: prompts new sha file" "reviews/${RW_SHA2}-independent.md" "$(cat "$RW_REPROMPT")"
+check_eq "review next round: sidecar round" "2" "$(jq -r '.round' "$RW_SIDE_REUSE")"
+check_eq "review next round: sidecar reviewed sha" "$RW_SHA2" \
+  "$(jq -r '.reviewed_sha' "$RW_SIDE_REUSE")"
+check_eq "review next round: sidecar json path" "reviews/${RW_SHA2}-independent.json" \
+  "$(jq -r '.review_file' "$RW_SIDE_REUSE")"
+check_eq "review next round: sidecar md path" "reviews/${RW_SHA2}-independent.md" \
+  "$(jq -r '.review_md' "$RW_SIDE_REUSE")"
+check_eq "review next round: sidecar session kept" "ses-rw-reuse" \
+  "$(jq -r '.session_id' "$RW_SIDE_REUSE")"
+check_eq "review next round: old wake round kept" "1" \
+  "$(jq -r '.wake_round' "$RW_SIDE_REUSE")"
+
+# Vendor lookup stays strict: a missing vendor is unknown_vendor, and an
+# explicit vendor = "deepseek" against a DeepSeek apply is a same-vendor gap.
+RW_PV="$TMP/review-vendor-project"
+make_git_project "$RW_PV"
+make_change "$RW_PV" vendor-review '- [ ] 1.1 Code.'
+plan_commit "$RW_PV" vendor-review >/dev/null
+rw_vendor_state() {
+  local st="$1" sf
+  mkdir -p "$st"
+  make_review_state "$st" "$RW_PV" vendor-review
+  sf="$st/applies/$(run_lib sha1_hex "$RW_PV")-vendor-review.json"
+  jq --arg p "$RW_PV" '. + {
+    model:{status:"confirmed",declared:"deepseek/deepseek-apply",confirmed:"deepseek/deepseek-apply",provider:"deepseek"},
+    boss:"boss-v",boss_pane:"p-boss-v",boss_workspace:"ws-1",boss_cwd:$p,
+    boss_cross_workspace:false,boss_cross_project:false}' "$sf" >"$sf.tmp" && mv "$sf.tmp" "$sf"
+}
+RW_VCONF_MISS="$TMP/review-vendor-missing.toml"
+cat >"$RW_VCONF_MISS" <<EOF
+default = "native-boss"
+[projects]
+rv = "$RW_PV"
+[roles]
+review = "review-deepseek-tab"
+[runners.native-boss]
+kind = "opencode"
+args = []
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+billing = "free"
+[models."deepseek/deepseek-apply"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+EOF
+RW_VCONF_OK="$TMP/review-vendor-ok.toml"
+cat >"$RW_VCONF_OK" <<EOF
+default = "native-boss"
+[projects]
+rv = "$RW_PV"
+[roles]
+review = "review-deepseek-tab"
+[runners.native-boss]
+kind = "opencode"
+args = []
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+[models."deepseek/deepseek-apply"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+EOF
+RW_VSTATE_MISS="$TMP/review-vendor-missing-state"; rw_vendor_state "$RW_VSTATE_MISS"
+out="$(BOSS_CONFIG="$RW_VCONF_MISS" HERDR_PROMPT_LOG="$TMP/rw-v-miss-prompt.log" \
+  HERDR_AGENT_SESSION_ID=ses-rw-vmiss HERDR_LIVE_PANES=pane-review-vendor-review \
+  run_boss_state "$RW_VSTATE_MISS" review start vendor-review --project "$RW_PV" --json)"
+check_eq "review vendor missing: review vendor null" "null" "$(printf '%s' "$out" | jq -r '.review_vendor')"
+check_eq "review vendor missing: apply vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
+check_eq "review vendor missing: gap" "unknown_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+check_eq "review vendor missing: independent null" "null" "$(printf '%s' "$out" | jq -r '.independent')"
+RW_VSTATE_OK="$TMP/review-vendor-ok-state"; rw_vendor_state "$RW_VSTATE_OK"
+out="$(BOSS_CONFIG="$RW_VCONF_OK" HERDR_PROMPT_LOG="$TMP/rw-v-ok-prompt.log" \
+  HERDR_AGENT_SESSION_ID=ses-rw-vok HERDR_LIVE_PANES=pane-review-vendor-review \
+  run_boss_state "$RW_VSTATE_OK" review start vendor-review --project "$RW_PV" --json)"
+check_eq "review vendor deepseek: review vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.review_vendor')"
+check_eq "review vendor deepseek: apply vendor" "deepseek" "$(printf '%s' "$out" | jq -r '.apply_vendor')"
+check_eq "review vendor deepseek: gap" "same_vendor" "$(printf '%s' "$out" | jq -r '.gap')"
+check_eq "review vendor deepseek: not independent" "false" "$(printf '%s' "$out" | jq -r '.independent')"
+RW_VCFG_MISS="$(BOSS_CONFIG="$RW_VCONF_MISS" run_boss config-json 2>/dev/null)"
+check_eq "vendor strict: missing empty" "" \
+  "$(BOSS_CONFIG="$RW_VCONF_MISS" run_lib vendor_for_model deepseek/deepseek-flash "$RW_VCFG_MISS")"
+RW_VCFG_OK="$(BOSS_CONFIG="$RW_VCONF_OK" run_boss config-json 2>/dev/null)"
+check_eq "vendor strict: explicit deepseek" "deepseek" \
+  "$(BOSS_CONFIG="$RW_VCONF_OK" run_lib vendor_for_model deepseek/deepseek-flash "$RW_VCFG_OK")"
+
+# The published review-deepseek-tab example parses, carries the exact keys,
+# the vendor entry and the same-vendor gap note in README and both skills.
+for src in "$ROOT/README.md" "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  case "$src" in
+    "$ROOT/README.md") name="README" ;;
+    *) name="$(basename "$(dirname "$src")")" ;;
+  esac
+  RW_DOC_BLOCK="$TMP/review-doc-$name.toml"
+  if python3 - "$src" "$RW_DOC_BLOCK" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8").read()
+blocks = re.findall(r"```toml\n(.*?)```", text, re.S)
+match = [b for b in blocks if 'review = "review-deepseek-tab"' in b and 'vendor = "deepseek"' in b]
+if not match:
+    sys.exit("no review-deepseek-tab toml block")
+open(sys.argv[2], "w", encoding="utf-8").write(match[0])
+PY
+  then ok; else bad "review docs ($name): no review-deepseek-tab snippet"; continue; fi
+  if python3 - "$RW_DOC_BLOCK" <<'PY'
+import sys, tomllib
+data = tomllib.load(open(sys.argv[1], "rb"))
+assert data["roles"]["review"] == "review-deepseek-tab"
+runner = data["runners"]["review-deepseek-tab"]
+assert runner["kind"] == "opencode"
+assert runner["model"] == "deepseek/deepseek-flash"
+assert runner["variant"] == "max"
+assert runner["agent"] == "boss-review"
+assert data["models"]["deepseek/deepseek-flash"]["vendor"] == "deepseek"
+PY
+  then ok; else bad "review docs ($name): review-deepseek-tab keys wrong"; fi
+  RW_DOC_CFG="$(BOSS_CONFIG="$RW_DOC_BLOCK" run_boss config-json 2>/dev/null)"
+  check_eq "review docs ($name): snippet validates" "" \
+    "$(BOSS_CONFIG="$RW_DOC_BLOCK" run_lib model_config_validate "$RW_DOC_CFG" 2>&1)"
+  doc="$(cat "$src")"
+  check_contains "review docs ($name): same-vendor gap note" "same_vendor" "$doc"
+  check_contains "review docs ($name): unknown vendor note" "unknown_vendor" "$doc"
+  check_contains "review docs ($name): no live boss.toml edit" "runtime never edits it" "$doc"
+done
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "review wake skill ($name): one-shot wake" "one-shot wake" "$doc"
+  check_contains "review wake skill ($name): once per round" \
+    'call `boss review start <change>` once per' "$doc"
+  check_contains "review wake skill ($name): wait for wake" "wait for its wake" "$doc"
+  check_contains "review wake skill ($name): wake armed" 'wake: "armed"' "$doc"
+  check_contains "review wake skill ($name): wake none" 'wake: "none"' "$doc"
+  check_contains "review wake skill ($name): read verdict and review file" \
+    "read the verdict and the review file" "$doc"
+  check_contains "review wake skill ($name): review file after wake" \
+    "reviews/<sha>-independent.md" "$doc"
+  check_contains "review wake skill ($name): plan start arms no waiter" \
+    '`boss plan start` still arms no waiter' "$doc"
+  check_not_contains "review wake skill ($name): no stale review no-waiter" \
+    "review start arms no waiter" "$doc"
+done
+diff -u <(awk '/<!-- shared:run:begin -->/{f=1;next} /<!-- shared:run:end -->/{f=0} f' "$ROOT/vision/SKILL.md") \
+  <(awk '/<!-- shared:run:begin -->/{f=1;next} /<!-- shared:run:end -->/{f=0} f' "$ROOT/boss/SKILL.md") \
+  >/dev/null && ok || bad "review wake skill: shared run blocks drifted"
 
 # --------------------------------------------------------------- result ---
 

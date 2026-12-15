@@ -181,6 +181,14 @@ each with its named agent and read each tagged report. The Explorer commits the 
 (and each tagged report) on the apply branch before `boss finish`, so the
 worktree cleanup does not discard it.
 
+Each review round arms a one-shot wake: call `boss review start <change>` once
+per round and wait for its wake instead of calling it again while the reviewer
+is `working` (a repeated start then is a prompt-free `status: "reused"`). Its
+JSON reports `wake: "armed"` when the waiter is running, or `wake: "none"` with
+a warning when no waiter could be armed. When the wake arrives, read the
+verdict JSON and `reviews/<sha>-independent.md` (or the tagged report) before
+deciding on a fix or a finish. `boss plan start` still arms no waiter.
+
 A finding goes into the change's `tasks.md` and back to the same apply with
 `boss retrigger`, never to a fresh dispatch and never fixed by hand in the
 Explorer. The reviewer session stays open and is asked again after the fix; the
@@ -392,6 +400,11 @@ policy = "allow"
 isolate = false
 apply = "/opsx-apply {change}"
 
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+
 [agents.plan.deepseek]
 runner = "plan-deepseek-tab"
 
@@ -406,6 +419,30 @@ plan = "deepseek"
 review = "deepseek"
 apply = "deepseek"
 ```
+
+For a native DeepSeek review tab, add the `[roles.review]` entry, the
+`review-deepseek-tab` runner and its explicit model vendor to your own
+`boss.toml` (the runtime never edits it):
+
+```toml
+[roles]
+review = "review-deepseek-tab"
+
+[runners.review-deepseek-tab]
+kind = "opencode"
+model = "deepseek/deepseek-flash"
+variant = "max"
+agent = "boss-review"
+
+[models."deepseek/deepseek-flash"]
+provider = "deepseek"
+vendor = "deepseek"
+billing = "free"
+```
+
+Without `vendor = "deepseek"` the review vendor lookup reports
+`unknown_vendor`; a DeepSeek review against a DeepSeek apply reports
+`gap: "same_vendor"` rather than an independent review.
 
 `--runner` still wins over the profile and a change/mission `runner:` bullet
 still wins for apply. A named agent's tag keys its identities so two planners

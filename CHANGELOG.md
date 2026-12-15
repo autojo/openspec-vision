@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.9.0
+
+### Added
+
+- `boss review start` arms a one-shot review waiter for each round. The review
+  sidecar records the dispatcher identity, `role: "review"`, the reviewed SHA,
+  report paths and round; when the reviewer settles, the waiter wakes the
+  Explorer once with the verdict and review file and exits. A second settle for
+  the same round sends no wake. The start JSON reports `wake: "armed"` when the
+  waiter is running, or `wake: "none"` with a warning when no waiter could be
+  armed.
+- Reuse is idempotent while the reviewer is `working`: a repeated start returns
+  `status: "reused"`, sends no prompt and keeps the existing waiter. After the
+  reviewer settles, the next start prompts the same session for the new SHA as
+  a new round.
+- The README and shared run procedure document the native DeepSeek review tab
+  (`review-deepseek-tab` with `[roles.review]` and `vendor = "deepseek"`), the
+  strict vendor lookup (`unknown_vendor` when missing) and the `same_vendor`
+  gap note.
+
+### Fixed
+
+- The review prompt names the verdict/file callback the review waiter handles,
+  so the reviewer writes the files the wake reports.
+
 ## 1.8.1
 
 ### Fixed
