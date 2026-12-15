@@ -4753,6 +4753,93 @@ check_eq "suite review opt-out: tests pass unlocked" "pass" "$(printf '%s' "$SLK
 check_eq "suite review opt-out: test ran" "review-off" "$(cat "$SLK_REV_MARK" 2>/dev/null)"
 slk_stop_holder
 
+# 65l. SIGKILL of a live review or finish during its test releases the suite
+# lock immediately; no surviving command-substitution shell holds the flock.
+slk_crash_boss_exec() {
+  local st="$1" conf="$2"; shift 2
+  exec env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$conf" BOSS_STATE_DIR="$st" \
+    BOSS_LOG_FILE="$TMP/boss.log" \
+    HERDR_ENV=1 HERDR_PANE_ID=p-boss HERDR_WORKSPACE_ID=ws-1 \
+    HERDR_SOCKET_PATH="$SOCKET" HERDR_LIVE_PANES="" \
+    HERDR_AGENTS_JSON='[]' HERDR_TABS_JSON="" HERDR_DEAD_TABS="" \
+    HERDR_WORKTREE_MAP="$TMP/herdr-worktrees.jsonl" \
+    bash "$ROOT/runtime/bin/boss" "$@"
+}
+slk_wait_marker() {
+  local file="$1" i=0
+  while [ ! -s "$file" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -s "$file" ]
+}
+
+P_SLKCR="$TMP/project-suite-crash-review"
+make_project "$P_SLKCR"
+make_change "$P_SLKCR" slk-crash '- [ ] 1.1 Code.'
+SLK_CR_MARK="$TMP/suite-crash-review.started"
+SLK_CR_TPID="$TMP/suite-crash-review.testpid"
+SLK_CR_CONF="$TMP/suite-crash-review.toml"
+cat >"$SLK_CR_CONF" <<EOF
+default = "opencode"
+[projects]
+slkcr = "$P_SLKCR"
+[tests.slkcr]
+command = "printf '%s' \"\$\$\" > '$SLK_CR_TPID'; printf started > '$SLK_CR_MARK'; exec sleep 8"
+timeout_s = 30
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_CR_ST="$TMP/suite-crash-review-state"
+make_review_state "$SLK_CR_ST" "$P_SLKCR" slk-crash
+rm -f "$SLK_CR_MARK" "$SLK_CR_TPID"
+slk_crash_boss_exec "$SLK_CR_ST" "$SLK_CR_CONF" review slk-crash --project "$P_SLKCR" --json \
+  >"$TMP/suite-crash-review.out" 2>"$TMP/suite-crash-review.err" &
+SLK_CR_PID=$!
+if slk_wait_marker "$SLK_CR_MARK"; then ok; else bad "suite crash review: test did not start"; fi
+SLK_CR_TESTPID="$(cat "$SLK_CR_TPID" 2>/dev/null || true)"
+kill -9 "$SLK_CR_PID" 2>/dev/null || true
+wait "$SLK_CR_PID" 2>/dev/null || true
+if [ -n "$SLK_CR_TESTPID" ] && kill -0 "$SLK_CR_TESTPID" 2>/dev/null; then ok
+else bad "suite crash review: test process was not alive at kill"; fi
+if flock -n "$SLK_CR_ST/locks/suite.lock" -c : >/dev/null 2>&1; then ok
+else bad "suite crash review: lock still held after SIGKILL"; fi
+[ -n "$SLK_CR_TESTPID" ] && kill -TERM "$SLK_CR_TESTPID" 2>/dev/null || true
+
+P_SLKCRF="$TMP/project-suite-crash-finish"
+make_project "$P_SLKCRF"
+make_change "$P_SLKCRF" slk-crashf '- [ ] 1.1 Code.'
+SLK_CRF_MARK="$TMP/suite-crash-finish.started"
+SLK_CRF_TPID="$TMP/suite-crash-finish.testpid"
+SLK_CRF_CONF="$TMP/suite-crash-finish.toml"
+cat >"$SLK_CRF_CONF" <<EOF
+default = "opencode"
+[projects]
+slkcrf = "$P_SLKCRF"
+[tests.slkcrf]
+command = "printf '%s' \"\$\$\" > '$SLK_CRF_TPID'; printf started > '$SLK_CRF_MARK'; exec sleep 8"
+timeout_s = 30
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOF
+SLK_CRF_ST="$TMP/suite-crash-finish-state"
+mkdir -p "$SLK_CRF_ST"
+BOSS_CONFIG="$SLK_CRF_CONF" run_boss_state "$SLK_CRF_ST" dispatch slk-crashf --project "$P_SLKCRF" >/dev/null
+rm -f "$SLK_CRF_MARK" "$SLK_CRF_TPID"
+slk_crash_boss_exec "$SLK_CRF_ST" "$SLK_CRF_CONF" finish slk-crashf --project "$P_SLKCRF" \
+  >"$TMP/suite-crash-finish.out" 2>"$TMP/suite-crash-finish.err" &
+SLK_CRF_PID=$!
+if slk_wait_marker "$SLK_CRF_MARK"; then ok; else bad "suite crash finish: test did not start"; fi
+SLK_CRF_TESTPID="$(cat "$SLK_CRF_TPID" 2>/dev/null || true)"
+kill -9 "$SLK_CRF_PID" 2>/dev/null || true
+wait "$SLK_CRF_PID" 2>/dev/null || true
+if [ -n "$SLK_CRF_TESTPID" ] && kill -0 "$SLK_CRF_TESTPID" 2>/dev/null; then ok
+else bad "suite crash finish: test process was not alive at kill"; fi
+if flock -n "$SLK_CRF_ST/locks/suite.lock" -c : >/dev/null 2>&1; then ok
+else bad "suite crash finish: lock still held after SIGKILL"; fi
+[ -n "$SLK_CRF_TESTPID" ] && kill -TERM "$SLK_CRF_TESTPID" 2>/dev/null || true
+
 # 65d. A timed-out apply consumes a slot and status names it separately.
 TGC_ST="$TMP/test-timeout-count-state"
 mkdir -p "$TGC_ST/applies"

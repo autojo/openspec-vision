@@ -711,7 +711,7 @@ finish_worktree() {
   fi
   if [ -n "$test_cmd" ]; then
     test_timeout="$(config_test_timeout "$project")"
-    test_gate="$(finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
+    test_gate="$(exec 9>&-; finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
     test_result="$(printf '%s' "$test_gate" | jq -r '.result')"
     test_log="$(printf '%s' "$test_gate" | jq -r '.log')"
   fi
@@ -971,7 +971,7 @@ cmd_finish() {
   fi
   if [ -n "$test_cmd" ]; then
     test_timeout="$(config_test_timeout "$project")"
-    test_gate="$(finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
+    test_gate="$(exec 9>&-; finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
     test_result="$(printf '%s' "$test_gate" | jq -r '.result')"
     test_log="$(printf '%s' "$test_gate" | jq -r '.log')"
     merge_test="$test_result"

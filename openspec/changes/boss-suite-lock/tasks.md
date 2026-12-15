@@ -42,3 +42,25 @@
 - [x] 4.2 Run `./tests/run.sh` synchronously (watch the Pi load) and
       `openspec validate --all --strict`; verify green and update the runtime
       manifest/version notes
+
+## 5. Review findings (P2 only)
+
+- [x] 5.1 P2: a SIGKILL of `boss review`/`boss finish` leaves the suite lock held by
+      an orphaned command-substitution subshell that inherited fd 9. Hold the lock
+      so no surviving subshell keeps the flock (close the fd in the whole
+      substitution chain or hold it in a dedicated `flock` child that dies with
+      the suite), and add a crash test that kills a live review/finish during its
+      test and verifies the lock is free immediately
+
+## Accepted gaps (P3)
+
+- Killing `boss test` can release the lock while the test process keeps running
+  unlocked.
+- A `cd` failure can run the test command in the caller's cwd and leaks fd 9.
+- `finish --no-merge`/`--discard` on base-checkout applies skips the lock but
+  still runs the base test.
+- Some added tests cannot fail for the exact held-through-merge/test, real
+  crash-release and prompt/skill routing behaviours.
+- `boss doctor` reports `suite_lock ok` even when `flock` is missing and the lock
+  is enabled.
+- The self-lock isolation rule is only in the design, not in user-facing docs.
