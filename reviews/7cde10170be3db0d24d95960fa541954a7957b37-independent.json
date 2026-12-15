@@ -1,0 +1,55 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 4148,
+      "title": "Crash of boss review/finish leaves the suite lock held by an orphaned command-substitution subshell",
+      "description": "`test_gate_run` closes fd 9 only inside its inner `( ... )` subshell, but both callers run it inside a command substitution: `boss-review.sh:880` (`test_result=\"$(test_gate_run ...)\"`) and `boss-run.sh:714,974` via `finish_run_test` (`boss-run.sh:491`), which adds another command-substitution shell. Every subshell inherits fd 9 with the flock open file description. I reproduced this with the real `test_gate_run`: after killing the acquiring shell with SIGKILL while `sleep 12` ran, the surviving Bash subshell still had fd 9 pointing at `suite.lock` and `flock -n` failed for the full remaining test time (up to the 30-minute test budget in production). The holder pid in the metadata is dead, and if the EXIT trap runs on a catchable signal it truncates the metadata while the orphan still holds the lock, so status reports `on (holder: none)`. This contradicts the proposal/design claim that a crash releases the lock immediately (`kernel releases it on process exit, crash or reboot`) and can block every other suite for the whole test timeout after a boss crash. Close the lock fd in the whole subshell chain before spawning a child test (or hold the lock in a dedicated `flock` child process that dies with the suite), and add a crash test that kills a live `boss review`/`boss finish` during its test and checks the lock becomes free immediately."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-test.sh",
+      "line": 96,
+      "title": "Killing boss test releases the lock while the test process keeps running unlocked",
+      "description": "`boss test` closes fd 9 in the test/pipeline children (lines 96-102). Killing the `boss` process (SIGKILL/OOM, or a tool killing only the top pid) therefore releases the flock immediately, but the `run_with_deadline`/timeout/test child is orphaned and continues running (confirmed with a probe: `boss test` with `sleep 12`; after killing the boss pid, `flock -n` succeeded while `timeout` and `sleep 12` were still alive). A second `boss test`/review/finish can then start and run concurrently with the orphaned suite, recreating the exact parallel-suite load the lock exists to prevent. Either terminate the child when the lock holder dies (e.g. kill its process group on exit/signal) or keep the lock owned by the test process until the command ends; test the crash case rather than only a single-process helper."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 4148,
+      "title": "cd failure now runs the test command in the caller's cwd instead of failing, and leaks fd 9",
+      "description": "The new line `( cd \"$root\" && exec 9>&-; run_with_deadline ... )` changed precedence versus the old `( cd \"$root\" && run_with_deadline ... )`: the `;` separates the `&&` list from `run_with_deadline`, so when `cd` fails the test runs in the boss process's current directory instead of aborting, and `exec 9>&-` is skipped so the child inherits the lock fd. The same expression is copied at `boss-test.sh:96,100`. If a worktree or project root disappears between validation and execution (or a path is bad), the suite can run against the wrong checkout while holding (or leaking) the lock. Use `( cd \"$root\" || exit 1; exec 9>&-; run_with_deadline ... )` (or close fd 9 before `cd` and keep `cd ... && run_with_deadline`)."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 923,
+      "title": "finish --no-merge/--discard skips the suite lock on base-checkout applies but still runs the base test",
+      "description": "The lock is skipped whenever `discard` or `no_merge` is set, under the comment that those flags `neither merge nor run the base test`. That is only true in `finish_worktree` (early returns at lines 648-685). For a base-checkout apply (state `.worktree` is null), `cmd_finish` falls through to the base path at lines 963-990, which still runs `finish_run_test`; with `--no-merge` or `--discard` the suite runs with the lock enabled but unlocked, violating the rule that all boss-managed test runs share the lock. Acquire the lock unless the worktree path really returns before tests (or reject these flags for base-checkout applies / honor them there), and add a test for a base-checkout finish with `--no-merge`/`--discard`."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 4502,
+      "title": "Added tests cannot fail for held-through-merge/test, real-command crash release, or prompt/skill routing",
+      "description": "(a) The finish/review tests check that a busy lock blocks acquisition and that the lock is free after success/failure/timeout, but no test acquires the lock from a second process while finish's merge/base test or review's test is actually running. An implementation that called `suite_lock_release` immediately after `suite_lock_acquire` would pass all the new finish/review tests (lines 4502-4750). (b) The crash-release test (lines 4062-4130) runs a helper script whose process itself holds fd 9 (it ends in `exec sleep 60`), so it cannot catch the orphan-subshell review/finish case or the unlocked-orphan `boss test` case above. (c) No assertion checks that the apply prompt or the new `Tests and the suite lock` section contains `boss test`/the opt-out; deleting `apply_test_prompt_block` or the new SKILL section leaves the suite green (the existing ACP prompt test at ~6326 only checks the absence of `/opsx`). Add a concurrent-holder probe during finish/review tests, crash probes for real `boss test`/`review`/`finish`, and prompt/skill wording assertions."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 572,
+      "title": "doctor reports suite_lock ok even when flock is missing and the lock is enabled",
+      "description": "The dependencies check (lines 490-504) does not test for `flock`, and the new `suite_lock` check always adds status `ok` with `on (holder: none)` when enabled. On a host without `flock`, `boss doctor` reports overall ok while `boss test`, `boss review` and `boss finish` will all fail with `suite_lock_unavailable`. Report a `warn`/`fail` hint for `suite_lock` when it is enabled and `flock` is unavailable (and/or include `flock` in the dependency check), while keeping status `ok` when the operator disabled the lock."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-suite-lock/design.md",
+      "line": 88,
+      "title": "Design says boss test documents the self-lock isolation requirement, but no user-facing doc does",
+      "description": "The risk section states `a suite that itself invokes boss test with the real state dir would block on its own lock; ... the command documents the isolation requirement`. Neither `boss test --help` (`runtime/bin/boss` usage), `boss-test.sh` comments, nor the README suite-lock section mentions that a project suite invoking `boss test`/finish/review with the same `BOSS_STATE_DIR` will deadlock on its own lock for `BOSS_SUITE_LOCK_TIMEOUT_S` (default one hour). Add the isolation note to README / `boss test --help` (or implement re-entrancy/`--no-lock` if nested use is expected)."
+    }
+  ],
+  "reviewed_sha": "7cde10170be3db0d24d95960fa541954a7957b37"
+}

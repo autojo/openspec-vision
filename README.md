@@ -64,7 +64,7 @@ A single run installs, as regular copies and never as symbolic links:
 - the bundled runtime from `runtime/bin/` into `~/.local/bin`, with executable
   mode: `boss`, `boss-lib.sh`, `boss-waiter` and the command modules
   `boss-apply.sh`, `boss-status.sh`, `boss-review.sh`, `boss-run.sh`,
-  `boss-doctor.sh`, `boss-mission.sh`;
+  `boss-doctor.sh`, `boss-mission.sh`, `boss-test.sh`;
 - the 17 opencode `boss-*.md` wrappers into `~/.config/opencode/commands/` and
   the 17 Claude wrappers into `~/.claude/commands/boss/`;
 - the Herdr integration for `opencode` and `claude`.
@@ -933,9 +933,9 @@ it for plan or review.
 
 ## Test gate
 
-`boss review` and `boss finish` run the project's test command with a persistent,
-per-project budget. Configure it in `boss.toml`; the key is the registered
-project name from `[projects]`:
+`boss test`, `boss review` and `boss finish` run the project's test command with
+a persistent, per-project budget. Configure it in `boss.toml`; the key is the
+registered project name from `[projects]`:
 
 ```toml
 [tests.shop]
@@ -990,6 +990,40 @@ apply state also keeps `merge_test_at` and `merge_test_output`
 (`{path, tail}` with the last 40 lines). A timed-out apply counts as unfinished
 for `[missions] max_parallel` and appears in `boss status` as
 `merge: test_timeout (... test: timeout)`.
+
+### Shared suite lock and `boss test`
+
+All boss-managed test runs share one host-wide `flock` file at
+`$BOSS_STATE_DIR/locks/suite.lock`:
+
+- `boss test [<change>] [--project <name|path>] [--json]` runs the configured
+  or detected test command in the apply's live worktree (or the project
+  checkout), streams the output and exits with 0 (pass), 1 (fail) or 124
+  (timeout). It needs no Herdr pane. `--json` adds the result, command, root,
+  log, timeout, exit code and lock fields.
+- `boss review` holds the lock around its deterministic test run.
+- `boss finish` takes the lock before merging and holds it through the base
+  test; a lock timeout returns `suite_busy` without merging or recording a test
+  failure.
+
+The wait is bounded by `BOSS_SUITE_LOCK_TIMEOUT_S` (default 3600) and does not
+count against the project's test timeout. While a run waits, it reports the
+holder (project, change, pid, start time, command). The lock is on by default;
+switch it off for a fast server in `boss.toml` (the boolean key lives next to,
+and can coexist with, the per-project `[tests.<project>]` tables):
+
+```toml
+[tests]
+suite_lock = false
+
+[tests.shop]
+command = "npx vitest run"
+timeout_s = 1800
+```
+
+or for one process with `BOSS_SUITE_LOCK=off` (`on`/`1` forces it on and wins
+over the config). Off opens no lock file and keeps the old behavior; `boss
+doctor` and `boss status` show `suite_lock: on|off` and the current holder.
 
 ## Parallel missions
 
@@ -1578,7 +1612,8 @@ control, so the boundaries are worth stating once:
 - **`boss review` runs the project's test command.** It executes what it
   detects (`just test`, `npm test`, `pytest`, `make test`, `./tests/run.sh`,
   `./scripts/test.sh`, the legacy `[tests]`
-  string or `[tests.<project>].command`) with the resolved budget. That is code
+  string or `[tests.<project>].command`) with the resolved budget under the
+  same shared suite lock as `boss test` and `boss finish`. That is code
   from the target repository, run with the user's rights, exactly as a developer
   would run it.
 - **Worktrees isolate, they do not sandbox.** Parallel applies run in their own
@@ -1599,6 +1634,7 @@ pass on such a station).
 | `runtime/bin/boss-status.sh` | `status` |
 | `runtime/bin/boss-review.sh` | `review` (tasks, validate, tests, git, friction) |
 | `runtime/bin/boss-run.sh` | wait, inbox, journal, retrigger, finish, park, resume |
+| `runtime/bin/boss-test.sh` | `test` (streamed test run under the shared suite lock) |
 | `runtime/bin/boss-doctor.sh` | `doctor` |
 | `runtime/bin/boss-model.sh` | `model list`, `model check`, `model trial` |
 | `runtime/bin/boss-mission.sh` | missions and `reconcile` |

@@ -752,14 +752,16 @@ external_verify_prompt_block() {
 }
 
 # compose_acp_apply_prompt <project> <change> <note> <lessons> <external>
-# <commit> <yield> [<runner-extra>] -- the prompt for an ACP apply. An ACP
-# agent does not execute the editor-specific '/opsx-apply' recipe, so the
-# workflow reference is the OpenSpec CLI; the returned instruction owns the
-# steps and may call the other OpenSpec skills. The note/lessons/external/
-# commit/yield blocks follow unchanged.
+# <commit> <yield> [<runner-extra>] [<test-block>] -- the prompt for an ACP
+# apply. An ACP agent does not execute the editor-specific '/opsx-apply'
+# recipe, so the workflow reference is the OpenSpec CLI; the returned
+# instruction owns the steps and may call the other OpenSpec skills. The
+# note/lessons/external/test/commit/yield blocks follow unchanged; without an
+# explicit test block one is built for <project> and <change>.
 compose_acp_apply_prompt() {
-  local project="$1" change="$2" note="$3" lessons="$4" external="$5" commit="$6" yield="$7" extra="${8:-}"
+  local project="$1" change="$2" note="$3" lessons="$4" external="$5" commit="$6" yield="$7" extra="${8:-}" test_block="${9:-}"
   local instr files instruction head out
+  [ -n "$test_block" ] || test_block="$(apply_test_prompt_block "$project" "$change")"
   instr="$(cd "$project" && openspec instructions apply --change "$change" --json 2>/dev/null || true)"
   files=""
   instruction=""
@@ -775,6 +777,7 @@ compose_acp_apply_prompt() {
   [ -n "$note" ] && out="$out $note"
   [ -n "$lessons" ] && out="$out $lessons"
   [ -n "$external" ] && out="$out $external"
+  [ -n "$test_block" ] && out="$out $test_block"
   [ -n "$commit" ] && out="$out $commit"
   case "$extra" in
     /*) log "warning: ignoring the runner apply template '$extra' for the ACP transport; it looks like a slash command" ;;
@@ -1244,9 +1247,10 @@ dispatch_change() {
   apply_cmd="${apply_template/\{change\}/$change}"
   local runner_yield
   runner_yield="$(runner_yield_of "$runner")"
-  local gfile pfile lessons_block="" external_block commit_block
+  local gfile pfile lessons_block="" external_block commit_block test_block
   external_block="$(external_verify_prompt_block "$project" "$change")"
   commit_block="$(runner_commit_block "$runner")"
+  test_block="$(apply_test_prompt_block "$project" "$change")"
   gfile="$(lessons_global_path 2>/dev/null || true)"
   pfile="$(lessons_project_path "$project" 2>/dev/null || true)"
   if [ -n "$gfile" ] && [ -n "$pfile" ]; then
@@ -1257,7 +1261,7 @@ dispatch_change() {
   local acp_socket="" acp_deny="[]" acp_events="" acp_boss_bin="" acp_heartbeat=""
   if [ "$start" = "acp" ]; then
     acp_prompt="$(compose_acp_apply_prompt "$apply_root" "$change" "$note" "$lessons_block" \
-      "$external_block" "$commit_block" "$runner_yield" "$apply_cmd")"
+      "$external_block" "$commit_block" "$runner_yield" "$apply_cmd" "$test_block")"
     acp_command="$(printf '%s' "$runner" | jq -r '.command // empty')"
     acp_model="$(printf '%s' "$runner" | jq -r '.model // empty')"
     acp_effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
@@ -1301,7 +1305,7 @@ dispatch_change() {
   mkdir -p "$BOSS_APPLIES_DIR" || die_json "state_write" "cannot create state dir $BOSS_APPLIES_DIR"
   jq -n \
     --arg change "$change" --arg project "$project" --arg runner "$runner_name_out" \
-    --arg kind "$kind" --arg start "$start" --arg apply_cmd "$apply_cmd" --arg note "$note" --arg lessons "$lessons_block" --arg external_block "$external_block" --arg commit_block "$commit_block" --arg commit_policy "$(printf '%s' "$runner" | jq -r '.commit // "explorer"')" --arg yield "$runner_yield" --arg agent "$agent_name" \
+    --arg kind "$kind" --arg start "$start" --arg apply_cmd "$apply_cmd" --arg note "$note" --arg lessons "$lessons_block" --arg external_block "$external_block" --arg commit_block "$commit_block" --arg test_block "$test_block" --arg commit_policy "$(printf '%s' "$runner" | jq -r '.commit // "explorer"')" --arg yield "$runner_yield" --arg agent "$agent_name" \
     --arg pane_id "$pane_id" --arg tab_id "$tab_id" --arg workspace_id "$workspace_id" --arg boss "$dispatcher_boss" \
     --arg boss_pane "$dispatcher_pane" --arg boss_workspace "$dispatcher_workspace" \
     --arg boss_cwd "$dispatcher_cwd" --argjson boss_cross "$dispatcher_cross" \
@@ -1317,7 +1321,7 @@ dispatch_change() {
     --arg acp_socket "$acp_socket" --arg acp_events "$acp_events" --arg acp_boss_bin "$acp_boss_bin" \
     --arg acp_heartbeat "$acp_heartbeat" --arg acp_root "$apply_root" --argjson acp_deny "${acp_deny:-[]}" \
     --argjson mode "$mode_json" --argjson model "$model_json" \
-    '{change: $change, project: $project, runner: $runner, kind: $kind, transport: $start, apply_cmd: $apply_cmd, note: $note, lessons: $lessons, external_block: $external_block, commit_block: $commit_block, commit_policy: $commit_policy, yield: $yield, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), touches: $touches, declared: $declared, merge_state: "none", merged: false, merge_test: "not_run", kept: false, boss: $boss, boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_workspace: (if $boss_workspace == "" then null else $boss_workspace end), boss_cwd: (if $boss_cwd == "" then null else $boss_cwd end), boss_cross_workspace: $boss_cross, boss_cross_project: $boss_cross_project, base_head: (if $base_head == "" then null else $base_head end), waiter_pid: null, started_at: $started_at, last_state: $last_state, last_state_at: $last_state_at, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode, model: $model,
+    '{change: $change, project: $project, runner: $runner, kind: $kind, transport: $start, apply_cmd: $apply_cmd, note: $note, lessons: $lessons, external_block: $external_block, commit_block: $commit_block, test_block: $test_block, commit_policy: $commit_policy, yield: $yield, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), touches: $touches, declared: $declared, merge_state: "none", merged: false, merge_test: "not_run", kept: false, boss: $boss, boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_workspace: (if $boss_workspace == "" then null else $boss_workspace end), boss_cwd: (if $boss_cwd == "" then null else $boss_cwd end), boss_cross_workspace: $boss_cross, boss_cross_project: $boss_cross_project, base_head: (if $base_head == "" then null else $base_head end), waiter_pid: null, started_at: $started_at, last_state: $last_state, last_state_at: $last_state_at, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode, model: $model,
      acp: (if $start == "acp" then {
        command: $acp_command, apply_root: $acp_root, prompt: $acp_prompt,
        model: (if $acp_model == "" then null else $acp_model end),
@@ -1354,7 +1358,7 @@ dispatch_change() {
   else
     # Wait until the agent TUI can take input before prompting.
     await_runner_ready "$agent_name" "$pane_id" "$runner"
-    send_prompt "$agent_name" "$(compose_apply_prompt "$apply_cmd" "$note" "$lessons_block" "$external_block" "$commit_block" "$runner_yield")"
+    send_prompt "$agent_name" "$(compose_apply_prompt "$apply_cmd" "$note" "$lessons_block" "$external_block" "$commit_block" "$runner_yield" "$test_block")"
     herdr_raw "pane.report_metadata" "$(jq -nc --arg p "$pane_id" --arg c "$change" \
       '{pane_id: $p, source: "openspec", tokens: {os_change: $c, os_phase: "apply"}}')" >/dev/null || exit 1
     detach_waiter "$state_file"

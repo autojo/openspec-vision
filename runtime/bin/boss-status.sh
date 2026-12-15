@@ -52,8 +52,11 @@ status_one() {
   local transport acp_json acp_phase acp_stalled pending_permission pending_permissions last_stop_reason acp_usage acp_transcript acp_last_update
   local acp_child_alive acp_reader_alive acp_last_activity_at acp_last_activity_age acp_transport_lost_reason
   local worktree branch worktree_workspace merge_state merged merge_test kept review_root touches declared model_json
+  local suite_lock_json suite_lock_desc
   state_file="$(find_state_file "$change" "$project_name")" || exit 1
   project="$(jq -r '.project' "$state_file")"
+  suite_lock_json="$(suite_lock_state_json)"
+  suite_lock_desc="$(suite_lock_state_desc "$suite_lock_json")"
   runner="$(jq -r '.runner // empty' "$state_file" 2>/dev/null || true)"
   model_json="$(model_state_json "$state_file")"
   muted="$(jq -r '.model.mismatch_reported // false' "$state_file" 2>/dev/null || printf false)"
@@ -252,7 +255,8 @@ status_one() {
     --arg worktree "$worktree" --arg branch "$branch" --arg worktree_workspace "$worktree_workspace" \
     --arg merge_state "$merge_state" --argjson merged "$merged" --arg merge_test "$merge_test" \
     --argjson kept "$kept" --argjson touches "$touches" --argjson declared "$declared" --argjson model "$model_json" \
-    '{change: $change, project: $project, agent: $agent, runner: (if $runner == "" then null else $runner end), model: $model, agent_state: $agent_state, agent_status: $agent_state, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, transport: $transport, acp: (if $transport == "acp" then $acp else null end), acp_phase: (if $transport == "acp" then $acp_phase else null end), acp_stalled: (if $transport == "acp" then $acp_stalled else null end), pending_permission: (if $transport == "acp" then $pending_permission else null end), pending_permissions: (if $transport == "acp" then $pending_permissions else [] end), last_stop_reason: (if $last_stop_reason == "" then null else $last_stop_reason end), acp_usage: (if $transport == "acp" then $acp_usage else null end), acp_transcript: (if $acp_transcript == "" then null else $acp_transcript end), acp_last_update: (if $acp_last_update == "" then null else $acp_last_update end), acp_child_alive: (if $transport == "acp" then (if $acp_child_alive == "" then null else ($acp_child_alive == "true") end) else null end), acp_reader_alive: (if $transport == "acp" then (if $acp_reader_alive == "" then null else ($acp_reader_alive == "true") end) else null end), acp_last_activity_at: (if $acp_last_activity_at == "" then null else $acp_last_activity_at end), acp_last_activity_age_s: (if $acp_last_activity_age == "" then null else ($acp_last_activity_age | tonumber? // null) end), acp_transport_lost_reason: (if $acp_transport_lost_reason == "" then null else $acp_transport_lost_reason end), worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), merge_state: $merge_state, merged: $merged, merge_test: $merge_test, kept: $kept, touches: $touches, declared: $declared, pane: $pane, herdr_agent: $herdr_agent, waiter_pid: (if $waiter_pid == "" then null else ($waiter_pid | tonumber? // $waiter_pid) end), waiter_alive: $waiter_alive, waiter: $waiter, muted: $muted, inbox_pending: $inbox_pending, note: (if $note == "" then null else $note end), summary: (if $summary == "" then null else $summary end), last_state: $last_state, last_state_at: $last_state_at, tasks: $tasks, state: $state, human_tasks: $human_tasks, external_tasks: $external_tasks, opencode_version: (if $opencode_version == "" then null else ($opencode_version | tonumber? // null) end), permission_mode: (if $permission_mode == "" then null else $permission_mode end), lessons: {global: $lessons_global, project: $lessons_project}, git: {base_head: (if $base_head == "" then null else $base_head end), commits: $commits, diff_stat_range: $diff_stat_range, changed_files: $changed_files, diff_stat: $diff_stat}, blocked_dialog: (if $dialog == "" then null else $dialog end), boss: (if $boss == "" then null else $boss end), boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_reachable: $boss_reachable, boss_name_ok: $boss_name_ok, wake_plan: $wake_plan, wake_target: $wake_target, last_wake: $last_wake} + $role_status')"
+    --argjson suite_lock "$suite_lock_json" \
+    '{change: $change, project: $project, agent: $agent, runner: (if $runner == "" then null else $runner end), model: $model, agent_state: $agent_state, agent_status: $agent_state, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, transport: $transport, acp: (if $transport == "acp" then $acp else null end), acp_phase: (if $transport == "acp" then $acp_phase else null end), acp_stalled: (if $transport == "acp" then $acp_stalled else null end), pending_permission: (if $transport == "acp" then $pending_permission else null end), pending_permissions: (if $transport == "acp" then $pending_permissions else [] end), last_stop_reason: (if $last_stop_reason == "" then null else $last_stop_reason end), acp_usage: (if $transport == "acp" then $acp_usage else null end), acp_transcript: (if $acp_transcript == "" then null else $acp_transcript end), acp_last_update: (if $acp_last_update == "" then null else $acp_last_update end), acp_child_alive: (if $transport == "acp" then (if $acp_child_alive == "" then null else ($acp_child_alive == "true") end) else null end), acp_reader_alive: (if $transport == "acp" then (if $acp_reader_alive == "" then null else ($acp_reader_alive == "true") end) else null end), acp_last_activity_at: (if $acp_last_activity_at == "" then null else $acp_last_activity_at end), acp_last_activity_age_s: (if $acp_last_activity_age == "" then null else ($acp_last_activity_age | tonumber? // null) end), acp_transport_lost_reason: (if $acp_transport_lost_reason == "" then null else $acp_transport_lost_reason end), worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), merge_state: $merge_state, merged: $merged, merge_test: $merge_test, kept: $kept, touches: $touches, declared: $declared, pane: $pane, herdr_agent: $herdr_agent, waiter_pid: (if $waiter_pid == "" then null else ($waiter_pid | tonumber? // $waiter_pid) end), waiter_alive: $waiter_alive, waiter: $waiter, muted: $muted, inbox_pending: $inbox_pending, note: (if $note == "" then null else $note end), summary: (if $summary == "" then null else $summary end), last_state: $last_state, last_state_at: $last_state_at, tasks: $tasks, state: $state, human_tasks: $human_tasks, external_tasks: $external_tasks, opencode_version: (if $opencode_version == "" then null else ($opencode_version | tonumber? // null) end), permission_mode: (if $permission_mode == "" then null else $permission_mode end), lessons: {global: $lessons_global, project: $lessons_project}, git: {base_head: (if $base_head == "" then null else $base_head end), commits: $commits, diff_stat_range: $diff_stat_range, changed_files: $changed_files, diff_stat: $diff_stat}, blocked_dialog: (if $dialog == "" then null else $dialog end), boss: (if $boss == "" then null else $boss end), boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_reachable: $boss_reachable, boss_name_ok: $boss_name_ok, wake_plan: $wake_plan, wake_target: $wake_target, last_wake: $last_wake, suite_lock: $suite_lock} + $role_status')"
 
   if [ "$json_only" -eq 1 ]; then
     printf '%s\n' "$json"
@@ -265,6 +269,7 @@ status_one() {
     printf 'profile: %s\n' "$(printf '%s' "$role_status" | jq -r '.profile')"
   fi
   status_resolved_agents_line "$role_status"
+  printf 'suite_lock: %s\n' "$suite_lock_desc"
   if [ -n "$worktree" ]; then
     printf 'worktree: %s\n' "$worktree"
     printf 'branch: %s\n' "${branch:-unknown}"
@@ -466,12 +471,16 @@ status_all() {
   [ -n "$role_status" ] || role_status='{"profile":null,"active_profile":null,"agents":{},"resolved_agents":{},"profile_agents":{},"resolved":{},"roles":{}}'
   local files state_file agent agent_state waiter_pid waiter_alive_flag inbox_pending muted e json="[]" idx mission_state
   local opencode_version permission_mode transport acp_phase runner pending_count pending_ids pending_text model_json
+  local suite_lock_json suite_lock_desc
+  suite_lock_json="$(suite_lock_state_json)"
+  suite_lock_desc="$(suite_lock_state_desc "$suite_lock_json")"
   files="$(ls "$BOSS_APPLIES_DIR"/*.json 2>/dev/null || true)"
   if [ "$json_only" -eq 0 ]; then
     if [ "$(printf '%s' "$role_status" | jq -r '.profile // empty')" != "" ]; then
       printf 'profile: %s\n' "$(printf '%s' "$role_status" | jq -r '.profile')"
     fi
     status_resolved_agents_line "$role_status"
+    printf 'suite_lock: %s\n' "$suite_lock_desc"
     if [ -z "$files" ]; then
       printf 'no applies recorded\n'
     fi
@@ -566,7 +575,8 @@ status_all() {
   # top level plus the per-apply rows in "applies". This keeps the profile and
   # agents visible even when no apply is recorded.
   jq -nc --argjson role_status "$role_status" --argjson applies "$json" \
-    '$role_status + {applies: $applies}'
+    --argjson suite_lock "$suite_lock_json" \
+    '$role_status + {applies: $applies, suite_lock: $suite_lock}'
 }
 
 cmd_status() {

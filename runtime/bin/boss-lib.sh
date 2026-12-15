@@ -56,6 +56,9 @@ else
   BOSS_REVIEW_TEST_TIMEOUT_S_EXPLICIT=false
 fi
 BOSS_REVIEW_TEST_TIMEOUT_S="${BOSS_REVIEW_TEST_TIMEOUT_S:-300}"
+# Shared suite lock: one host-wide flock around boss-managed test runs.
+# BOSS_SUITE_LOCK_TIMEOUT_S bounds the wait for the lock, never the test itself.
+BOSS_SUITE_LOCK_TIMEOUT_S="${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}"
 BOSS_WAITER_STALL_MS="${BOSS_WAITER_STALL_MS:-2700000}"
 # After dispatch/retrigger/answer the apply may still sit at its old settled
 # state for a moment (the prompt has not been taken yet). Before the first
@@ -129,7 +132,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.9.0"
+BOSS_VERSION="1.10.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -258,6 +261,222 @@ state_lock() {
 # applies for the same change at the same time.
 dispatch_lock() {
   printf '%s/%s.lock\n' "$BOSS_LOCKS_DIR" "$(lock_key "dispatch:$1:$2")"
+}
+
+# --- Shared suite lock ---------------------------------------------------
+# One host-wide lock file guards every boss-managed test run. It is held with
+# flock so the kernel releases it on exit, crash or reboot; the holder writes
+# JSON metadata (pid, boot id, project, change, command, started_at) into the
+# same file while the lock is held. The mkdir state lock above is not used for
+# suites because its fixed stale age would break a long-running suite.
+BOSS_SUITE_LOCK_HELD=0
+BOSS_SUITE_LOCK_FD_OPEN=0
+
+# suite_lock_path -- path of the shared suite lock file.
+suite_lock_path() {
+  printf '%s/suite.lock\n' "$BOSS_LOCKS_DIR"
+}
+
+# suite_lock_boot_id -- kernel boot id when available, so a stale metadata
+# record from an earlier boot is distinguishable; 'unknown' otherwise.
+suite_lock_boot_id() {
+  local id=""
+  if [ -r /proc/sys/kernel/random/boot_id ]; then
+    id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+  fi
+  if [ -z "$id" ] && command -v sysctl >/dev/null 2>&1; then
+    id="$(sysctl -n kern.boottime 2>/dev/null | tr -d ' ' || true)"
+  fi
+  printf '%s' "${id:-unknown}"
+}
+
+# suite_lock_enabled -- 0 when the shared suite lock is enabled. The default is
+# on; [tests] suite_lock = false disables it, and BOSS_SUITE_LOCK=on|1 or
+# off|0 overrides the config for one process (the environment wins).
+suite_lock_enabled() {
+  local env_val="${BOSS_SUITE_LOCK:-}" val=""
+  case "$(printf '%s' "$env_val" | tr '[:upper:]' '[:lower:]')" in
+    on|1|true) return 0 ;;
+    off|0|false) return 1 ;;
+  esac
+  if [ -f "$BOSS_CONFIG" ] && command -v python3 >/dev/null 2>&1; then
+    val="$(python3 - "$BOSS_CONFIG" 2>/dev/null <<'PY'
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit(0)
+try:
+    with open(sys.argv[1], "rb") as f:
+        cfg = tomllib.load(f)
+except Exception:
+    sys.exit(0)
+tests = cfg.get("tests")
+value = tests.get("suite_lock") if isinstance(tests, dict) else None
+if isinstance(value, bool):
+    print("true" if value else "false")
+elif isinstance(value, str):
+    print(value.strip().lower())
+PY
+)"
+  fi
+  case "$val" in
+    false|off|0|no) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+# suite_lock_holder_json [<lock-file>] -- compact JSON holder metadata from the
+# lock file, or empty when the file is missing, empty or not valid metadata.
+suite_lock_holder_json() {
+  local lock="${1:-$(suite_lock_path)}" raw
+  [ -f "$lock" ] || return 0
+  raw="$(cat "$lock" 2>/dev/null || true)"
+  [ -n "$raw" ] || return 0
+  printf '%s' "$raw" | jq -ce 'if type == "object" and (.pid != null) then . else empty end' 2>/dev/null || true
+}
+
+# suite_lock_holder_desc <holder-json> -- one-line holder description naming
+# project, change, pid, start time and command.
+suite_lock_holder_desc() {
+  local holder="${1:-}" out
+  [ -n "$holder" ] || { printf 'unknown holder'; return 0; }
+  out="$(printf '%s' "$holder" | jq -r '"project=\(.project // "-") change=\(.change // "-") pid=\(.pid // "-") started_at=\(.started_at // "-") command=\(.command // "-")"' 2>/dev/null || true)"
+  printf '%s' "${out:-unknown holder}"
+}
+
+# suite_lock_report_wait <holder-json> -- visible notice while this process
+# waits for another suite to release the lock.
+suite_lock_report_wait() {
+  local holder="$1" desc
+  desc="$(suite_lock_holder_desc "$holder")"
+  if [ -n "${BOSS_LOG_FILE:-}" ]; then
+    log "suite lock: waiting for suite lock held by $desc"
+  fi
+  printf 'waiting for suite lock held by %s\n' "$desc" >&2
+}
+
+# suite_lock_state_json -- compact {enabled, holder} describing the lock for
+# status and doctor. When the lock is not held, holder is null even if stale
+# metadata from a crash remains in the file.
+suite_lock_state_json() {
+  if ! suite_lock_enabled; then
+    jq -nc '{enabled: false, holder: null}'
+    return 0
+  fi
+  local lock holder="" held=0
+  lock="$(suite_lock_path)"
+  if [ -f "$lock" ] && command -v flock >/dev/null 2>&1; then
+    # A free probe briefly takes the lock; when the lock is already held it
+    # fails immediately and we report the current holder metadata.
+    if ! flock -n "$lock" -c : >/dev/null 2>&1; then
+      held=1
+    fi
+  fi
+  if [ "$held" -eq 1 ]; then
+    holder="$(suite_lock_holder_json "$lock")"
+  fi
+  if [ -n "$holder" ]; then
+    printf '%s' "$holder" | jq -c '{enabled: true, holder: .}'
+  else
+    jq -nc '{enabled: true, holder: null}'
+  fi
+}
+
+# suite_lock_state_desc <state-json> -- short text: off, on (holder: none), or
+# on (holder: ...).
+suite_lock_state_desc() {
+  local state="$1" enabled holder
+  enabled="$(printf '%s' "$state" | jq -r '.enabled // false' 2>/dev/null || printf false)"
+  if [ "$enabled" != "true" ]; then
+    printf 'off'
+    return 0
+  fi
+  holder="$(printf '%s' "$state" | jq -c '.holder // empty' 2>/dev/null || true)"
+  if [ -n "$holder" ]; then
+    printf 'on (holder: %s)' "$(suite_lock_holder_desc "$holder")"
+  else
+    printf 'on (holder: none)'
+  fi
+}
+
+# suite_lock_acquire <project> <change> <command> [<timeout-seconds>] -- take
+# the shared suite lock. A disabled lock returns 0 without opening the file. A
+# missing flock while enabled fails with suite_lock_unavailable; a wait past
+# BOSS_SUITE_LOCK_TIMEOUT_S (default 3600) fails with suite_busy. On success
+# the holder metadata is written into the lock file and an EXIT trap releases
+# the lock. The fd is closed in test child processes by the callers.
+suite_lock_acquire() {
+  local project="${1:-}" change="${2:-}" command="${3:-}"
+  local timeout="${4:-${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}}"
+  local lock boot started holder json rc
+  BOSS_SUITE_LOCK_HELD=0
+  if ! suite_lock_enabled; then
+    return 0
+  fi
+  if ! command -v flock >/dev/null 2>&1; then
+    die_json "suite_lock_unavailable" "the suite lock is enabled but 'flock' is not on PATH; install flock or set [tests] suite_lock = false / BOSS_SUITE_LOCK=off"
+  fi
+  case "$timeout" in
+    ''|*[!0-9]*) die_json "invalid_suite_lock_timeout" "BOSS_SUITE_LOCK_TIMEOUT_S must be a non-negative integer number of seconds, got '$timeout'" ;;
+  esac
+  lock="$(suite_lock_path)"
+  mkdir -p "$BOSS_LOCKS_DIR" 2>/dev/null \
+    || die_json "suite_lock_unavailable" "cannot create suite lock directory $BOSS_LOCKS_DIR"
+  # Open read-write without truncating: opening with '>' would wipe the live
+  # holder metadata before this process has acquired the lock.
+  exec 9<>"$lock" \
+    || die_json "suite_lock_unavailable" "cannot open suite lock file $lock"
+  BOSS_SUITE_LOCK_FD_OPEN=1
+  flock -n 9
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    if [ "$timeout" -eq 0 ] 2>/dev/null; then
+      rc=1
+    else
+      holder="$(suite_lock_holder_json "$lock")"
+      suite_lock_report_wait "$holder"
+      flock -w "$timeout" 9
+      rc=$?
+    fi
+  fi
+  if [ "$rc" -ne 0 ]; then
+    exec 9>&-
+    BOSS_SUITE_LOCK_FD_OPEN=0
+    holder="$(suite_lock_holder_json "$lock")"
+    die_json "suite_busy" "suite lock wait timed out after ${timeout}s (held by $(suite_lock_holder_desc "$holder"))" \
+      "$(jq -nc --argjson h "${holder:-null}" '{holder: $h}')"
+  fi
+  BOSS_SUITE_LOCK_HELD=1
+  boot="$(suite_lock_boot_id)"
+  started="$(now_iso)"
+  json="$(jq -nc --argjson pid "$$" --arg boot "$boot" --arg project "$project" \
+    --arg change "$change" --arg command "$command" --arg started "$started" \
+    '{pid: $pid, boot_id: $boot, project: $project,
+      change: (if $change == "" then null else $change end),
+      command: $command, started_at: $started}')"
+  : >"$lock"
+  printf '%s\n' "$json" >&9
+  trap 'suite_lock_release' EXIT
+  return 0
+}
+
+# suite_lock_release -- clear the holder metadata and close the lock fd. Safe
+# to call when no lock is held or from the EXIT trap after an explicit release.
+suite_lock_release() {
+  local lock
+  if [ "${BOSS_SUITE_LOCK_FD_OPEN:-0}" != "1" ]; then
+    BOSS_SUITE_LOCK_HELD=0
+    return 0
+  fi
+  lock="$(suite_lock_path)"
+  if [ -f "$lock" ]; then
+    : >"$lock" 2>/dev/null || true
+  fi
+  exec 9>&-
+  BOSS_SUITE_LOCK_FD_OPEN=0
+  BOSS_SUITE_LOCK_HELD=0
+  return 0
 }
 
 # boss_version_line -- one line naming the runtime version and, when it can be
@@ -2457,16 +2676,24 @@ journal_append() {
   return 0
 }
 
+# apply_test_prompt_block <project> <change> -- prompt text routing the apply's
+# test runs through 'boss test' under the shared suite lock.
+apply_test_prompt_block() {
+  local project="$1" change="$2"
+  printf "Run the project tests through 'boss test %s --project %s' instead of ./tests/run.sh or another raw test command; boss holds a shared suite lock around test runs. The lock is on by default; a fast server can switch it off with [tests] suite_lock = false or BOSS_SUITE_LOCK=off." "$change" "$project"
+}
+
 # compose_apply_prompt <apply-cmd> <note> <lessons> <external> <commit> <yield>
-# -- the text sent to the apply agent: command, note, lessons,
-# external-verification instructions, commit policy, then the yield. The yield
-# ends the prompt on purpose.
+# [<test-block>] -- the text sent to the apply agent: command, note, lessons,
+# external-verification instructions, commit policy, test instruction, then
+# the yield. The yield ends the prompt on purpose.
 compose_apply_prompt() {
   local out="$1"
   [ -n "${2:-}" ] && out="$out $2"
   [ -n "${3:-}" ] && out="$out $3"
   [ -n "${4:-}" ] && out="$out $4"
   [ -n "${5:-}" ] && out="$out $5"
+  [ -n "${7:-}" ] && out="$out $7"
   [ -n "${6:-}" ] && out="$out $6"
   printf '%s' "$out"
 }
@@ -3916,7 +4143,9 @@ test_command_available() {
 # print pass, fail or timeout.
 test_gate_run() {
   local root="$1" cmd="$2" secs="$3" log="$4" rc
-  ( cd "$root" && run_with_deadline "$secs" bash -c "$cmd" ) >"$log" 2>&1
+  # Close the suite-lock fd in the test child so a killed boss process releases
+  # the lock instead of leaving the test process holding it.
+  ( cd "$root" && exec 9>&-; run_with_deadline "$secs" bash -c "$cmd" ) >"$log" 2>&1
   rc=$?
   case "$rc" in
     0) printf 'pass' ;;

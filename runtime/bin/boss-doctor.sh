@@ -569,6 +569,11 @@ cmd_doctor() {
     doctor_add test_command warn "no test command recognized; the review will report not_run"
   fi
 
+  local suite_lock_state suite_lock_desc
+  suite_lock_state="$(suite_lock_state_json)"
+  suite_lock_desc="$(suite_lock_state_desc "$suite_lock_state")"
+  doctor_add suite_lock ok "$suite_lock_desc"
+
   doctor_check_worktrees "$project" "$have_herdr" "$fix"
 
   # The registry must only name living panes that are still in their workspace.
@@ -904,7 +909,7 @@ cmd_doctor() {
     return 0
   fi
   printf 'project: %s\n' "$project"
-  printf '%s' "$checks" | jq -r '.[] | "\(.id): \(.status)" + (if .hint then " -- \(.hint)" else "" end)'
+  printf '%s' "$checks" | jq -r '.[] | if .id == "suite_lock" then "suite_lock: \(.hint)" else "\(.id): \(.status)" + (if .hint then " -- \(.hint)" else "" end) end'
   printf 'overall: %s\n' "$overall"
   printf '%s\n' "$json"
   return 0

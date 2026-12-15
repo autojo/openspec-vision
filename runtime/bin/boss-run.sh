@@ -303,7 +303,7 @@ cmd_retrigger() {
   ensure_config
   profile_preflight "$profile_explicit"
 
-  local state_file agent pane_id apply_cmd res project runner_yield lessons_block external_block commit_block
+  local state_file agent pane_id apply_cmd res project runner_yield lessons_block external_block commit_block test_block
   local recorded_runner retrigger_explicit
   state_file="$(find_state_file "$change" "$project_name")" || exit 1
   recorded_runner="$(jq -r '.runner // empty' "$state_file")"
@@ -395,6 +395,11 @@ cmd_retrigger() {
   else
     commit_block="$(runner_commit_block "$(jq -c --arg c "$(jq -r '.commit_policy // "explorer"' "$state_file")" '. + {commit: $c}' "$state_file")")"
   fi
+  if jq -e 'has("test_block")' "$state_file" >/dev/null 2>&1; then
+    test_block="$(jq -r '.test_block // ""' "$state_file")"
+  else
+    test_block="$(apply_test_prompt_block "$project" "$change")"
+  fi
   if [ "$note_given" -eq 1 ]; then
     write_state_field "$state_file" note "$note"
   else
@@ -415,7 +420,7 @@ cmd_retrigger() {
     acp_pid="$(acp_supervisor_pid "$state_file")"
     if acp_pid_alive "$acp_pid"; then
       acp_prompt="$(compose_acp_apply_prompt "$acp_root" "$change" "$note" "$lessons_block" \
-        "$external_block" "$commit_block" "$runner_yield" "$apply_cmd")"
+        "$external_block" "$commit_block" "$runner_yield" "$apply_cmd" "$test_block")"
       resp="$(acp_control_send "$(jq -r '.acp.control_socket // empty' "$state_file")" \
         "$(jq -nc --arg t "$acp_prompt" '{command: "prompt", text: $t}')" 30 || true)"
       resp_ok="$(printf '%s' "$resp" | jq -r '.ok // false' 2>/dev/null || printf false)"
@@ -463,7 +468,7 @@ cmd_retrigger() {
 
   # The waiter stays armed across turns; make sure one is alive before prompting.
   res="$(ensure_waiter "$state_file")"
-  send_prompt "$pane_id" "$(compose_apply_prompt "$apply_cmd" "$note" "$lessons_block" "$external_block" "$commit_block" "$runner_yield")"
+  send_prompt "$pane_id" "$(compose_apply_prompt "$apply_cmd" "$note" "$lessons_block" "$external_block" "$commit_block" "$runner_yield" "$test_block")"
   log "retrigger: change=$change agent=$agent waiter=$res"
 
   append_event "$(events_file_for "$project" "$change")" retrigger \
@@ -706,7 +711,7 @@ finish_worktree() {
   fi
   if [ -n "$test_cmd" ]; then
     test_timeout="$(config_test_timeout "$project")"
-    test_gate="$(finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
+    test_gate="$(exec 9>&-; finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
     test_result="$(printf '%s' "$test_gate" | jq -r '.result')"
     test_log="$(printf '%s' "$test_gate" | jq -r '.log')"
   fi
@@ -727,6 +732,9 @@ finish_worktree() {
   else
     merge_test="not_run"
   fi
+  # The merge and the base test are done; release the suite lock before the
+  # cleanup work continues.
+  suite_lock_release
 
   if [ -n "$test_gate" ]; then
     finish_record_test "$state_file" "done" "$merge_test" "$test_gate" \
@@ -895,19 +903,31 @@ cmd_finish() {
 
   # Finishing only ends the apply session; archiving stays a separate step.
   # The one thing worth guarding is an agent that is still working.
+  local acp_finish=0
   if acp_is_acp "$state_file"; then
+    acp_finish=1
     local acp_phase
     acp_phase="$(jq -r '.acp.phase // "unknown"' "$state_file" 2>/dev/null || printf unknown)"
     if [ "$force" -ne 1 ] && [ "$acp_phase" = "working" ]; then
       die_json "agent_working" "ACP apply for '$change' is still working; wait for it (boss wait $change) or use --force"
     fi
-    acp_stop_supervisor "$state_file" finish
   else
     agent_state="$(agent_state_of "$pane_id")"
     if [ "$force" -ne 1 ] && [ "$agent_state" = "working" ]; then
       die_json "agent_working" "apply agent for '$change' is still working; wait for it (boss wait $change) or use --force"
     fi
   fi
+
+  # The suite lock is taken before the merge and held through the base test;
+  # --discard and --no-merge neither merge nor run the base test.
+  if [ "$discard" -ne 1 ] && [ "$no_merge" -ne 1 ]; then
+    local finish_lock_cmd
+    finish_lock_cmd="$(config_test_command "$project" 2>/dev/null || true)"
+    [ -n "$finish_lock_cmd" ] || finish_lock_cmd="$(detect_test_command "$project" 2>/dev/null || true)"
+    [ -n "$finish_lock_cmd" ] || finish_lock_cmd="boss finish $change"
+    suite_lock_acquire "$project" "$change" "$finish_lock_cmd"
+  fi
+  [ "$acp_finish" -eq 1 ] && acp_stop_supervisor "$state_file" finish
 
   local finish_worktree_path finish_branch
   finish_worktree_path="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
@@ -951,7 +971,7 @@ cmd_finish() {
   fi
   if [ -n "$test_cmd" ]; then
     test_timeout="$(config_test_timeout "$project")"
-    test_gate="$(finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
+    test_gate="$(exec 9>&-; finish_run_test "$project" "$change" "$test_cmd" "$test_timeout")"
     test_result="$(printf '%s' "$test_gate" | jq -r '.result')"
     test_log="$(printf '%s' "$test_gate" | jq -r '.log')"
     merge_test="$test_result"
@@ -965,6 +985,9 @@ cmd_finish() {
     finish_record_test "$state_file" "test_failed" "fail" "$test_gate" >/dev/null 2>&1 || true
     die_json "merge_test_failed" "the base checkout $project failed '$test_cmd' (log: $test_log); the state was kept so a second finish can retry after the fix"
   fi
+  # The base test is done; release the suite lock before the remaining finish
+  # work.
+  suite_lock_release
 
   # Snapshot the friction before the state file (and with it started_at/note)
   # disappears: append the raw finish event and one aggregated cycle record.
