@@ -1,0 +1,104 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 5024,
+      "title": "Session cleanup is not idempotent: aborting an already-deleted session fails the retry",
+      "description": "`opencode_sessions_cleanup_ids` treats any nonzero `opencode api post /api/session/<id>/abort` as a fatal `abort_failed` and skips delete (`boss-lib.sh:5022-5031`), while the design records that the real abort endpoint returns 404 SessionNotFoundError for an unknown id. Any retry after partial success therefore blocks forever: finish/discard cleans sessions first and can then fail on worktree/branch removal while the state still carries the session ids; a second finish/discard re-aborts the now-absent id and returns `cleanup_failed`. The same happens for a multi-session apply where one delete fails, for kept/no-merge states whose ids remain in `ownership.sessions` after the session was deleted, and for doctor's stale-record pass (`boss-doctor.sh:1095-1106,1176`), which deliberately adds ids already absent from the session list. The test stub `api post` always exits 0 even for unknown ids (tests/run.sh:164-177), so no test exercises this. Check the session list first (or treat not-found/404 as already cleaned) so abort/delete/verify converge."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/lib/boss_process.py",
+      "line": 100,
+      "title": "Process reaper has no non-/proc fallback; on macOS it silently reports success while killing nothing",
+      "description": "`scan()` only lists `/proc` (`boss_process.py:100-134`) and `_read_cmdline`, `_read_environ`, `_read_cwd` and `_ancestors` all read `/proc` only. The design explicitly requires a `ps eww`/`ps -E` best-effort fallback where `/proc` is unavailable, and this project supports macOS (see the macOS portability decisions). On macOS `scan()` returns an empty process table, so `list_owned` reports `owned_count: 0`, `reap_owned` returns no survivors, and stop/finish/discard/doctor --fix all claim verified success while owned processes keep running. That contradicts the spec requirement to verify termination and report survivors instead of claiming success. Add the documented ps fallback or fail closed when process discovery is unavailable."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 596,
+      "title": "Failed dispatch ignores failed tree termination and deletes the state on base-checkout or existing-worktree dispatches",
+      "description": "In `die_json`, `boss_stop_apply_owned \"$BOSS_FAILED_STATE\" finish || true` discards the stop result and immediately clears `BOSS_FAILED_ACP_PID` (`boss-lib.sh:596-600`). Only when `BOSS_FAILED_WORKTREE` is set does `worktree_cleanup_failed` pass the state file to `boss_worktree_remove_verified` and get a second stop/verification (`boss-lib.sh:618-623,1112-1136`). For a failed dispatch without a newly created worktree (base-checkout apply, or a resumed apply using an existing worktree), `rollback_failed` stays 0 and the state is deleted at `boss-lib.sh:625-630` even if processes survived. The spec's failed-dispatch scenario requires the tree to be stopped and verified gone before state/worktree removal, and the survivor scenario forbids reporting cleanup complete. Keep the state and report cleanup failure whenever `boss_stop_apply_owned` returns nonzero."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 4891,
+      "title": "rm -rf fallback proceeds when the project git common dir cannot be verified",
+      "description": "The verified removal helper computes `common` and `wt_common` but allows the canonical `rm -rf -- \"$wt_canon\"` when either is empty: `[ -z \"$common\" ] || [ -z \"$wt_common\" ] || [ \"$wt_common\" = \"$common\" ]` (`boss-lib.sh:4881-4895`). The design requires the common-dir identity check before any rm -rf fallback. If `git -C \"$worktree\" rev-parse --git-common-dir` fails (broken registration or a non-worktree directory present at the canonical path), `wt_common` is empty and the directory is deleted solely because its path matches the canonical project-hash layout. Require `common` non-empty and `wt_common == common` before the fallback; otherwise keep it and report the mismatch."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 968,
+      "title": "Ghost-session cleanup treats an unavailable Herdr as a dead tab and can kill/delete a live session",
+      "description": "`doctor_sidecar_tab_live` returns false whenever `herdr tab get` and `herdr agent get` fail (`boss-doctor.sh:968-979`), without distinguishing `tab not found` from Herdr being unavailable or erroring (unlike `herdr_close_review_tab`, which checks whether the pane list is readable). A review/plan sidecar whose Herdr query transiently fails is placed in `stale_recs` (`boss-doctor.sh:1035-1064`), and `--fix` then reaps processes by its session id and aborts/deletes the session (`boss-doctor.sh:1168-1190`). The spec says a session with a live tab/agent must never be deleted and listing/owner verification failures must fail closed. Verify tab absence from a readable Herdr tab list (or treat query failure as unknown/live) before deleting."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 10858,
+      "title": "Failed-dispatch rollback test never spawns the detached child it claims to verify",
+      "description": "The test runs `FAKE_ACP_MODE=no_handshake` with `FAKE_ACP_DETACHED_ON_INIT` and then asserts the spawned child is gone (`tests/run.sh:10855-10865`). But the fake agent handles `no_handshake` by sending an error and `continue`ing before `spawn_detached` (`tests/run.sh:779-793`), so `$AFD_PIDF` is never written and `AFD_CHILD` is empty. The assertion `[ -n \"$AFD_CHILD\" ] && kill -0 ...` then evaluates false and reports 0, passing without exercising any rollback. Combined with the ignored stop failure in `die_json`, the failed-dispatch tree rollback is untested. Make the fake spawn the detached child before failing the handshake (or use a failure mode after initialize) and assert the child was actually recorded before checking it is dead."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 395,
+      "title": "Doctor --fix keeps state on stop/session cleanup failure without recording cleanup incomplete",
+      "description": "In `doctor_check_worktrees`, both the stale-state removal path (`boss-doctor.sh:320-342`) and the merged cleanup path (`boss-doctor.sh:361-396`) only append a warning and keep the state when `boss_stop_apply_owned` or `opencode_apply_sessions_cleanup` fails; they never call `state_mark_cleanup_incomplete`. The spec/design require a cleanup-failure record (`cleanup.state=incomplete` plus residuals/last error) so `boss status` reports it and retry converges; as implemented `status` shows no cleanup field and the failure is only visible in that doctor run's warning. Mark the state cleanup incomplete on those failures, mirroring finish/discard."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 10837,
+      "title": "Post-finish survivors assertion passes vacuously because finish deleted the state file",
+      "description": "`check_contains \"acp detach finish: survivors empty\" \"0\" \"$(jq -r '(.acp.survivors // []) | length' \"$ADF_SF\" 2>/dev/null || printf 0)\"` runs after `boss finish` has removed `$ADF_SF`. jq fails on the missing file and the fallback prints 0, so the assertion returns 0 for any implementation; it can only fail if finish itself failed and left a state with survivors. Assert survivors before finish (or inspect the supervisor log/state copy) so a survivor recorded during shutdown is actually detected."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 81,
+      "title": "doctor_orphan_backup_name checks branch uniqueness in the caller's repo, not the project",
+      "description": "`doctor_orphan_backup_name` runs `git show-ref --verify --quiet \"refs/heads/$candidate\"` without `-C \"$project\"` (`boss-doctor.sh:81-90`), while callers create the branch in `$project` (`boss-doctor.sh:114,145,256`). The uniqueness loop therefore inspects whatever repository is the current directory (in tests often the boss checkout). A same-second retry or existing `park/<change>-reaped-<ts>` branch is missed, `git branch` fails, and backup/removal is reported failed instead of using the `-2` suffix. Pass the project path into the helper."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 4540,
+      "title": "state_record_session leaks the state lock when jq fails",
+      "description": "`state_record_session` acquires `state_lock` and returns 1 in the jq-failure branch before `lock_release` (`boss-lib.sh:4540-4558`). The lock directory then remains until the stale-lock timeout, blocking later state updates for that apply. Release the lock on both success and failure paths (as `write_state_field` does)."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 1536,
+      "title": "Native interrupt reaps the token-owned tree without a reliable live-agent exclusion",
+      "description": "For a native interrupt, the reaper is given only the apply token plus whatever pids `boss_pane_process_pids` returns (`boss-run.sh:1536-1546`). If `herdr pane process-info` fails or returns no process info, the exclusion list is empty and `boss_process_reap_raw --token ...` will terminate the pane's own agent process (and its shell), breaking the resumable session the interrupt is meant to preserve. Include the pane/agent pids from another source or skip reaping when the pane process list cannot be resolved."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 5109,
+      "title": "Sidecar session cleanup treats missing engine/runner as OpenCode-backed",
+      "description": "`opencode_sidecar_sessions_cleanup` only skips non-OpenCode records when `engine` is non-empty and not `opencode` and the runner does not mention opencode (`boss-lib.sh:5109-5114`). A legacy review/plan sidecar with a recorded `session_id` but empty `engine` and `runner` is therefore sent to `opencode session delete`, contrary to the design's 'Only OpenCode-backed records are targeted'. Require explicit OpenCode evidence (engine or runner) before deleting, or skip unknown engines."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1452,
+      "title": "plan_state_remove has no caller; plan sidecar cleanup only happens through doctor",
+      "description": "Task 4.1 requires session cleanup on permanent review/plan sidecar removal, and a `plan_state_remove` helper was added (`boss-lib.sh:1449-1456`), but grep shows no call site anywhere in the runtime; plan tabs have no lifecycle removal path invoking it, so a plan sidecar is only cleaned when `boss doctor --fix` notices the dead tab via `ghost_sessions`. If plan tabs are ever closed by a runtime command, wire this helper into it; otherwise remove the dead helper and document that plan session cleanup is doctor-only."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 860,
+      "title": "README says keep-worktree/no-merge finish paths use the verified worktree/branch helper",
+      "description": "README.md:860-864 lists `--keep-worktree` and `--no-merge` among the finish paths that 'stop the owned tree first, clean recorded OpenCode sessions, then use one verified worktree/branch helper'. Those paths intentionally keep the worktree and branch and never call `boss_worktree_remove_verified` (`boss-run.sh:701-735,867-883`). Reword so the verified-removal helper is attributed only to the removal paths (green cleanup, discard, rollback, merged doctor cleanup)."
+    }
+  ],
+  "reviewed_sha": "35e4011409aef50a4600a06313b6b17e4636567e"
+}
