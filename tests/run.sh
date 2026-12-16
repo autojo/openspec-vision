@@ -6508,7 +6508,14 @@ err="$(acp_boss_fail "$AS11" dispatch acp-slot-b --project acp-test --runner ope
 check_contains "acp slots: limit refuses" "parallel_limit" "$err"
 check_contains "acp slots: current and max" '"current":1' "$err"
 kill_acp_supervisor "$S11A"
-sleep 0.2
+# Wait until the supervisor has really exited; a fixed sleep races the
+# graceful shutdown on a loaded host and turns this into a false failure.
+S11A_PID="$(jq -r '.acp.supervisor_pid // empty' "$S11A" 2>/dev/null || true)"
+i=0
+while [ "$i" -lt 100 ] && [ -n "$S11A_PID" ] && kill -0 "$S11A_PID" 2>/dev/null; do
+  sleep 0.1
+  i=$((i + 1))
+done
 check_eq "acp slots: dead supervisor frees the slot" "0" \
   "$(HERDR_AGENTS_JSON="$ACP_AGENTS" BOSS_CONFIG="$ACP_CONF" run_lib_state "$AS11" open_apply_count)"
 acp_wait_event "$(acp_events_file "$AS11" "$AP" acp-slot-a)" lost \
