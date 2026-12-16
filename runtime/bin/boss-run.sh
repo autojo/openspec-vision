@@ -175,6 +175,224 @@ cmd_wait_all() {
   printf '%s\n' "$json"
 }
 
+# ----------------------------------------------------------------- recover ---
+
+# cmd_recover [--project <name|path>] [--all-projects] [--json] -- detect apply
+# states, review/plan sidecars and waiters from an earlier host boot and heal
+# what can be healed safely: stale workspace ids, dead native waiters, dead
+# ACP supervisors and missing review sidecar workspaces. It never retriggers or
+# removes work automatically; each ACP apply with worktree work names the
+# explicit `boss retrigger` next step.
+cmd_recover() {
+  ensure_config
+  local project_name="" all_projects=0 json_only=0 arg
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --project) project_name="${1:-}"; shift ;;
+      --all-projects) all_projects=1 ;;
+      --json) json_only=1 ;;
+      -h|--help) usage ;;
+      --*) usage_error "unknown option: $arg" ;;
+      *) usage_error "unexpected argument: $arg" ;;
+    esac
+  done
+  local scope_project="" scope_ws=""
+  if [ "$all_projects" -eq 0 ]; then
+    if [ -n "$project_name" ]; then
+      scope_project="$(resolve_project "$project_name")" || exit 1
+    else
+      scope_project="$(find_openspec_root "$PWD" || true)"
+      [ -n "$scope_project" ] || scope_ws="${BOSS_CALLER_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
+    fi
+    if [ -z "$scope_project" ] && [ -z "$scope_ws" ]; then
+      die_json "project_unknown" "cannot derive a project from $PWD; pass --project or --all-projects"
+    fi
+  fi
+
+  local current_boot f project change transport parked old_boot at
+  local boot_changed action next_step next_command
+  local ws_heal ws_old ws_new ws_healed worktree dirty_paths dirty_count dirty
+  local acp_pid pane_id res
+  local applies_json="[]" sidecars_json="[]"
+  current_boot="$(host_boot_id)"
+  at="$(now_iso)"
+  if [ -d "$BOSS_APPLIES_DIR" ]; then
+    for f in "$BOSS_APPLIES_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+      if [ "$all_projects" -ne 1 ]; then
+        if [ -n "$scope_project" ]; then
+          [ "$project" = "$scope_project" ] || continue
+        elif [ -n "$scope_ws" ]; then
+          local sw
+          sw="$(jq -r '.workspace_id // .worktree_workspace // .boss_workspace // empty' "$f" 2>/dev/null || true)"
+          [ "$sw" = "$scope_ws" ] || continue
+        fi
+      fi
+      change="$(jq -r '.change // empty' "$f" 2>/dev/null || true)"
+      transport="$(jq -r '.transport // "herdr"' "$f" 2>/dev/null || printf herdr)"
+      parked="$(jq -r '.parked // false' "$f" 2>/dev/null || printf false)"
+      old_boot="$(jq -r '.boot_id // empty' "$f" 2>/dev/null || true)"
+      boot_changed=false
+      if [ -n "$old_boot" ] && [ "$old_boot" != "unknown" ] \
+         && [ "$current_boot" != "unknown" ] && [ "$old_boot" != "$current_boot" ]; then
+        boot_changed=true
+      fi
+      ws_old="$(jq -r '.worktree_workspace // .workspace_id // empty' "$f" 2>/dev/null || true)"
+      ws_heal="$(state_workspace_heal_json "$f" 1)"
+      ws_new="$(printf '%s' "$ws_heal" | jq -r '.worktree_workspace // .workspace_id // empty' 2>/dev/null || true)"
+      ws_healed="$(printf '%s' "$ws_heal" | jq -r '.healed // false' 2>/dev/null || printf false)"
+      [ "$ws_healed" = true ] || ws_healed=false
+      [ "$ws_new" = "null" ] && ws_new=""
+      worktree="$(jq -r '.worktree // empty' "$f" 2>/dev/null || true)"
+      dirty=false; dirty_count=0; dirty_paths=""
+      if [ -n "$worktree" ] && [ -d "$worktree" ]; then
+        dirty_paths="$(git_dirty_paths "$worktree" all 2>/dev/null || true)"
+        if [ -n "$dirty_paths" ]; then
+          dirty=true
+          dirty_count="$(printf '%s\n' "$dirty_paths" | grep -c . 2>/dev/null || true)"
+        fi
+      fi
+      action="ok"; next_step="none"; next_command=""
+      if [ "$parked" = "true" ]; then
+        action="parked"
+      elif [ "$boot_changed" = "true" ]; then
+        acp_update_state "$f" \
+          '.boot_id = $b | .recovered_at = $at | .recovered_from_boot_id = $old' \
+          --arg b "$current_boot" --arg at "$at" --arg old "$old_boot"
+        append_event "$(events_file_for "$project" "$change")" recover \
+          "$(jq -nc --arg c "$change" --arg p "$project" --arg b "$current_boot" --arg o "$old_boot" \
+            '{change: $c, project: $p, previous_boot_id: $o, boot_id: $b}')" || true
+        if [ "$transport" = "acp" ]; then
+          acp_pid="$(acp_supervisor_pid "$f")"
+          if acp_pid_alive "$acp_pid"; then
+            action="running"
+            next_step="wait"
+            next_command="boss status $change --project $project"
+          else
+            acp_update_state "$f" \
+              '.acp.dead_reported = true | .acp.phase = "failed"
+               | .acp.supervisor_pid = null | .last_state = "failed"
+               | .last_state_at = (now | strftime("%Y-%m-%dT%H:%M:%S%z"))'
+            append_event "$(events_file_for "$project" "$change")" acp_exit \
+              "$(jq -nc --arg c "$change" --arg p "$project" --arg r "host_reboot" \
+                '{change: $c, project: $p, reason: $r}')" || true
+            action="retrigger"
+            next_step="retrigger"
+            if [ "$dirty" = "true" ]; then
+              next_command="boss retrigger $change --project $project --note \"recover $dirty_count uncommitted worktree change(s) from the previous boot\""
+            elif [ -n "$worktree" ] && [ -d "$worktree" ]; then
+              next_command="boss retrigger $change --project $project --note \"continue after host reboot\""
+            else
+              next_command="boss status $change --project $project"
+              next_step="status"
+            fi
+          fi
+        else
+          pane_id="$(jq -r '.pane_id // empty' "$f" 2>/dev/null || true)"
+          if [ -n "$pane_id" ] && [ "$pane_id" != "null" ] && herdr agent get "$pane_id" >/dev/null 2>&1; then
+            res="$(ensure_waiter "$f" 2>/dev/null || true)"
+            action="waiter_started"
+            next_step="wait"
+            next_command="boss status $change --project $project"
+          else
+            action="agent_gone"
+            next_step="status"
+            next_command="boss status $change --project $project"
+          fi
+        fi
+      fi
+      applies_json="$(printf '%s' "$applies_json" | jq -c \
+        --arg change "$change" --arg project "$project" --arg boot "$current_boot" \
+        --arg old_boot "$old_boot" --argjson boot_changed "$boot_changed" \
+        --arg transport "$transport" --arg action "$action" \
+        --arg next_step "$next_step" --arg next_command "$next_command" \
+        --arg worktree "$worktree" --argjson dirty "$dirty" \
+        --argjson dirty_count "${dirty_count:-0}" \
+        --arg ws_old "$ws_old" --arg ws_new "$ws_new" --argjson ws_healed "$ws_healed" \
+        '. + [{change: $change, project: $project, transport: $transport,
+               boot_changed: $boot_changed,
+               previous_boot_id: (if $old_boot == "" then null else $old_boot end),
+               current_boot_id: $boot,
+               workspace_healed: $ws_healed,
+               old_workspace_id: (if $ws_old == "" then null else $ws_old end),
+               workspace_id: (if $ws_new == "" then null else $ws_new end),
+               worktree: (if $worktree == "" then null else $worktree end),
+               worktree_dirty: $dirty, uncommitted_count: $dirty_count,
+               action: $action, next_step: $next_step,
+               next_command: (if $next_command == "" then null else $next_command end)}]')"
+    done
+  fi
+
+  local dir sidecar sc_project sc_kind sc_heal sc_stale sc_healed sc_new sc_old sc_armed sc_boot sc_boot_changed
+  for dir in "$BOSS_REVIEWS_DIR" "$BOSS_PLANS_DIR"; do
+    [ -d "$dir" ] || continue
+    case "$dir" in
+      "$BOSS_REVIEWS_DIR") sc_kind="review" ;;
+      *) sc_kind="plan" ;;
+    esac
+    for sidecar in "$dir"/*.json; do
+      [ -f "$sidecar" ] || continue
+      sc_project="$(jq -r '.project // empty' "$sidecar" 2>/dev/null || true)"
+      if [ "$all_projects" -ne 1 ]; then
+        if [ -n "$scope_project" ]; then
+          [ "$sc_project" = "$scope_project" ] || continue
+        elif [ -n "$scope_ws" ]; then
+          local scws
+          scws="$(jq -r '.workspace_id // empty' "$sidecar" 2>/dev/null || true)"
+          [ "$scws" = "$scope_ws" ] || continue
+        fi
+      fi
+      sc_heal="$(sidecar_workspace_heal_json "$sidecar" 1)"
+      sc_stale="$(printf '%s' "$sc_heal" | jq -r '.stale // false' 2>/dev/null || printf false)"
+      [ "$sc_stale" = true ] || continue
+      sc_healed="$(printf '%s' "$sc_heal" | jq -r '.healed // false' 2>/dev/null || printf false)"
+      [ "$sc_healed" = true ] || sc_healed=false
+      sc_old="$(printf '%s' "$sc_heal" | jq -r '.old_workspace_id // empty' 2>/dev/null || true)"
+      sc_new="$(printf '%s' "$sc_heal" | jq -r '.workspace_id // empty' 2>/dev/null || true)"
+      sc_armed=false
+      sc_boot="$(jq -r '.boot_id // empty' "$sidecar" 2>/dev/null || true)"
+      sc_boot_changed=false
+      if [ -n "$sc_boot" ] && [ "$sc_boot" != "unknown" ] \
+         && [ "$current_boot" != "unknown" ] && [ "$sc_boot" != "$current_boot" ]; then
+        sc_boot_changed=true
+      fi
+      if [ "$sc_boot_changed" = true ] && [ "$sc_kind" = "review" ] \
+         && command -v ensure_review_waiter >/dev/null 2>&1; then
+        if [ "$(ensure_review_waiter "$sidecar" 2>/dev/null || true)" = "armed" ]; then
+          sc_armed=true
+        fi
+      fi
+      sidecars_json="$(printf '%s' "$sidecars_json" | jq -c \
+        --arg path "$sidecar" --arg kind "$sc_kind" --arg project "$sc_project" \
+        --arg old_ws "$sc_old" --arg new_ws "$sc_new" \
+        --argjson healed "$sc_healed" --argjson waiter_armed "$sc_armed" \
+        '. + [{path: $path, kind: $kind, project: $project,
+               old_workspace_id: (if $old_ws == "" then null else $old_ws end),
+               workspace_id: (if $new_ws == "" then null else $new_ws end),
+               workspace_healed: $healed, waiter_armed: $waiter_armed}]')"
+    done
+  done
+
+  if [ "$json_only" -eq 1 ]; then
+    jq -n --arg boot "$current_boot" --argjson applies "$applies_json" \
+      --argjson sidecars "$sidecars_json" \
+      '{boot_id: $boot, applies: $applies, sidecars: $sidecars}'
+    return 0
+  fi
+  printf 'boot: %s\n' "$current_boot"
+  printf '%s' "$applies_json" | jq -r '.[] |
+    "\(.change) (\(.project)): action=\(.action)" +
+    (if .boot_changed then " boot_changed=\(.previous_boot_id)->\(.current_boot_id)" else "" end) +
+    (if .workspace_healed then " workspace_healed=\(.old_workspace_id)->\(.workspace_id)" else "" end) +
+    (if .worktree_dirty then " uncommitted=\(.uncommitted_count)" else "" end) +
+    (if .next_command != null then "\n  next: \(.next_command)" else "" end)'
+  printf '%s' "$sidecars_json" | jq -r '.[] |
+    "sidecar \(.kind) \(.project): workspace_healed=\(.old_workspace_id)->\(.workspace_id) waiter_armed=\(.waiter_armed)"'
+  return 0
+}
+
 # ------------------------------------------------------------------ inbox ---
 
 # cmd_inbox [--project <name|path>] [--json] [--ack <id>] -- list the durable
@@ -286,6 +504,7 @@ cmd_journal() {
 # doctor_check_json <id> <status> <hint> -- one doctor check as compact JSON.
 cmd_retrigger() {
   local change="" project_name="" note="" note_given=0 as_target="" profile_explicit="" arg
+  local fresh_session=0 confirm_provider_credit=0
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
@@ -293,27 +512,43 @@ cmd_retrigger() {
       --profile) profile_explicit="${1:-}"; shift ;;
       --note) note="$(one_line "${1:-}")"; note_given=1; shift ;;
       --as) as_target="${1:-}"; shift ;;
+      --fresh-session) fresh_session=1 ;;
+      --confirm-provider-credit) confirm_provider_credit=1 ;;
       -h|--help) usage ;;
       --*) usage_error "unknown option: $arg" ;;
       *) if [ -z "$change" ]; then change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
-  [ -n "$change" ] || usage_error "usage: boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]"
+  [ -n "$change" ] || usage_error "usage: boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--fresh-session] [--confirm-provider-credit] [--as <pane|agent>]"
   boss_use_caller "$as_target"
   ensure_config
-  profile_preflight "$profile_explicit"
 
   local state_file agent pane_id apply_cmd res project runner_yield lessons_block external_block commit_block test_block
   local recorded_runner retrigger_explicit
   state_file="$(find_state_file "$change" "$project_name")" || exit 1
   recorded_runner="$(jq -r '.runner // empty' "$state_file")"
-  # Validate the profile against the recorded apply runner before any claim,
-  # state mutation or event write. A conflict is refused, never ignored.
-  retrigger_explicit="$(recorded_runner_for_apply retrigger "$recorded_runner" "$profile_explicit")" || exit 1
   agent="$(jq -r '.agent' "$state_file")"
   pane_id="$(jq -r '.pane_id' "$state_file")"
   apply_cmd="$(jq -r '.apply_cmd' "$state_file")"
   project="$(jq -r '.project' "$state_file")"
+  profile_preflight "$profile_explicit" "$project"
+  # Validate the profile against the recorded apply runner before any claim,
+  # state mutation or event write. A conflict is refused, never ignored.
+  retrigger_explicit="$(recorded_runner_for_apply retrigger "$recorded_runner" "$profile_explicit" "$project")" || exit 1
+
+  # A provider credit stop is never retried automatically; the operator must
+  # confirm the decision explicitly.
+  local prior_stop
+  prior_stop="$(jq -r '.acp.last_stop_reason // .model.stop_reason // .last_state // empty' "$state_file" 2>/dev/null || true)"
+  if [ "$prior_stop" = "provider_credit_exhausted" ] && [ "$confirm_provider_credit" -ne 1 ]; then
+    die_json "provider_credit_exhausted" "apply '$change' stopped at provider_credit_exhausted; retrigger requires an explicit operator decision: pass --confirm-provider-credit (or use 'boss dispatch $change')" \
+      "$(jq -nc --arg c "$change" --arg r "$prior_stop" \
+        '{change: $c, stop_reason: $r, confirm_flag: "--confirm-provider-credit"}')"
+  fi
+  if [ "$fresh_session" -eq 1 ] && ! acp_is_acp "$state_file"; then
+    die_json "fresh_session_unsupported" "retrigger --fresh-session is available for ACP applies only; use boss dispatch '$change' for a new native session" \
+      "$(jq -nc --arg c "$change" '{change: $c}')"
+  fi
 
   # Re-evaluate the model gate for a native apply when the runner
   # configuration now names a different model than the state's declaration.
@@ -326,7 +561,7 @@ cmd_retrigger() {
   if jq -e '(.model | type) == "object"' "$state_file" >/dev/null 2>&1; then
     local state_declared retrigger_runner retrigger_model model_cfg model_gate_tmp
     state_declared="$(jq -r '.model.declared // empty' "$state_file" 2>/dev/null || true)"
-    retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit" "$project")" || exit 1
     retrigger_model="$(printf '%s' "$retrigger_runner" | jq -r '.model // empty')"
     if [ "$retrigger_model" != "$state_declared" ]; then
       if acp_is_acp "$state_file"; then
@@ -370,7 +605,7 @@ cmd_retrigger() {
     runner_yield="$(jq -r '.yield' "$state_file")"
   else
     # State files from before the yield field: derive it from the runner config.
-    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")")"
+    runner_yield="$(runner_yield_of "$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit" "$project")")"
   fi
   if jq -e 'has("lessons")' "$state_file" >/dev/null 2>&1; then
     # The dispatch froze the block in the state; resend exactly that.
@@ -418,6 +653,61 @@ cmd_retrigger() {
     retrigger_worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
     acp_root="${retrigger_worktree:-$project}"
     acp_pid="$(acp_supervisor_pid "$state_file")"
+    if [ "$fresh_session" -eq 1 ]; then
+      local acp_phase old_session old_cost old_tokens new_session
+      acp_phase="$(jq -r '.acp.phase // empty' "$state_file" 2>/dev/null || true)"
+      if [ "$acp_phase" = "working" ] && acp_pid_alive "$acp_pid"; then
+        die_json "agent_working" "ACP apply '$change' is still working; wait for it (boss wait $change), interrupt it, or use --force on finish before --fresh-session" \
+          "$(jq -nc --arg c "$change" '{change: $c, phase: "working"}')"
+      fi
+      acp_prompt="$(compose_acp_apply_prompt "$acp_root" "$change" "$note" "$lessons_block" \
+        "$external_block" "$commit_block" "$runner_yield" "$apply_cmd" "$test_block")"
+      if acp_pid_alive "$acp_pid"; then
+        if ! acp_stop_supervisor "$state_file" retrigger; then
+          local fresh_stop="${BOSS_STOP_RESULT_JSON:-}"
+          [ -n "$fresh_stop" ] || fresh_stop='{"survivors":[]}'
+          die_json "cleanup_failed" "cannot start a fresh ACP session for '$change': the previous supervisor did not stop cleanly; state and worktree kept" \
+            "$(printf '%s' "$fresh_stop" | jq -c '{cleanup:"processes_remaining", residuals:.}' 2>/dev/null || printf '{"cleanup":"processes_remaining"}')"
+        fi
+      fi
+      old_session="$(jq -r '.acp.session_id // empty' "$state_file" 2>/dev/null || true)"
+      old_cost="$(jq -r 'if (.model.cost_usd | type) == "number" then .model.cost_usd elif (.model.cost_offset | type) == "number" then .model.cost_offset else 0 end' "$state_file" 2>/dev/null || printf 0)"
+      old_tokens="$(jq -r 'if (.model.tokens | type) == "number" then .model.tokens elif (.model.tokens_offset | type) == "number" then .model.tokens_offset else 0 end' "$state_file" 2>/dev/null || printf 0)"
+      acp_update_state "$state_file" '
+        .acp.previous_sessions = ((.acp.previous_sessions // []) + (if (.acp.session_id // "") != "" then [.acp.session_id] else [] end))
+        | .acp.session_id = null | .acp.resume = false | .acp.ready = false
+        | .acp.phase = "starting" | .acp.error = null | .acp.dead_reported = false
+        | .acp.pending_permission = null | .acp.pending_permissions = []
+        | .acp.stalled = false | .acp.stalled_at = null
+        | .acp.last_stop_reason = null | .acp.usage = null
+        | .acp.transport_lost_reason = null | .acp.reader_alive = true
+        | .acp.prompt = $prompt
+        | .model.cost_offset = $cost | .model.tokens_offset = $tokens
+        | .model.stop_reason = null | .model.mismatch_reported = false
+        | .last_state = "starting" | .last_state_at = $at
+      ' --arg prompt "$acp_prompt" --argjson cost "${old_cost:-0}" \
+        --argjson tokens "${old_tokens:-0}" --arg at "$(now_iso)"
+      start_acp_supervisor "$state_file" >/dev/null
+      acp_wait_ready "$state_file"
+      ensure_acp_apply_tab "$state_file"
+      BOSS_FAILED_ACP_PID=""
+      new_session="$(jq -r '.acp.session_id // empty' "$state_file" 2>/dev/null || true)"
+      append_event "$(events_file_for "$project" "$change")" retrigger \
+        "$(jq -nc --arg c "$change" --arg p "$project" --arg old "$old_session" --arg new "$new_session" \
+          '{change: $c, project: $p, fresh_session: true,
+            previous_session_id: (if $old == "" then null else $old end),
+            session_id: (if $new == "" then null else $new end)}')" \
+        || log "warning: could not record fresh-session retrigger event"
+      log "retrigger: change=$change transport=acp fresh_session=true supervisor=$(acp_supervisor_pid "$state_file") session=${new_session:-none}"
+      printf '%s\n' "$(jq -n \
+        --arg change "$change" --arg project "$project" --arg agent "$agent" \
+        --arg old "$old_session" --arg new "$new_session" \
+        '{change: $change, project: $project, agent: $agent, transport: "acp",
+          status: "retriggered", fresh_session: true,
+          previous_session_id: (if $old == "" then null else $old end),
+          session_id: (if $new == "" then null else $new end)}')"
+      return 0
+    fi
     if acp_pid_alive "$acp_pid"; then
       acp_prompt="$(compose_acp_apply_prompt "$acp_root" "$change" "$note" "$lessons_block" \
         "$external_block" "$commit_block" "$runner_yield" "$apply_cmd" "$test_block")"
@@ -442,7 +732,7 @@ cmd_retrigger() {
     fi
     # No supervisor: an explicit retrigger starts a new session (never a silent
     # fallback). A recorded worktree is reused so the work stays isolated.
-    retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
+    retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit" "$project")" || exit 1
     log "retrigger: ACP supervisor for $change is gone; starting a new session"
     if [ -n "$retrigger_worktree" ]; then
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
@@ -458,7 +748,7 @@ cmd_retrigger() {
     if [ -n "$retrigger_worktree" ]; then
       [ -d "$retrigger_worktree" ] \
         || die_json "worktree_missing" "the recorded worktree $retrigger_worktree for '$change' is missing; do not fall back to the base checkout"
-      retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit")" || exit 1
+      retrigger_runner="$(resolve_role_runner apply "$retrigger_explicit" "$profile_explicit" "$project")" || exit 1
       log "retrigger: agent $agent is gone; starting a new agent in $retrigger_worktree"
       dispatch_change "$change" "$project" "$retrigger_runner" "$note" 1
       return 0
@@ -570,9 +860,14 @@ finish_worktree() {
   local change="$1" project="$2" state_file="$3" worktree="$4" branch="$5"
   local commit_policy="$6" keep="$7" no_merge="$8" lesson_text="$9" lesson_scope="${10}" discard="${11:-0}" caller_tab="${12:-}"
   local tab_id waiter_pid base_head merge_state merged merge_test worktree_workspace
+  local finish_ws_heal=""
   tab_id="$(jq -r '.tab_id // empty' "$state_file")"
   waiter_pid="$(jq -r '.waiter_pid // empty' "$state_file")"
-  worktree_workspace="$(jq -r '.worktree_workspace // empty' "$state_file")"
+  if [ -f "$state_file" ]; then
+    finish_ws_heal="$(state_workspace_heal_json "$state_file" 1)"
+    worktree_workspace="$(printf '%s' "$finish_ws_heal" | jq -r '.worktree_workspace // .workspace_id // empty' 2>/dev/null || true)"
+  fi
+  [ -n "$worktree_workspace" ] || worktree_workspace="$(jq -r '.worktree_workspace // empty' "$state_file" 2>/dev/null || true)"
   if [ -z "$worktree_workspace" ] && [ -n "$worktree" ]; then
     worktree_workspace="$(herdr_workspace_for_path "$worktree")"
   fi
@@ -599,9 +894,10 @@ finish_worktree() {
     die_json "worktree_dirty" "the worktree $worktree still has uncommitted changes: $(printf '%s' "$wt_paths" | paste -sd ', ' -); commit them before finishing (commit policy: $commit_policy)"
   fi
 
-  # A merge into a dirty base is worse than refusing.
+  # A merge into a dirty base is worse than refusing. Boss-owned journal and
+  # lessons files are excluded from the base gate (plan commit includes them).
   local base_paths
-  base_paths="$(git_dirty_paths "$project" all)"
+  base_paths="$(git_dirty_paths "$project" base)"
   if [ -n "$base_paths" ]; then
     die_json "base_dirty" "the base checkout $project has uncommitted changes: $(printf '%s' "$base_paths" | paste -sd ', ' -); commit or stash them before finishing"
   fi
@@ -739,6 +1035,16 @@ finish_worktree() {
     return 0
   fi
 
+  # A configured test command whose program or script is missing is a
+  # pre-merge failure with a stable code, not a later timeout.
+  local pre_test_cmd=""
+  pre_test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
+  [ -n "$pre_test_cmd" ] || pre_test_cmd="$(detect_test_command "$project" 2>/dev/null || true)"
+  if [ -n "$pre_test_cmd" ] && ! test_command_available "$project" "$pre_test_cmd"; then
+    die_json "test_command_missing" "the configured test command is not available in $project: $pre_test_cmd" \
+      "$(jq -nc --arg project "$project" --arg command "$pre_test_cmd" '{project: $project, command: $command}')"
+  fi
+
   if [ "$already_merged" != true ]; then
     local base_now
     base_now="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
@@ -764,8 +1070,8 @@ finish_worktree() {
   test_cmd="$(config_test_command "$project")"
   [ -n "$test_cmd" ] || test_cmd="$(detect_test_command "$project")"
   if [ -n "$test_cmd" ] && ! test_command_available "$project" "$test_cmd"; then
-    log "test command '$test_cmd' not found; reporting not_run"
-    test_cmd=""
+    die_json "test_command_missing" "the configured test command is not available in $project: $test_cmd" \
+      "$(jq -nc --arg project "$project" --arg command "$test_cmd" '{project: $project, command: $command}')"
   fi
   if [ -n "$test_cmd" ]; then
     test_timeout="$(config_test_timeout "$project")"
@@ -997,7 +1303,10 @@ cmd_finish() {
     finish_lock_cmd="$(config_test_command "$project" 2>/dev/null || true)"
     [ -n "$finish_lock_cmd" ] || finish_lock_cmd="$(detect_test_command "$project" 2>/dev/null || true)"
     [ -n "$finish_lock_cmd" ] || finish_lock_cmd="boss finish $change"
-    suite_lock_acquire "$project" "$change" "$finish_lock_cmd"
+    local finish_lock_sha
+    finish_lock_sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
+    suite_lock_acquire "$project" "$change" "$finish_lock_cmd" \
+      "${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}" "$finish_lock_sha" 0
   fi
   # Stop the complete owned process tree before any merge, tab close or
   # removal. Survivors are a cleanup failure, never ignored.
@@ -1050,8 +1359,8 @@ cmd_finish() {
   test_cmd="$(config_test_command "$project")"
   [ -n "$test_cmd" ] || test_cmd="$(detect_test_command "$project")"
   if [ -n "$test_cmd" ] && ! test_command_available "$project" "$test_cmd"; then
-    log "test command '$test_cmd' not found; reporting not_run"
-    test_cmd=""
+    die_json "test_command_missing" "the configured test command is not available in $project: $test_cmd" \
+      "$(jq -nc --arg project "$project" --arg command "$test_cmd" '{project: $project, command: $command}')"
   fi
   if [ -n "$test_cmd" ]; then
     test_timeout="$(config_test_timeout "$project")"
@@ -1313,10 +1622,10 @@ cmd_resume() {
   [ -n "$change" ] || usage_error "usage: boss resume <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]"
   boss_use_caller "$as_target"
   ensure_config
-  profile_preflight "$profile_explicit"
 
   local project state_file pane_id jfile state_runner="" resume_worktree="" resume_explicit=""
   project="$(resolve_project "$project_name")" || exit 1
+  profile_preflight "$profile_explicit" "$project"
   state_file="$(find_state_file "$change" "$project_name" 2>/dev/null || true)"
   pane_id=""
   if [ -n "$state_file" ]; then
@@ -1329,7 +1638,7 @@ cmd_resume() {
   fi
   # Validate the profile against the recorded apply runner before any claim,
   # event or journal write. A conflict is refused, never ignored.
-  resume_explicit="$(recorded_runner_for_apply resume "$state_runner" "$profile_explicit")" || exit 1
+  resume_explicit="$(recorded_runner_for_apply resume "$state_runner" "$profile_explicit" "$project")" || exit 1
   ensure_boss_claim resume
 
   append_event "$(events_file_for "$project" "$change")" resume \
@@ -1360,7 +1669,7 @@ cmd_resume() {
       # resume is the same explicit fresh start as a resume without an apply.
       local runner want_worktree=0
       [ -n "$resume_worktree" ] && want_worktree=1
-      runner="$(resolve_role_runner apply "$resume_explicit" "$profile_explicit")" || exit 1
+      runner="$(resolve_role_runner apply "$resume_explicit" "$profile_explicit" "$project")" || exit 1
       dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
       return 0
     fi
@@ -1408,7 +1717,7 @@ cmd_resume() {
   # the configured default. A removed/renamed runner is an explicit error.
   local runner want_worktree=0
   [ -n "$resume_worktree" ] && want_worktree=1
-  runner="$(resolve_role_runner apply "$resume_explicit" "$profile_explicit")" || exit 1
+  runner="$(resolve_role_runner apply "$resume_explicit" "$profile_explicit" "$project")" || exit 1
   dispatch_change "$change" "$project" "$runner" "$note" "$want_worktree"
 }
 

@@ -100,8 +100,11 @@ mission_max_parallel() {
   printf '%s\n' "$value"
 }
 
-# git_dirty_paths <dir> <all|plan|code> -- changed paths from git status, one
-# per line. 'plan' selects openspec/ paths, 'code' everything outside it.
+# git_dirty_paths <dir> <all|plan|code|base> -- changed paths from git status,
+# one per line. 'plan' selects openspec/ paths, 'code' everything outside it,
+# 'base' is 'all' minus the boss-owned journal/lessons files. Those two
+# boss-owned files are also excluded from 'plan' so a journal write does not
+# block plan/worktree/finish gates; plan commit still includes them.
 git_dirty_paths() {
   local dir="$1" mode="${2:-all}" out line path
   out="$(git -C "$dir" status --porcelain --untracked-files=all 2>/dev/null || true)"
@@ -114,10 +117,16 @@ git_dirty_paths() {
     esac
     case "$mode" in
       plan)
-        case "$path" in openspec/*) printf '%s\n' "$path" ;; esac
+        case "$path" in
+          openspec/journal.md|openspec/lessons.md) ;;
+          openspec/*) printf '%s\n' "$path" ;;
+        esac
         ;;
       code)
         case "$path" in openspec/*) ;; *) printf '%s\n' "$path" ;; esac
+        ;;
+      base)
+        case "$path" in openspec/journal.md|openspec/lessons.md) ;; *) printf '%s\n' "$path" ;; esac
         ;;
       *)
         printf '%s\n' "$path"
@@ -129,7 +138,7 @@ git_dirty_paths() {
 # plan_paths_for <project> -- existing plan pathspecs, one per line.
 plan_paths_for() {
   local project="$1" path
-  for path in openspec/vision.md openspec/journal.md openspec/missions openspec/changes; do
+  for path in openspec/vision.md openspec/journal.md openspec/lessons.md openspec/missions openspec/changes; do
     [ -e "$project/$path" ] && printf '%s\n' "$path"
   done
 }
@@ -246,27 +255,26 @@ cmd_claim() {
 }
 
 # ensure_boss_claim <mode> -- make sure the calling pane is the boss of its
-# Herdr workspace. The writing commands (dispatch/retrigger/finish/answer)
-# claim a free workspace automatically and abort when another living pane owns
-# it. Read-only modes (status/wait/review) never claim and never abort for a
-# foreign boss.
+# Herdr workspace. Writing commands claim a free workspace automatically and
+# abort when another living pane owns it. Read-only commands never steal a
+# foreign workspace and never abort for one, but heal a safe nameless (or
+# registry-lost) Explorer pane so restart-restored tabs become addressable.
 ensure_boss_claim() {
-  local mode="${1:-status}"
+  local mode="${1:-status}" write_mode=0
+  case "$mode" in
+    dispatch|retrigger|finish|answer|park|resume|retarget|interrupt) write_mode=1 ;;
+  esac
   if [ "${HERDR_ENV:-}" != "1" ]; then
-    case "$mode" in
-      dispatch|retrigger|finish|answer|park|resume|retarget|interrupt)
-        die_json "not_in_herdr" "boss $mode requires a Herdr pane (HERDR_ENV is not set); run the boss session inside Herdr"
-        ;;
-      *)
-        log "warning: not running inside Herdr; the boss agent identity is unavailable"
-        ;;
-    esac
+    if [ "$write_mode" -eq 1 ]; then
+      die_json "not_in_herdr" "boss $mode requires a Herdr pane (HERDR_ENV is not set); run the boss session inside Herdr"
+    fi
+    log "warning: not running inside Herdr; the boss agent identity is unavailable"
     return 0
   fi
 
   local pane_id workspace_id reg reg_pane reg_agent agents
   # A write command resolved the verified caller before calling this; read-only
-  # commands fall back to the environment and never claim.
+  # commands fall back to the environment.
   if [ -n "${BOSS_CALLER_PANE:-}" ]; then
     pane_id="$BOSS_CALLER_PANE"
     workspace_id="${BOSS_CALLER_WORKSPACE:-}"
@@ -282,44 +290,54 @@ ensure_boss_claim() {
   if [ -f "$reg" ]; then
     reg_pane="$(jq -r '.pane_id // empty' "$reg" 2>/dev/null || true)"
     reg_agent="$(jq -r '.agent // empty' "$reg" 2>/dev/null || true)"
-    if [ -n "$reg_pane" ]; then
-      if [ "$reg_pane" = "$pane_id" ]; then
-        return 0
-      fi
+    if [ -n "$reg_pane" ] && [ "$reg_pane" != "$pane_id" ]; then
       agents="$(boss_agents)"
       if boss_agent_alive_pane "$agents" "$reg_pane"; then
-        case "$mode" in
-          dispatch|retrigger|finish|answer|park|resume|retarget|interrupt)
-            die_json "boss_exists" "workspace $workspace_id already has a boss on pane $reg_pane (agent ${reg_agent:-unknown}); run boss commands there"
-            ;;
-          *)
-            log "warning: workspace $workspace_id belongs to boss pane $reg_pane; continuing read-only"
-            ;;
-        esac
+        if [ "$write_mode" -eq 1 ]; then
+          die_json "boss_exists" "workspace $workspace_id already has a boss on pane $reg_pane (agent ${reg_agent:-unknown}); run boss commands there"
+        fi
+        log "warning: workspace $workspace_id belongs to boss pane $reg_pane; continuing read-only"
         return 0
       fi
     fi
   fi
 
-  case "$mode" in
-    dispatch|retrigger|finish|answer|park|resume|retarget|interrupt) ;;
-    *) return 0 ;;
-  esac
-
-  local name owner
+  local name owner current
   name="$(boss_name_for "$workspace_id")"
   [ -n "$agents" ] || agents="$(boss_agents)"
-  # Auto-claiming never forces: a pane that already carries another registered
-  # living boss name is left alone.
-  boss_guard_foreign_name "$agents" "$pane_id" "$name" 0
+  current="$(boss_agent_name_on_pane "$agents" "$pane_id")"
+  if [ -n "$current" ] && [ "$current" != "$name" ]; then
+    if [ "$write_mode" -eq 1 ]; then
+      # Auto-claiming never forces: a pane that already carries another
+      # registered living boss name is left alone.
+      boss_guard_foreign_name "$agents" "$pane_id" "$name" 0
+    else
+      log "warning: pane $pane_id already carries agent name '$current'; read-only boss $mode does not rename it"
+      return 0
+    fi
+  fi
   owner="$(printf '%s' "$agents" | jq -r --arg n "$name" \
     'map(select(type == "object" and .name == $n)) | .[0].pane_id // empty')"
   if [ -n "$owner" ] && [ "$owner" != "$pane_id" ]; then
-    die_json "boss_exists" "agent '$name' already belongs to pane $owner; claim a name with 'boss claim --name'"
+    if [ "$write_mode" -eq 1 ]; then
+      die_json "boss_exists" "agent '$name' already belongs to pane $owner; claim a name with 'boss claim --name'"
+    fi
+    log "warning: agent '$name' already belongs to pane $owner; read-only boss $mode does not heal it"
+    return 0
   fi
-  herdr_json agent rename "$pane_id" "$name" >/dev/null || exit 1
+  if [ "$current" = "$name" ] && [ -f "$reg" ] \
+     && [ "$(jq -r '.pane_id // empty' "$reg" 2>/dev/null || true)" = "$pane_id" ]; then
+    return 0
+  fi
+  if [ "$current" != "$name" ]; then
+    herdr_json agent rename "$pane_id" "$name" >/dev/null || exit 1
+  fi
   boss_write_registry "$reg" "$workspace_id" "$pane_id" "$name"
-  log "auto-claimed boss of workspace $workspace_id as agent '$name' (pane $pane_id)"
+  if [ "$write_mode" -eq 1 ]; then
+    log "auto-claimed boss of workspace $workspace_id as agent '$name' (pane $pane_id)"
+  else
+    log "auto-healed boss of workspace $workspace_id as agent '$name' (pane $pane_id)"
+  fi
   return 0
 }
 
@@ -350,10 +368,11 @@ cmd_session() {
   done
 
   local runner project workspace_id agent_name kind start selected_profile
-  runner="$(resolve_role_runner boss "$runner_name" "$profile_explicit")" || exit 1
-  selected_profile="$(profile_name_for "$profile_explicit")"
-  start="$(runner_start_of "$runner")"
   project="$(resolve_project "$project_name")" || exit 1
+  profile_preflight "$profile_explicit" "$project"
+  runner="$(resolve_role_runner boss "$runner_name" "$profile_explicit" "$project")" || exit 1
+  selected_profile="$(profile_name_for "$profile_explicit" "$project")"
+  start="$(runner_start_of "$runner")"
   workspace_id="$(ensure_workspace "$project" "$(basename "$project")")"
   agent_name="$(boss_name_for "$workspace_id")"
 
@@ -714,6 +733,30 @@ Delivery tag (ignore): $nonce"
           log "prompt reported $code but this submission was delivered; not resending"
           return 0
         fi
+        # Claude collapses long pasted prompts into '[Pasted text #N ...]'
+        # and waits for Enter. Submit it explicitly and verify acceptance
+        # before reporting prompt_delivery_unknown.
+        if pane_has_paste_placeholder "$agent"; then
+          local enter_try=0 enter_state=""
+          log "prompt reported $code with a paste placeholder visible; sending Enter"
+          while [ "$enter_try" -lt 3 ]; do
+            enter_try=$((enter_try + 1))
+            herdr agent send-keys "$agent" enter >/dev/null 2>&1 || true
+            sleep 0.3 2>/dev/null || sleep 1
+            enter_state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
+            case "$enter_state" in
+              working|blocked|done)
+                log "paste placeholder accepted after Enter; agent state=$enter_state"
+                return 0
+                ;;
+            esac
+            if ! pane_has_paste_placeholder "$agent"; then
+              log "paste placeholder disappeared after Enter (state=${enter_state:-unknown}); treating prompt as accepted"
+              return 0
+            fi
+          done
+          log "paste placeholder still visible after $enter_try Enter attempt(s)"
+        fi
         state="$(run_with_deadline 2 herdr agent get "$agent" 2>/dev/null | jq -r '.result.agent.agent_status // empty' 2>/dev/null || true)"
         case "$state" in
           working|blocked|done)
@@ -960,18 +1003,18 @@ cmd_dispatch() {
   done
   [ -n "$change" ] || usage_error "usage: boss dispatch <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]"
 
-  # Validate the config, profile and runner before any claim or state write,
-  # so an unknown profile or bad runner never leaves a claimed boss behind.
+  # Validate the config, project profile and runner before any claim or state
+  # write, so an unknown profile or bad runner never leaves a claimed boss behind.
   boss_use_caller "$as_target"
   ensure_config
-  profile_preflight "$profile_explicit"
 
   local runner project wt_mode want_worktree max_parallel touches_json='[]' declared=false
   project="$(resolve_project "$project_name")" || exit 1
+  profile_preflight "$profile_explicit" "$project"
   # Manual dispatch also honors the change's mission bullet. The explicit
   # --runner is still first; change_runner_bullet returns empty when none.
   [ -n "$runner_name" ] || runner_name="$(change_runner_bullet "$project" "$change")"
-  runner="$(resolve_role_runner apply "$runner_name" "$profile_explicit")" || exit 1
+  runner="$(resolve_role_runner apply "$runner_name" "$profile_explicit" "$project")" || exit 1
   ensure_boss_claim dispatch
   max_parallel="$(mission_max_parallel)" || exit 1
   wt_mode="$(mission_worktree_mode)" || exit 1
@@ -1358,7 +1401,8 @@ dispatch_change() {
     --arg acp_heartbeat "$acp_heartbeat" --arg acp_root "$apply_root" --argjson acp_deny "${acp_deny:-[]}" \
     --arg ownership_token "$apply_token" --argjson ownership_sessions "$sessions_json" \
     --argjson mode "$mode_json" --argjson model "$model_json" \
-    '{change: $change, project: $project, runner: $runner, kind: $kind, transport: $start, apply_cmd: $apply_cmd, note: $note, lessons: $lessons, external_block: $external_block, commit_block: $commit_block, test_block: $test_block, commit_policy: $commit_policy, yield: $yield, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), touches: $touches, declared: $declared, merge_state: "none", merged: false, merge_test: "not_run", kept: false, boss: $boss, boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_workspace: (if $boss_workspace == "" then null else $boss_workspace end), boss_cwd: (if $boss_cwd == "" then null else $boss_cwd end), boss_cross_workspace: $boss_cross, boss_cross_project: $boss_cross_project, base_head: (if $base_head == "" then null else $base_head end), waiter_pid: null, started_at: $started_at, last_state: $last_state, last_state_at: $last_state_at, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode, model: $model,
+    --arg boot_id "$(host_boot_id)" \
+    '{change: $change, project: $project, runner: $runner, kind: $kind, transport: $start, apply_cmd: $apply_cmd, note: $note, lessons: $lessons, external_block: $external_block, commit_block: $commit_block, test_block: $test_block, commit_policy: $commit_policy, yield: $yield, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), touches: $touches, declared: $declared, merge_state: "none", merged: false, merge_test: "not_run", kept: false, boss: $boss, boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_workspace: (if $boss_workspace == "" then null else $boss_workspace end), boss_cwd: (if $boss_cwd == "" then null else $boss_cwd end), boss_cross_workspace: $boss_cross, boss_cross_project: $boss_cross_project, base_head: (if $base_head == "" then null else $base_head end), boot_id: $boot_id, waiter_pid: null, started_at: $started_at, last_state: $last_state, last_state_at: $last_state_at, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode, model: $model,
      ownership: {token: $ownership_token, sessions: $ownership_sessions},
      acp: (if $start == "acp" then {
        command: $acp_command, apply_root: $acp_root, prompt: $acp_prompt,
@@ -1399,10 +1443,12 @@ dispatch_change() {
     local native_session
     native_session="$(herdr agent get "$pane_id" 2>/dev/null | jq -r '.result.agent.agent_session.value // .result.agent.agent_session.id // empty' 2>/dev/null || true)"
     [ -n "$native_session" ] && state_record_session "$state_file" "$native_session" apply
+    # Arm the waiter before prompting: an ambiguous paste/placeholder delivery
+    # must still leave the apply watched and wakeable.
+    detach_waiter "$state_file"
     send_prompt "$agent_name" "$(compose_apply_prompt "$apply_cmd" "$note" "$lessons_block" "$external_block" "$commit_block" "$runner_yield" "$test_block")"
     herdr_raw "pane.report_metadata" "$(jq -nc --arg p "$pane_id" --arg c "$change" \
       '{pane_id: $p, source: "openspec", tokens: {os_change: $c, os_phase: "apply"}}')" >/dev/null || exit 1
-    detach_waiter "$state_file"
   fi
   BOSS_FAILED_STATE=""
   BOSS_FAILED_ACP_PID=""

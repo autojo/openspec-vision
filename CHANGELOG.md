@@ -1,5 +1,52 @@
 # Changelog
 
+## 1.12.0
+
+### Added
+
+- Restart recovery: apply states and sidecars record the host `boot_id`;
+  `boss recover` detects a changed boot, heals stale workspace ids, restarts
+  live native waiters, marks dead ACP supervisors and reports uncommitted
+  worktree work with an explicit `boss retrigger --note ...` next step.
+  `boss doctor` reports `workspace_ids` and `boot_recovery`; `--fix` heals
+  resolvable workspace ids in apply states and review/plan sidecars.
+- `boss review start` checks workspace existence and falls back to the apply's
+  live `workspace_id` or a workspace hosting the checkout, healing state and
+  sidecar. Read-only boss commands safely heal a nameless Explorer pane.
+- `boss run-locked [--project <p>] [--change <c>] [--json] -- <command>` runs
+  heavy builds/filtered tests under the shared host lock queue; the apply
+  prompt directs heavy work there.
+- `[tests] max_heavy_runners = N` / `BOSS_MAX_HEAVY_RUNNERS` enables up to N
+  concurrent heavy slots (default 1); status/doctor list holders.
+- `boss retrigger <change> --fresh-session` starts a new ACP session in the
+  same worktree while archiving the old session id under
+  `.acp.previous_sessions` and preserving cost accounting.
+- Project default profiles in `[projects.<name>]` table form (`path`,
+  `profile`), ahead of `[roles]` and behind explicit `--profile`/`BOSS_PROFILE`;
+  legacy string project entries still work.
+
+### Fixed
+
+- Suite lock waiters queue FIFO with position on stderr; a request for the
+  same project+change+SHA+command adopts the running holder's result instead
+  of running twice. `boss test --json` keeps stdout pure JSON. Missing test
+  programs or relative scripts report `test_command_missing`, not a red
+  timeout/fail.
+- OpenCode ACP sessions read authoritative cost/tokens from
+  `opencode session export` and enforce `limit_usd`/`limit_tokens`, naming
+  cost/limit in wake and status.
+- Provider credit errors (including `credit_balance_exhausted`) stop as
+  `provider_credit_exhausted`, wake clearly and refuse retrigger until the
+  operator passes `--confirm-provider-credit`.
+- Apply waits with a `shell/monitor still running` footer are reported as
+  `waiting_background` without false wakes; review waiters only wake on a
+  fresh verdict file or a settle without background shells. Claude paste
+  placeholders are submitted with Enter and verified; review waiters/sidecars
+  arm before prompting. Finished review tabs are replaced automatically for a
+  new `--runner`; `--replace` replaces a working reviewer.
+- `openspec/journal.md` and `openspec/lessons.md` are boss-owned and excluded
+  from plan/dispatch/finish dirty gates; `boss plan commit` includes them.
+
 ## 1.11.0
 
 ### Added

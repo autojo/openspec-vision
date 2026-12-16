@@ -537,16 +537,16 @@ mission_dep_satisfied() {
 # non-error handoff waiting_human.
 cmd_mission_next() {
   local slug="$1" project_name="$2" as_target="${3:-}" dry_run="${4:-0}" skip_reconcile="${5:-0}" want_worktree="${6:-0}" profile_explicit="${7:-}"
-  # Validate the config and profile before any claim or early return
+  # Validate the config and project profile before any claim or early return
   # (mission_complete, waiting_human, parallel_limit, no_startable).
   ensure_config
-  profile_preflight "$profile_explicit"
+  local project file
+  project="$(resolve_project "$project_name")" || exit 1
+  profile_preflight "$profile_explicit" "$project"
   if [ "$dry_run" -ne 1 ]; then
     boss_use_caller "$as_target"
     ensure_boss_claim dispatch
   fi
-  local project file
-  project="$(resolve_project "$project_name")" || exit 1
   file="$(mission_file_for "$project" "$slug")"
   [ -f "$file" ] || die_json "mission_missing" "mission '$slug' not found at $file; create it with 'boss mission start $slug --project <name|path>'"
 
@@ -718,7 +718,7 @@ cmd_mission_next() {
   target_spec="$(printf '%s' "$specs_json" | jq -c --arg n "$target" \
     'map(select(.name == $n))[0] // {name: $n, runner: "", touches: [], declared: false}')"
   target_runner="$(printf '%s' "$target_spec" | jq -r '.runner // empty')"
-  runner="$(resolve_role_runner apply "$target_runner" "$profile_explicit")" || exit 1
+  runner="$(resolve_role_runner apply "$target_runner" "$profile_explicit" "$project")" || exit 1
 
   # Reconcile gate: after a mission boundary (finish/park), the target change
   # needs a fresh reconcile_done marker. A dry run reports the same state but

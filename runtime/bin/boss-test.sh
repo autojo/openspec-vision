@@ -78,7 +78,13 @@ cmd_test() {
   test_cmd="$(config_test_command "$project")"
   [ -n "$test_cmd" ] || test_cmd="$(detect_test_command "$root")"
   [ -n "$test_cmd" ] \
-    || die_json "test_command_missing" "no test command configured or detected for $root (project $project)"
+    || die_json "test_command_missing" "no test command configured or detected for $root (project $project)" \
+      "$(jq -nc --arg root "$root" --arg project "$project" '{root: $root, project: $project}')"
+  if ! test_command_available "$root" "$test_cmd"; then
+    die_json "test_command_missing" "the configured test command is not available in $root: $test_cmd" \
+      "$(jq -nc --arg root "$root" --arg project "$project" --arg command "$test_cmd" \
+        '{root: $root, project: $project, command: $command}')"
+  fi
   test_timeout="$(config_test_timeout "$project")"
 
   local lock_enabled=false lock_path="" lock_timeout="${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}"
@@ -87,37 +93,147 @@ cmd_test() {
     lock_enabled=true
     lock_path="$(suite_lock_path)"
   fi
-  suite_lock_acquire "$project" "$change" "$test_cmd" "$lock_timeout"
+  local test_sha
+  test_sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+  suite_lock_acquire "$project" "$change" "$test_cmd" "$lock_timeout" "$test_sha"
 
-  local log rc result exit_code
-  log="$(test_log_file "${change:-project}" test)"
-  [ -n "$log" ] || log="/dev/null"
-  if [ "$json_only" -eq 1 ]; then
-    ( cd "$root" && exec 9>&-; run_with_deadline "$test_timeout" bash -c "$test_cmd" ) 2>&1 \
-      | tee "$log" 9>&- >&2
-    rc="${PIPESTATUS[0]}"
+  local log rc result exit_code adopted=false
+  if [ "${BOSS_SUITE_LOCK_COALESCED:-0}" = "1" ]; then
+    adopted=true
+    result="${BOSS_SUITE_LOCK_ADOPTED_RESULT:-fail}"
+    exit_code="${BOSS_SUITE_LOCK_ADOPTED_EXIT:-1}"
+    log="${BOSS_SUITE_LOCK_ADOPTED_LOG:-}"
+    [ -n "$log" ] || log="/dev/null"
   else
-    ( cd "$root" && exec 9>&-; run_with_deadline "$test_timeout" bash -c "$test_cmd" ) 2>&1 \
-      | tee "$log" 9>&-
-    rc="${PIPESTATUS[0]}"
+    log="$(test_log_file "${change:-project}" test)"
+    [ -n "$log" ] || log="/dev/null"
+    if [ "$json_only" -eq 1 ]; then
+      ( cd "$root" && exec 9>&-; run_with_deadline "$test_timeout" bash -c "$test_cmd" ) 2>&1 \
+        | tee "$log" 9>&- >&2
+      rc="${PIPESTATUS[0]}"
+    else
+      ( cd "$root" && exec 9>&-; run_with_deadline "$test_timeout" bash -c "$test_cmd" ) 2>&1 \
+        | tee "$log" 9>&-
+      rc="${PIPESTATUS[0]}"
+    fi
+    case "$rc" in
+      0) result="pass"; exit_code=0 ;;
+      124) result="timeout"; exit_code=124 ;;
+      *) result="fail"; exit_code=1 ;;
+    esac
+    suite_lock_record_result "$result" "$exit_code" "$log" \
+      "$(test_output_tail "$log" 20 2>/dev/null || true)"
+    suite_lock_release
   fi
-  suite_lock_release
-
-  case "$rc" in
-    0) result="pass"; exit_code=0 ;;
-    124) result="timeout"; exit_code=124 ;;
-    *) result="fail"; exit_code=1 ;;
-  esac
 
   if [ "$json_only" -eq 1 ]; then
     jq -n --arg result "$result" --arg command "$test_cmd" --arg root "$root" \
       --arg project "$project" --arg change "$change" --arg log "$log" \
       --argjson timeout_s "$test_timeout" --argjson exit_code "$exit_code" \
       --argjson enabled "$lock_enabled" --arg lock_path "$lock_path" \
-      --argjson wait_timeout_s "$lock_timeout" \
+      --argjson wait_timeout_s "$lock_timeout" --argjson adopted "$adopted" \
       '{result: $result, command: $command, root: $root, project: $project,
         change: (if $change == "" then null else $change end),
         log: $log, timeout_s: $timeout_s, exit_code: $exit_code,
+        adopted: $adopted,
+        lock: {enabled: $enabled, acquired: $enabled,
+               path: (if $lock_path == "" then null else $lock_path end),
+               wait_timeout_s: $wait_timeout_s}}'
+  fi
+  return "$exit_code"
+}
+
+# cmd_run_locked [--project <name|path>] [--change <change>] [--json] -- <command...>
+# -- run any heavy command (build, filtered test) under the shared heavy-run
+# lock, in the apply worktree when <change> is given or in the project checkout.
+cmd_run_locked() {
+  ensure_config
+  local project_name="" change="" json_only=0 arg
+  local -a cmd=()
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --project) project_name="${1:-}"; shift ;;
+      --change) change="${1:-}"; shift ;;
+      --json) json_only=1 ;;
+      -h|--help) usage ;;
+      --)
+        while [ $# -gt 0 ]; do cmd+=("$1"); shift; done
+        break
+        ;;
+      --*) usage_error "unknown option: $arg" ;;
+      *)
+        # Accept a command without the separator as a convenience.
+        cmd+=("$arg")
+        while [ $# -gt 0 ]; do cmd+=("$1"); shift; done
+        break
+        ;;
+    esac
+  done
+  [ "${#cmd[@]}" -gt 0 ] || usage_error "usage: boss run-locked [--project <name|path>] [--change <change>] [--json] -- <command...>"
+
+  local project root state_file worktree=""
+  project="$(suite_test_project_base "$project_name")" || exit 1
+  root="$project"
+  if [ -n "$change" ]; then
+    state_file="$(suite_test_find_state "$change" "$project")"
+    if [ -n "$state_file" ]; then
+      worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
+      if [ -n "$worktree" ]; then
+        [ -d "$worktree" ] || die_json "worktree_missing" "the recorded worktree $worktree for '$change' is missing; do not fall back to the base checkout"
+        root="$worktree"
+      fi
+    fi
+  fi
+  root="$(canonical_path "$root")"
+
+  local cmd_str="" a
+  for a in "${cmd[@]}"; do
+    cmd_str="${cmd_str}${cmd_str:+ }$(printf '%q' "$a")"
+  done
+  local lock_enabled=false lock_path="" lock_timeout="${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}"
+  case "$lock_timeout" in ''|*[!0-9]*) lock_timeout=3600 ;; esac
+  if suite_lock_enabled; then
+    lock_enabled=true
+    lock_path="$(suite_lock_path)"
+  fi
+  local sha
+  sha="$(git -C "$root" rev-parse HEAD 2>/dev/null || true)"
+  suite_lock_acquire "$project" "$change" "$cmd_str" "$lock_timeout" "$sha"
+
+  local result exit_code adopted=false log rc
+  if [ "${BOSS_SUITE_LOCK_COALESCED:-0}" = "1" ]; then
+    adopted=true
+    result="${BOSS_SUITE_LOCK_ADOPTED_RESULT:-fail}"
+    exit_code="${BOSS_SUITE_LOCK_ADOPTED_EXIT:-1}"
+    log="${BOSS_SUITE_LOCK_ADOPTED_LOG:-}"
+    [ -n "$log" ] || log="/dev/null"
+  else
+    log="$(test_log_file "${change:-project}" run-locked)"
+    [ -n "$log" ] || log="/dev/null"
+    if [ "$json_only" -eq 1 ]; then
+      ( cd "$root" && exec 9>&-; "${cmd[@]}" ) 2>&1 | tee "$log" 9>&- >&2
+      rc="${PIPESTATUS[0]}"
+    else
+      ( cd "$root" && exec 9>&-; "${cmd[@]}" ) | tee "$log"
+      rc="${PIPESTATUS[0]}"
+    fi
+    if [ "$rc" -eq 0 ]; then result="pass"; else result="fail"; fi
+    exit_code="$rc"
+    suite_lock_record_result "$result" "$exit_code" "$log" \
+      "$(test_output_tail "$log" 20 2>/dev/null || true)"
+    suite_lock_release
+  fi
+
+  if [ "$json_only" -eq 1 ]; then
+    jq -n --arg result "$result" --arg command "$cmd_str" --arg root "$root" \
+      --arg project "$project" --arg change "$change" --arg log "$log" \
+      --argjson exit_code "$exit_code" --argjson enabled "$lock_enabled" \
+      --arg lock_path "$lock_path" --argjson wait_timeout_s "$lock_timeout" \
+      --argjson adopted "$adopted" \
+      '{result: $result, command: $command, root: $root, project: $project,
+        change: (if $change == "" then null else $change end),
+        log: $log, exit_code: $exit_code, adopted: $adopted,
         lock: {enabled: $enabled, acquired: $enabled,
                path: (if $lock_path == "" then null else $lock_path end),
                wait_timeout_s: $wait_timeout_s}}'

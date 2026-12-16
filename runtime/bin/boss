@@ -47,18 +47,20 @@ Usage:
   boss job cancel <change> --role apply|review [--project <name|path>]
   boss status [<change>] [--project <name|path>] [--profile <name>] [--json]
   boss review <change> [--project <name|path>] [--json]
-  boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--json]
+  boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--replace] [--json]
   boss model list [--project <name|path>] [--json]
   boss model check <runner> [--project <name|path>] [--start] [--json]
   boss model trial <runner> [--project <name|path>] [--confirm-spend <amount>] [--json]
   boss wait <change> [--project <name|path>]
   boss wait --all [--project <name|path> | --all-projects]
+  boss recover [--project <name|path>] [--all-projects] [--json]
   boss inbox [--project <name|path>] [--json] [--ack <id>]
   boss journal [--project <name|path>] [--change <change>] [--tag <tag>] <text>
   boss acp-event <state-file> <event> <state> <text>
   boss doctor [--project <name|path>] [--json] [--fix]
   boss test [<change>] [--project <name|path>] [--json]
-  boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]
+  boss run-locked [--project <name|path>] [--change <change>] [--json] -- <command...>
+  boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--fresh-session] [--confirm-provider-credit] [--as <pane|agent>]
   boss retarget <change> [--project <name|path>] [--to <pane|agent>]
   boss finish <change> [--project <name|path>] [--force] [--keep-worktree] [--no-merge] [--discard] [--lesson <text>] [--lesson-scope project|global] [--as <pane|agent>]
   boss park <change> [--project <name|path>] [--note <text>] [--as <pane|agent>]
@@ -290,14 +292,51 @@ resolve_runner() {
      | (if $s == "acp" and ((.kind // "") == "") then .kind = "acp" else . end)'
 }
 
-# profile_name_for [<explicit-profile>] -- the selected profile: an explicit
-# --profile wins over BOSS_PROFILE; empty when neither selects one.
+# project_profile_for <config-json> <project-key-or-path> -- the profile named
+# by [projects.<name>] table form (or inline table), or empty for legacy string
+# entries. Matches by registry key, raw path, expanded/canonical path or basename.
+project_profile_for() {
+  local cfg="$1" project="${2:-}" prof key val exp cand
+  [ -n "$project" ] || return 0
+  prof="$(printf '%s' "$cfg" | jq -r --arg k "$project" \
+    '(.projects // {})[$k] | if type == "object" then (.profile // "") else "" end' 2>/dev/null || true)"
+  [ -n "$prof" ] && { printf '%s' "$prof"; return 0; }
+  while IFS=$'\t' read -r key val prof; do
+    [ -n "$key" ] || continue
+    [ -n "$prof" ] || continue
+    exp="$(expand_home "$val" 2>/dev/null || printf '%s' "$val")"
+    cand=""
+    [ -d "$exp" ] && cand="$(canonical_path "$exp" 2>/dev/null || true)"
+    if [ "$val" = "$project" ] || [ "$exp" = "$project" ] || [ "$(basename "$val")" = "$project" ]; then
+      printf '%s' "$prof"
+      return 0
+    fi
+    if [ -n "$cand" ] && [ "$cand" = "$project" ]; then
+      printf '%s' "$prof"
+      return 0
+    fi
+  done < <(printf '%s' "$cfg" | jq -r \
+    '(.projects // {}) | to_entries[]
+     | select((.value | type) == "object")
+     | [(.key), (.value.path // ""), (.value.profile // "")] | @tsv' 2>/dev/null || true)
+  return 0
+}
+
+# profile_name_for [<explicit-profile>] [<project>] -- the selected profile:
+# an explicit --profile wins over BOSS_PROFILE, which wins over the project's
+# configured default profile; empty when none selects one.
 profile_name_for() {
-  local explicit="${1:-}"
+  local explicit="${1:-}" project="${2:-}" cfg profile=""
   if [ -n "$explicit" ]; then
     printf '%s\n' "$explicit"
   elif [ -n "${BOSS_PROFILE:-}" ]; then
     printf '%s\n' "$BOSS_PROFILE"
+  elif [ -n "$project" ]; then
+    cfg="$(config_json 2>/dev/null || true)"
+    if [ -n "$cfg" ]; then
+      profile="$(project_profile_for "$cfg" "$project" 2>/dev/null || true)"
+      [ -n "$profile" ] && printf '%s\n' "$profile"
+    fi
   fi
 }
 
@@ -314,29 +353,29 @@ profile_validate() {
   die_json "unknown_profile" "unknown profile '$profile' in $BOSS_CONFIG; configured profiles: $configured"
 }
 
-# profile_preflight [<explicit-profile>] -- validate the config and selected
-# profile before any claim, journal write or early return. A malformed config
-# or an unknown profile fails here with the usual config error.
+# profile_preflight [<explicit-profile>] [<project>] -- validate the config and
+# selected profile before any claim, journal write or early return. A
+# malformed config or an unknown profile fails here with the usual config error.
 profile_preflight() {
-  local profile_explicit="${1:-}" cfg profile
+  local profile_explicit="${1:-}" project="${2:-}" cfg profile
   cfg="$(config_json)" || exit 1
   model_config_validate "$cfg"
-  profile="$(profile_name_for "$profile_explicit")"
+  profile="$(profile_name_for "$profile_explicit" "$project")"
   profile_validate "$cfg" "$profile"
 }
 
-# recorded_runner_for_apply <command> <recorded-runner> [<explicit-profile>] --
-# print the explicit-runner argument for resolving an apply that already has a
-# recorded runner (retrigger/resume). A selected profile that resolves the
-# apply role to another runner is refused with profile_runner_conflict before
-# any claim, state or journal write; a profile that resolves the recorded
-# runner keeps the profile's tag and agent override. With no selected profile
-# the recorded runner wins.
+# recorded_runner_for_apply <command> <recorded-runner> [<explicit-profile>]
+# [<project>] -- print the explicit-runner argument for resolving an apply that
+# already has a recorded runner (retrigger/resume). A selected profile that
+# resolves the apply role to another runner is refused with
+# profile_runner_conflict before any claim, state or journal write; a profile
+# that resolves the recorded runner keeps the profile's tag and agent override.
+# With no selected profile the recorded runner wins.
 recorded_runner_for_apply() {
-  local command="$1" recorded="$2" profile_explicit="${3:-}" profile choice resolved
-  profile="$(profile_name_for "$profile_explicit")"
+  local command="$1" recorded="$2" profile_explicit="${3:-}" project="${4:-}" profile choice resolved
+  profile="$(profile_name_for "$profile_explicit" "$project")"
   if [ -n "$profile" ] && [ -n "$recorded" ]; then
-    choice="$(role_resolution_json apply "" "$profile_explicit")" || exit 1
+    choice="$(role_resolution_json apply "" "$profile_explicit" "$project")" || exit 1
     resolved="$(printf '%s' "$choice" | jq -r '.runner // empty')"
     if [ -n "$resolved" ] && [ "$resolved" != "$recorded" ]; then
       die_json "profile_runner_conflict" "$command keeps the recorded apply runner '$recorded'; profile '$profile' resolves apply to '$resolved'; use 'boss dispatch <change> --profile $profile' to start a new runner" \
@@ -349,18 +388,18 @@ recorded_runner_for_apply() {
   printf '%s\n' "$recorded"
 }
 
-# role_resolution_json <role> [<explicit-name>] [<explicit-profile>] -- the
-# selected runner name and agent identity for a role as compact JSON:
+# role_resolution_json <role> [<explicit-name>] [<explicit-profile>] [<project>]
+# -- the selected runner name and agent identity for a role as compact JSON:
 # {runner, tag, profile_agent, agent_override}. Resolution order is explicit
 # --runner (or caller bullet), selected profile agent, [roles] default, then
 # the global default. An explicit runner uses its name as the tag; a profile
 # agent uses its tag (default: its key); [roles]/default starts untagged.
 role_resolution_json() {
-  local role="$1" explicit="${2:-}" profile_explicit="${3:-}" cfg profile
+  local role="$1" explicit="${2:-}" profile_explicit="${3:-}" project="${4:-}" cfg profile
   local runner_name="" tag="" profile_agent="" agent_override="" entry
   cfg="$(config_json)" || exit 1
   model_config_validate "$cfg"
-  profile="$(profile_name_for "$profile_explicit")"
+  profile="$(profile_name_for "$profile_explicit" "$project")"
   profile_validate "$cfg" "$profile"
   if [ -n "$explicit" ]; then
     runner_name="$explicit"
@@ -421,18 +460,19 @@ role_resolution_json() {
 # name of a role. Prints an empty line when neither the resolution nor a default
 # yields one; resolve_role_runner turns that into the error.
 role_runner_name() {
-  local role="$1" explicit="${2:-}" profile="${3:-}" choice
-  choice="$(role_resolution_json "$role" "$explicit" "$profile")" || exit 1
+  local role="$1" explicit="${2:-}" profile="${3:-}" project="${4:-}" choice
+  choice="$(role_resolution_json "$role" "$explicit" "$profile" "$project")" || exit 1
   printf '%s' "$choice" | jq -r '.runner // empty'
 }
 
-# resolve_role_runner <role> [<explicit-name>] [<explicit-profile>] -- resolve
-# the runner JSON for a role with the order explicit --runner/bullet, selected
-# profile agent, [roles] default, global default. The runner JSON carries the
-# agent tag (.tag), profile agent name (.profile_agent) and any agent override.
+# resolve_role_runner <role> [<explicit-name>] [<explicit-profile>] [<project>]
+# -- resolve the runner JSON for a role with the order explicit --runner/bullet,
+# selected profile agent, [roles] default, global default. The runner JSON
+# carries the agent tag (.tag), profile agent name (.profile_agent) and any
+# agent override.
 resolve_role_runner() {
-  local role="$1" explicit="${2:-}" profile="${3:-}" choice name tag pa ov runner
-  choice="$(role_resolution_json "$role" "$explicit" "$profile")" || exit 1
+  local role="$1" explicit="${2:-}" profile="${3:-}" project="${4:-}" choice name tag pa ov runner
+  choice="$(role_resolution_json "$role" "$explicit" "$profile" "$project")" || exit 1
   name="$(printf '%s' "$choice" | jq -r '.runner // empty')"
   tag="$(printf '%s' "$choice" | jq -r '.tag // empty')"
   pa="$(printf '%s' "$choice" | jq -r '.profile_agent // empty')"
@@ -445,19 +485,19 @@ resolve_role_runner() {
      | (if $pa != "" then .profile_agent = $pa else . end)'
 }
 
-# resolved_roles_json [<explicit-profile>] -- the active profile and the
-# resolved agent for each role as compact JSON, used by 'boss status'. Each
-# role resolves through the same order as a command (profile agent, [roles],
-# default) but no explicit --runner is involved.
+# resolved_roles_json [<explicit-profile>] [<project>] -- the active profile
+# and the resolved agent for each role as compact JSON, used by 'boss status'.
+# Each role resolves through the same order as a command (profile agent,
+# [roles], default) but no explicit --runner is involved.
 resolved_roles_json() {
-  local profile_explicit="${1:-}" cfg profile choice role
+  local profile_explicit="${1:-}" project="${2:-}" cfg profile choice role
   local runner tag pa ov agent_name runner_agent agents_json='{}' roles_json='{}' names_json='{}'
   cfg="$(config_json)" || return 1
   model_config_validate "$cfg"
-  profile="$(profile_name_for "$profile_explicit")"
+  profile="$(profile_name_for "$profile_explicit" "$project")"
   profile_validate "$cfg" "$profile"
   for role in plan apply review boss; do
-    choice="$(role_resolution_json "$role" "" "$profile_explicit")" || return 1
+    choice="$(role_resolution_json "$role" "" "$profile_explicit" "$project")" || return 1
     runner="$(printf '%s' "$choice" | jq -r '.runner // empty')"
     tag="$(printf '%s' "$choice" | jq -r '.tag // empty')"
     pa="$(printf '%s' "$choice" | jq -r '.profile_agent // empty')"
@@ -611,7 +651,11 @@ resolve_project() {
       die_json "project_unknown" "cannot derive a project from $PWD (no openspec/ found upwards)"
     fi
   else
-    project="$(printf '%s' "$cfg" | jq -r --arg n "$name" '.projects[$n] // empty')"
+    project="$(printf '%s' "$cfg" | jq -r --arg n "$name" '
+      (.projects[$n] // empty)
+      | if type == "string" then .
+        elif type == "object" then (.path // "")
+        else "" end')"
     if [ -z "$project" ]; then
       if [ -d "$(expand_home "$name")" ]; then
         project="$name"
@@ -648,11 +692,13 @@ main() {
     review) shift; cmd_review "$@" ;;
     model) shift; cmd_model "$@" ;;
     wait) shift; cmd_wait "$@" ;;
+    recover) shift; cmd_recover "$@" ;;
     inbox) shift; cmd_inbox "$@" ;;
     journal) shift; cmd_journal "$@" ;;
     acp-event) shift; cmd_acp_event "$@" ;;
     doctor) shift; cmd_doctor "$@" ;;
     test) shift; cmd_test "$@" ;;
+    run-locked) shift; cmd_run_locked "$@" ;;
     retrigger) shift; cmd_retrigger "$@" ;;
     retarget) shift; cmd_retarget "$@" ;;
     finish) shift; cmd_finish "$@" ;;

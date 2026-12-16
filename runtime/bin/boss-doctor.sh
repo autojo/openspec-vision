@@ -729,6 +729,76 @@ doctor_check_model_runners() {
   done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys[]' 2>/dev/null || true)
 }
 
+# doctor_check_recovery <project> <fix> -- report stale apply/sidecar
+# workspace ids and apply states from an earlier host boot. With --fix the
+# workspace ids are healed where a live workspace can be resolved; boot
+# recovery itself stays an explicit 'boss recover' action.
+doctor_check_recovery() {
+  local project="$1" fix="${2:-0}" current_boot f sidecar dir kind
+  local ws_heal stale healed old new change old_boot
+  local ws_warn="" ws_healed="" boot_warn=""
+  current_boot="$(host_boot_id)"
+  if [ -d "$BOSS_APPLIES_DIR" ]; then
+    for f in "$BOSS_APPLIES_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      [ "$(jq -r '.project // empty' "$f" 2>/dev/null || true)" = "$project" ] || continue
+      change="$(jq -r '.change // empty' "$f" 2>/dev/null || true)"
+      ws_heal="$(state_workspace_heal_json "$f" "$fix")"
+      stale="$(printf '%s' "$ws_heal" | jq -r '.stale // false' 2>/dev/null || printf false)"
+      healed="$(printf '%s' "$ws_heal" | jq -r '.healed // false' 2>/dev/null || printf false)"
+      old="$(printf '%s' "$ws_heal" | jq -r '.old_worktree_workspace // .old_workspace_id // empty' 2>/dev/null || true)"
+      new="$(printf '%s' "$ws_heal" | jq -r '.worktree_workspace // .workspace_id // empty' 2>/dev/null || true)"
+      if [ "$stale" = true ]; then
+        if [ "$healed" = true ]; then
+          ws_healed="$ws_healed $change:$old->$new"
+        else
+          ws_warn="$ws_warn $change:workspace $old is gone and no live workspace was found"
+        fi
+      fi
+      old_boot="$(jq -r '.boot_id // empty' "$f" 2>/dev/null || true)"
+      if [ -n "$old_boot" ] && [ "$old_boot" != "unknown" ] \
+         && [ "$current_boot" != "unknown" ] && [ "$old_boot" != "$current_boot" ]; then
+        boot_warn="$boot_warn $change"
+      fi
+    done
+  fi
+  for dir in "$BOSS_REVIEWS_DIR" "$BOSS_PLANS_DIR"; do
+    [ -d "$dir" ] || continue
+    case "$dir" in
+      "$BOSS_REVIEWS_DIR") kind="review" ;;
+      *) kind="plan" ;;
+    esac
+    for sidecar in "$dir"/*.json; do
+      [ -f "$sidecar" ] || continue
+      [ "$(jq -r '.project // empty' "$sidecar" 2>/dev/null || true)" = "$project" ] || continue
+      ws_heal="$(sidecar_workspace_heal_json "$sidecar" "$fix")"
+      stale="$(printf '%s' "$ws_heal" | jq -r '.stale // false' 2>/dev/null || printf false)"
+      healed="$(printf '%s' "$ws_heal" | jq -r '.healed // false' 2>/dev/null || printf false)"
+      old="$(printf '%s' "$ws_heal" | jq -r '.old_workspace_id // empty' 2>/dev/null || true)"
+      new="$(printf '%s' "$ws_heal" | jq -r '.workspace_id // empty' 2>/dev/null || true)"
+      if [ "$stale" = true ]; then
+        if [ "$healed" = true ]; then
+          ws_healed="$ws_healed $kind:$(basename "$sidecar" .json):$old->$new"
+        else
+          ws_warn="$ws_warn $kind:$(basename "$sidecar" .json):workspace $old is gone"
+        fi
+      fi
+    done
+  done
+  if [ -z "$ws_warn" ]; then
+    local ws_hint=""
+    [ -n "$ws_healed" ] && ws_hint="healed stale workspace id(s):$ws_healed"
+    doctor_add workspace_ids ok "$ws_hint"
+  else
+    doctor_add workspace_ids warn "stale workspace id(s) in apply/sidecar state:$ws_warn; run 'boss doctor --fix' to heal resolvable ids or 'boss recover' after a reboot"
+  fi
+  if [ -z "$boot_warn" ]; then
+    doctor_add boot_recovery ok ""
+  else
+    doctor_add boot_recovery warn "host rebooted since apply state(s) were recorded:$boot_warn; run 'boss recover' to restart waiters and plan the next step"
+  fi
+}
+
 # doctor_check_apply_leftovers <project> <fix> -- report and (with --fix)
 # safely reap orphan boss worktrees, branches, processes, stale git worktree
 # registrations and cleanup-incomplete apply states. Never touches live
@@ -1413,6 +1483,7 @@ cmd_doctor() {
   doctor_add suite_lock ok "$suite_lock_desc"
 
   doctor_check_worktrees "$project" "$have_herdr" "$fix"
+  doctor_check_recovery "$project" "$fix"
   doctor_check_apply_leftovers "$project" "$fix"
   doctor_check_ghost_sessions "$project" "$fix"
 

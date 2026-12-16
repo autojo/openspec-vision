@@ -183,11 +183,18 @@ worktree cleanup does not discard it.
 
 Each review round arms a one-shot wake: call `boss review start <change>` once
 per round and wait for its wake instead of calling it again while the reviewer
-is `working` (a repeated start then is a prompt-free `status: "reused"`). Its
-JSON reports `wake: "armed"` when the waiter is running, or `wake: "none"` with
-a warning when no waiter could be armed. When the wake arrives, read the
-verdict JSON and `reviews/<sha>-independent.md` (or the tagged report) before
-deciding on a fix or a finish. `boss plan start` still arms no waiter.
+is `working` (a repeated start then is a prompt-free `status: "reused"`). A
+finished review tab with the same identifier is replaced automatically when a
+new `--runner` starts a round; a working reviewer needs `--replace`. The waiter
+wakes only once the current round's verdict file exists or the reviewer settles
+with no background shell/monitor still running, so a reviewer waiting on a
+locked test run does not wake with a premature `Verdict: missing`. Prompts that
+Claude collapses into `[Pasted text #N ...]` are submitted with Enter and
+verified; the waiter/sidecar is armed before the prompt is sent. Its JSON
+reports `wake: "armed"` when the waiter is running, or `wake: "none"` with a
+warning when no waiter could be armed. When the wake arrives, read the verdict
+JSON and `reviews/<sha>-independent.md` (or the tagged report) before deciding
+on a fix or a finish. `boss plan start` still arms no waiter.
 
 A finding goes into the change's `tasks.md` and back to the same apply with
 `boss retrigger`, never to a fresh dispatch and never fixed by hand in the
@@ -346,6 +353,19 @@ apply = "opencode-deepseek" # ACP, DeepSeek #max
 review = "review-gpt"       # opencode mini, boss-review
 boss = "opencode"           # native, cheap model for `boss session`
 ```
+
+A project can also set a default profile in the table form of `[projects.<name>]`
+(legacy string entries remain valid):
+
+```toml
+[projects.whoop4all]
+path = "~/work/whoop4all"
+profile = "w4a"
+```
+
+Precedence is explicit `--runner`, change/mission `runner:` bullet, explicit
+`--profile` or `BOSS_PROFILE`, the project profile, the profile agent,
+`[roles]`, then `default`; a project profile therefore wins over `[roles]`.
 
 #### Named agents and profiles
 
@@ -703,7 +723,16 @@ is woken once.
 Some agents report usage only at the end of a turn, so a limit can be overshot
 by one turn. A provider-side cap (prepaid balance, project budget) is the hard
 stop; the runtime limit is the second line of defence. A metered model needs a
-token limit wherever the agent does not report cost.
+token limit wherever the agent does not report cost. For OpenCode ACP sessions,
+whose ACP usage carries tokens but no cost, the supervisor reads the
+authoritative session cost from `opencode session export <session_id>` during
+the turn and at settle, enforces `limit_usd`, and names cost/limit in wake and
+status. A provider credit failure (for example `credit_balance_exhausted`) is
+reported as `provider_credit_exhausted`, not generic `failed`; retriggering
+requires the explicit operator flag `--confirm-provider-credit`. ACP retrigger
+also supports `--fresh-session` to start a new session in the same worktree
+while preserving cost accounting and the old session id under
+`.acp.previous_sessions`.
 
 Helper models of an apply are recorded in `model.seen`. A model the catalog
 lists under `helpers` is allowed and only listed; a metered model that is not
@@ -874,9 +903,27 @@ returns `cleanup_failed` (failed dispatch rollback uses
 `worktree_cleanup_failed`); it never logs or returns `removed: true` until
 removal is verified, and a retry converges.
 
+Apply states record the host `boot_id`. `boss recover [--project <p>]
+[--all-projects] [--json]` compares it with the current boot: it heals stale
+`workspace_id`/`worktree_workspace` values from a live Herdr workspace,
+restarts live native waiters, marks dead ACP supervisors, reports uncommitted
+worktree work and names the explicit `boss retrigger <change> --note ...` next
+step. It never retriggers or deletes work automatically. `boss doctor` reports
+stale workspace ids (`workspace_ids`) and boot mismatches (`boot_recovery`).
+The first read-only boss command also safely heals a nameless Explorer pane
+(missing Herdr agent name or registry entry) when the workspace is not owned by
+another living boss.
+
 `boss status` reports an open apply's lingering owned processes
 (`processes_owned` and `processes_owned_count`) and any incomplete `cleanup`
-record without side effects. `boss doctor` adds an `apply_leftovers` check for
+record without side effects. The waiter reports a settled pane with a
+`1 shell still running` / `1 monitor still running` footer as
+`waiting_background` without sending a false completion wake.
+
+`openspec/journal.md` and `openspec/lessons.md` are boss-owned bookkeeping
+files: they are excluded from the plan/worktree-dispatch/finish dirty gates
+while every other `openspec/` or code change still blocks, and
+`boss plan commit` still includes them. `boss doctor` adds an `apply_leftovers` check for
 lingering owned processes, orphan worktrees/branches, stale boss worktree
 registrations and cleanup-incomplete states, with pid, command, cwd and
 ownership evidence; a process owned by a live apply is not flagged as an
@@ -1100,6 +1147,18 @@ timeout_s = 1800
 or for one process with `BOSS_SUITE_LOCK=off` (`on`/`1` forces it on and wins
 over the config). Off opens no lock file and keeps the old behavior; `boss
 doctor` and `boss status` show `suite_lock: on|off` and the current holder.
+
+The queue is FIFO and reports its position on stderr; a request for the same
+project, change, SHA and command as a running holder waits for and adopts that
+holder's result (`adopted: true`) instead of running the command twice. In
+`boss test --json`, waiting notices and command output are on stderr and stdout
+is pure JSON. `boss run-locked [--project <p>] [--change <c>] [--json] --
+<command>` runs builds or filtered tests under the same lock queue; the apply
+prompt directs heavy commands there. `[tests] max_heavy_runners = N` (or
+`BOSS_MAX_HEAVY_RUNNERS=N`, default 1) allows up to N concurrent heavy slots;
+status/doctor list the holders. A configured test command or relative script
+that is missing is reported as `test_command_missing`, never as a red timeout
+or fail.
 
 ## Parallel missions
 

@@ -110,6 +110,9 @@ EOF
 cat >"$BIN/opencode" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-} ${2:-}" in
+  "acp "*)
+    exec python3 "$(dirname "$0")/fake_acp_agent.py" "$@"
+    ;;
   "--version ")
     printf '%s\n' "${OPENCODE_STUB_VERSION:-opencode v2.1.1}"
     ;;
@@ -183,6 +186,16 @@ case "${1:-} ${2:-}" in
       exit 1
     fi
     exit 0
+    ;;
+  "session export")
+    if [ -n "${OPENCODE_STUB_SESSION_EXPORT_COST:-}" ]; then
+      printf '{"info":{"cost":%s,"tokens":{"input":%s,"output":%s,"reasoning":0}}}\n' \
+        "$OPENCODE_STUB_SESSION_EXPORT_COST" \
+        "${OPENCODE_STUB_SESSION_EXPORT_INPUT:-10}" \
+        "${OPENCODE_STUB_SESSION_EXPORT_OUTPUT:-5}"
+    else
+      printf '{"info":{"cost":0,"tokens":{"input":0,"output":0,"reasoning":0}}}\n'
+    fi
     ;;
   "session list")
     if [ -n "${OPENCODE_STUB_SESSION_LOG:-}" ]; then
@@ -414,6 +427,12 @@ case "${1:-} ${2:-}" in
       printf '%s\n' "$*" >>"$HERDR_SEND_KEYS_LOG"
     fi
     [ -n "${HERDR_EVENT_LOG:-}" ] && printf 'keys\n' >>"$HERDR_EVENT_LOG"
+    if [ "${HERDR_SEND_KEYS_CLEAR_PANE:-0}" = "1" ] && [ -n "${HERDR_PANE_READ_FILE:-}" ]; then
+      : >"$HERDR_PANE_READ_FILE"
+    fi
+    if [ -n "${HERDR_SEND_KEYS_STATUS_FILE:-}" ] && [ -n "${HERDR_SEND_KEYS_STATUS:-}" ]; then
+      printf '%s\n' "$HERDR_SEND_KEYS_STATUS" >"$HERDR_SEND_KEYS_STATUS_FILE"
+    fi
     printf '%s\n' '{"result":{}}'
     ;;
   "pane run")
@@ -830,7 +849,23 @@ def main():
             if MODE == "bad_session":
                 error(req_id, "fake session/new failure")
                 continue
-            new = {"sessionId": SESSION}
+            sid = SESSION
+            seq_file = os.environ.get("FAKE_ACP_SESSION_SEQ_FILE", "")
+            if seq_file:
+                count = 0
+                try:
+                    with open(seq_file) as fh:
+                        count = int(fh.read().strip() or "0")
+                except Exception:
+                    count = 0
+                count += 1
+                try:
+                    with open(seq_file, "w") as fh:
+                        fh.write(str(count))
+                except Exception:
+                    pass
+                sid = SESSION + "-" + str(count)
+            new = {"sessionId": sid}
             if MODE != "no_modes":
                 new["modes"] = modes()
             if MODE != "no_config":
@@ -913,6 +948,11 @@ def main():
                                              "content": {"type": "text", "text": "  \n "}})
                 note("usage_update", {"usage": {"inputTokens": 7, "outputTokens": 9}})
                 result(req_id, {"stopReason": "end_turn", "usage": {"inputTokens": 7}})
+                prompt = None
+                prompt_kind = None
+                continue
+            if MODE == "credit":
+                error(req_id, "credit_balance_exhausted: insufficient credits")
                 prompt = None
                 prompt_kind = None
                 continue
@@ -4104,7 +4144,7 @@ tg_config '[tests.tg]
 command = "no-such-boss-test-command"
 timeout_s = 5'
 out="$(tg_review tg-missing)"
-check_eq "test gate: missing command is not_run" "not_run" "$(printf '%s' "$out" | jq -r '.quality.tests.result')"
+check_eq "test gate: missing command is test_command_missing" "test_command_missing" "$(printf '%s' "$out" | jq -r '.quality.tests.result')"
 check_eq "test gate: missing command reported as null" "null" "$(printf '%s' "$out" | jq -r '.quality.tests.command')"
 
 for tg_bad in 0 -1 '"abc"'; do
@@ -6972,7 +7012,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.11.0" "1.11.0" "$out"
+check_contains "runtime: --version names 1.12.0" "1.12.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -7869,6 +7909,7 @@ check_eq "review reuse changed model: independent" "false" "$(printf '%s' "$out"
 # with that tag is the one that conflicts.
 REV_CONFLICT_AGENTS="[{\"name\":\"review-review-claude--job-apply\",\"pane_id\":\"pane-review-claude\",\"tab_id\":\"tab-review-claude\",\"workspace_id\":\"ws-1\",\"cwd\":\"$P_ROLE\",\"agent_session\":{\"value\":\"ses-review-claude\"}}]"
 err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$REV_CONFLICT_AGENTS" HERDR_LIVE_PANES=pane-review-claude \
+  HERDR_AGENT_STATUS=working \
   run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-claude --json 2>&1)"
 check_contains "review reuse: conflicting runner refused" "review_runner_conflict" "$err"
 # A replacement pane with the same name is not certified by the old sidecar.
@@ -11586,6 +11627,450 @@ check_eq "doctor fix merged stop retry: process dead" "0" \
 
 for p in $REAP_PIDS; do kill -9 "$p" 2>/dev/null || true; done
 REAP_PIDS=""
+
+
+# ---------------------------------------------------------- 91. w4a hardening ---
+# 16-point w4a follow-up: restart recovery, heavy-run lock hardening, cost and
+# provider stops, wake correctness, project profiles and journal dirty gates.
+
+# A1: stale apply/sidecar workspace ids are healed from a live Herdr workspace.
+W1_P="$TMP/w4a-ws-project"; make_git_project "$W1_P"
+make_change "$W1_P" stale-ws '- [ ] 1.1 Do it.'
+plan_commit "$W1_P" stale-ws >/dev/null
+W1_ST="$TMP/w4a-ws-state"; mkdir -p "$W1_ST/applies" "$W1_ST/reviews"
+W1_WS="$TMP/w4a-ws-list.json"
+printf '[{"workspace_id":"w-new","worktree":{"checkout_path":"%s"}}]\n' "$W1_P" >"$W1_WS"
+W1_SF="$W1_ST/applies/$(run_lib sha1_hex "$W1_P")-stale-ws.json"
+jq -n --arg p "$W1_P" \
+  '{change:"stale-ws",project:$p,workspace_id:"w-old",worktree_workspace:"w-old",
+    worktree:$p,agent:"apply-stale-ws",pane_id:"p-apply-w1",tab_id:"tab-apply-w1",
+    waiter_pid:null,merge_state:"none",merged:false,merge_test:"not_run",
+    transport:"herdr",last_state:"idle"}' >"$W1_SF"
+W1_SIDE="$W1_ST/reviews/$(run_lib sha1_hex "$W1_P")-stale-ws.json"
+jq -n --arg p "$W1_P" \
+  '{role:"review",change:"stale-ws",project:$p,workspace_id:"w-old",review_root:$p,
+    agent:"review-stale-ws",pane_id:"p-review-w1",tab_id:"tab-review-w1",round:1,
+    review_file:"reviews/x.json",review_md:"reviews/x.md"}' >"$W1_SIDE"
+doc="$(HERDR_WORKSPACES_JSON="$W1_WS" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$W1_ST" doctor --project "$W1_P" --json 2>/dev/null)"
+check_eq "A1 doctor stale workspace warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="workspace_ids") | .status')"
+doc="$(HERDR_WORKSPACES_JSON="$W1_WS" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$W1_ST" doctor --project "$W1_P" --json --fix 2>/dev/null)"
+check_eq "A1 doctor fix workspace ok" "ok" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="workspace_ids") | .status')"
+check_eq "A1 state workspace healed" "w-new" "$(jq -r '.workspace_id' "$W1_SF")"
+check_eq "A1 state worktree workspace healed" "w-new" "$(jq -r '.worktree_workspace' "$W1_SF")"
+check_eq "A1 sidecar workspace healed" "w-new" "$(jq -r '.workspace_id' "$W1_SIDE")"
+
+# A2: boot-id change is detected; recover heals workspaces, marks dead ACP
+# supervisors and names retrigger with uncommitted-work note; no auto-retrigger.
+W2_P="$TMP/w4a-recover-project"; make_git_project "$W2_P"
+make_change "$W2_P" rec-change '- [ ] 1.1 Do it.'
+plan_commit "$W2_P" rec-change >/dev/null
+W2_WT="$TMP/w4a-recover-wt"; make_git_project "$W2_WT"; printf 'dirty\n' >"$W2_WT/dirty.txt"
+W2_ST="$TMP/w4a-recover-state"; mkdir -p "$W2_ST/applies"
+W2_WS="$TMP/w4a-recover-ws.json"
+printf '[{"workspace_id":"w-rec","worktree":{"checkout_path":"%s"}}]\n' "$W2_WT" >"$W2_WS"
+W2_SF="$W2_ST/applies/$(run_lib sha1_hex "$W2_P")-rec-change.json"
+jq -n --arg p "$W2_P" --arg w "$W2_WT" \
+  '{change:"rec-change",project:$p,worktree:$w,workspace_id:"w-old",
+    worktree_workspace:"w-old",branch:"boss/rec-change",transport:"acp",
+    boot_id:"old-boot-id",last_state:"idle",acp:{phase:"idle",supervisor_pid:null}}' >"$W2_SF"
+doc="$(HERDR_WORKSPACES_JSON="$W2_WS" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$W2_ST" doctor --project "$W2_P" --json 2>/dev/null)"
+check_eq "A2 doctor boot mismatch warns" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="boot_recovery") | .status')"
+rec="$(HERDR_WORKSPACES_JSON="$W2_WS" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$W2_ST" recover --project "$W2_P" --json 2>/dev/null)"
+check_eq "A2 recover boot changed" "true" "$(printf '%s' "$rec" | jq -r '.applies[0].boot_changed')"
+check_eq "A2 recover action retrigger" "retrigger" "$(printf '%s' "$rec" | jq -r '.applies[0].action')"
+check_eq "A2 recover worktree dirty" "true" "$(printf '%s' "$rec" | jq -r '.applies[0].worktree_dirty')"
+check_eq "A2 recover uncommitted count" "1" "$(printf '%s' "$rec" | jq -r '.applies[0].uncommitted_count')"
+check_contains "A2 recover next command retrigger" "boss retrigger rec-change" \
+  "$(printf '%s' "$rec" | jq -r '.applies[0].next_command // ""')"
+check_contains "A2 recover next note worktree" "uncommitted worktree" \
+  "$(printf '%s' "$rec" | jq -r '.applies[0].next_command // ""')"
+check_eq "A2 recover state boot updated" "$(run_lib host_boot_id)" "$(jq -r '.boot_id' "$W2_SF")"
+check_eq "A2 recover state workspace healed" "w-rec" "$(jq -r '.workspace_id' "$W2_SF")"
+check_eq "A2 recover acp marked dead" "true" "$(jq -r '.acp.dead_reported' "$W2_SF")"
+check_eq "A2 recover no auto retrigger state" "failed" "$(jq -r '.last_state' "$W2_SF")"
+
+# A3: a nameless Explorer pane is auto-healed by the first read-only command.
+A3_P="$TMP/w4a-heal-project"; make_project "$A3_P"
+A3_ST="$TMP/w4a-heal-state"; mkdir -p "$A3_ST"
+A3_REN="$TMP/w4a-rename.log"; : >"$A3_REN"
+A3_AGENTS='[{"pane_id":"p-nameless","workspace_id":"ws-n"}]'
+out="$(BOSS_TEST_PANE=p-nameless BOSS_TEST_WORKSPACE=ws-n \
+  HERDR_LIVE_PANES=p-nameless HERDR_AGENTS_JSON="$A3_AGENTS" HERDR_RENAME_LOG="$A3_REN" \
+  run_boss_state "$A3_ST" status --json 2>/dev/null)"
+check_eq "A3 read-only status succeeds" "0" "$?"
+check_contains "A3 nameless pane renamed" "p-nameless boss-ws-n" "$(cat "$A3_REN")"
+check_eq "A3 registry written" "p-nameless" \
+  "$(jq -r '.pane_id' "$A3_ST/bosses/ws-n.json" 2>/dev/null)"
+
+# C8/C9: boss test --json keeps stdout pure JSON while waiting; same change+SHA
+# adopts a running result instead of running twice.
+S9_P="$TMP/w4a-lock-project"; make_git_project "$S9_P"
+make_change "$S9_P" slk-coalesce '- [ ] 1.1 Do it.'
+plan_commit "$S9_P" slk-coalesce >/dev/null
+S9_MARK="$TMP/w4a-lock-mark"; : >"$S9_MARK"
+S9_ST="$TMP/w4a-lock-state"; mkdir -p "$S9_ST/applies"
+jq -n --arg p "$S9_P" \
+  '{change:"slk-coalesce",project:$p,workspace_id:"ws-1",worktree:null,
+    agent:"apply-slk-coalesce",pane_id:null,tab_id:null,waiter_pid:null,
+    merge_state:"none",merged:false,merge_test:"not_run"}' \
+  >"$S9_ST/applies/$(run_lib sha1_hex "$S9_P")-slk-coalesce.json"
+S9_CONF="$TMP/w4a-lock.toml"
+cat >"$S9_CONF" <<EOC
+default = "opencode"
+[projects]
+slkp = "$S9_P"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+[tests.slkp]
+command = "printf x >> '$S9_MARK'; sleep 1; echo ok"
+timeout_s = 10
+EOC
+BOSS_CONFIG="$S9_CONF" BOSS_STATE_DIR="$S9_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" test slk-coalesce --project "$S9_P" --json >"$TMP/w4a-o1" 2>"$TMP/w4a-e1" &
+S9_P1=$!
+sleep 0.5
+BOSS_CONFIG="$S9_CONF" BOSS_STATE_DIR="$S9_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" test slk-coalesce --project "$S9_P" --json >"$TMP/w4a-o2" 2>"$TMP/w4a-e2" &
+S9_P2=$!
+wait "$S9_P1"; S9_R1=$?
+wait "$S9_P2"; S9_R2=$?
+check_eq "C9 first test rc" "0" "$S9_R1"
+check_eq "C9 second test rc" "0" "$S9_R2"
+check_eq "C9 first json pure" "pass" "$(jq -r '.result' "$TMP/w4a-o1" 2>/dev/null)"
+check_eq "C9 second json pure" "pass" "$(jq -r '.result' "$TMP/w4a-o2" 2>/dev/null)"
+check_eq "C9 first not adopted" "false" "$(jq -r '.adopted' "$TMP/w4a-o1" 2>/dev/null)"
+check_eq "C9 second adopted" "true" "$(jq -r '.adopted' "$TMP/w4a-o2" 2>/dev/null)"
+check_eq "C9 one test execution" "1" "$(wc -c <"$S9_MARK" | tr -d ' ')"
+# C8 lock-wait notice stays on stderr and stdout remains valid JSON.
+S8_ST="$TMP/w4a-lock-json-state"; mkdir -p "$S8_ST/locks"
+( exec 9<>"$S8_ST/locks/suite.lock"; flock -n 9
+  printf '{"pid":%s,"project":"holder","change":"c","command":"sleep","started_at":"now"}\n' "$$" >&9
+  sleep 1 ) &
+S8_HOLD=$!
+sleep 0.2
+BOSS_CONFIG="$S9_CONF" BOSS_STATE_DIR="$S8_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" test slk-coalesce --project "$S9_P" --json >"$TMP/w4a-o8" 2>"$TMP/w4a-e8"
+S8_RC=$?
+wait "$S8_HOLD" 2>/dev/null || true
+check_eq "C8 lock wait rc" "0" "$S8_RC"
+check_eq "C8 stdout pure json" "pass" "$(jq -r '.result' "$TMP/w4a-o8" 2>/dev/null)"
+check_not_contains "C8 stdout no wait notice" "waiting for suite lock" "$(cat "$TMP/w4a-o8")"
+check_contains "C8 stderr wait notice" "waiting for suite lock" "$(cat "$TMP/w4a-e8")"
+
+# C10: boss run-locked serializes with FIFO positions; max_heavy_runners allows
+# two slots and status reports both holders.
+S10_CONF="$TMP/w4a-run-locked.toml"
+cat >"$S10_CONF" <<EOC
+default = "opencode"
+[projects]
+slkp = "$S9_P"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+EOC
+S10_ST="$TMP/w4a-run-locked-state"; S10_ORDER="$TMP/w4a-run-order"; : >"$S10_ORDER"
+BOSS_CONFIG="$S10_CONF" BOSS_STATE_DIR="$S10_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" run-locked --project "$S9_P" -- sh -c "echo H >> '$S10_ORDER'; sleep 0.8" >/dev/null 2>"$TMP/w4a-rl-h.err" &
+S10_H=$!
+i=0; while [ "$i" -lt 50 ] && [ ! -s "$S10_ST/locks/suite.lock" ]; do sleep 0.05; i=$((i + 1)); done
+BOSS_CONFIG="$S10_CONF" BOSS_STATE_DIR="$S10_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" run-locked --project "$S9_P" -- sh -c "echo 1 >> '$S10_ORDER'" >/dev/null 2>"$TMP/w4a-rl-1.err" &
+S10_1=$!
+sleep 0.2
+BOSS_CONFIG="$S10_CONF" BOSS_STATE_DIR="$S10_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" run-locked --project "$S9_P" -- sh -c "echo 2 >> '$S10_ORDER'" >/dev/null 2>"$TMP/w4a-rl-2.err" &
+S10_2=$!
+wait "$S10_H"; wait "$S10_1"; wait "$S10_2"
+check_eq "C10 FIFO order" "H 1 2" "$(paste -sd ' ' "$S10_ORDER")"
+check_contains "C10 queue position shown" "queue position" "$(cat "$TMP/w4a-rl-1.err" "$TMP/w4a-rl-2.err")"
+S10B_CONF="$TMP/w4a-heavy.toml"
+cat >"$S10B_CONF" <<EOC
+default = "opencode"
+[projects]
+slkp = "$S9_P"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+[tests]
+max_heavy_runners = 2
+EOC
+S10B_ST="$TMP/w4a-heavy-state"
+BOSS_CONFIG="$S10B_CONF" BOSS_STATE_DIR="$S10B_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" run-locked --project "$S9_P" -- sleep 0.8 >/dev/null 2>&1 &
+S10_A=$!
+BOSS_CONFIG="$S10B_CONF" BOSS_STATE_DIR="$S10B_ST" HERDR_ENV=0 BOSS_SUITE_LOCK_TIMEOUT_S=5 \
+  bash "$ROOT/runtime/bin/boss" run-locked --project "$S9_P" -- sleep 0.8 >/dev/null 2>&1 &
+S10_B=$!
+i=0
+while [ "$i" -lt 40 ]; do
+  [ -s "$S10B_ST/locks/suite.lock" ] && [ -s "$S10B_ST/locks/suite.lock.2" ] && break
+  sleep 0.05; i=$((i + 1))
+done
+st10="$(BOSS_CONFIG="$S10B_CONF" BOSS_STATE_DIR="$S10B_ST" HERDR_ENV=0 \
+  run_lib_state "$S10B_ST" suite_lock_state_json 2>/dev/null)"
+check_eq "C10 two heavy slots held" "2" "$(printf '%s' "$st10" | jq -r '.holders | length')"
+wait "$S10_A"; wait "$S10_B"
+
+# E16: a missing relative script behind nice is test_command_missing, not timeout.
+MISS_CONF="$TMP/w4a-miss.toml"
+cat >"$MISS_CONF" <<EOC
+default = "opencode"
+[projects]
+missp = "$W1_P"
+[runners.opencode]
+kind = "opencode"
+args = []
+apply = "/opsx-apply {change}"
+[tests.missp]
+command = "nice -n 10 tools/absent-test.sh"
+timeout_s = 30
+EOC
+rc=0
+out="$(BOSS_CONFIG="$MISS_CONF" BOSS_STATE_DIR="$TMP/w4a-miss-state" HERDR_ENV=0 \
+  bash "$ROOT/runtime/bin/boss" test --project "$W1_P" --json 2>"$TMP/w4a-miss-err")" || rc=$?
+check_eq "E16 missing relative script rc" "1" "$rc"
+check_contains "E16 missing relative script code" "test_command_missing" "$(cat "$TMP/w4a-miss-err")"
+check_eq "E16 missing relative script stdout empty" "" "$out"
+check_eq "E16 relative wrapper detected" "1" \
+  "$(run_lib test_command_available "$W1_P" "nice -n 10 tools/absent-test.sh" >/dev/null 2>&1; printf '%d' "$?")"
+
+# D11/D12/D13: OpenCode session cost limit, provider_credit_exhausted guard and
+# retrigger --fresh-session.
+P_AC3="$TMP/w4a-acp-project"; make_project "$P_AC3"
+make_change "$P_AC3" acp-cost '- [ ] 1.1 Do it.'
+AC3_CONF="$TMP/w4a-acp.toml"
+cat >"$AC3_CONF" <<EOC
+default = "opencode-cost"
+[projects]
+acp-test = "$P_AC3"
+[models."model-a"]
+provider = "stub"
+vendor = "stub"
+billing = "free"
+limit_usd = 1.0
+limit_tokens = 100000
+[runners.opencode-cost]
+start = "acp"
+command = "opencode"
+model = "model-a"
+mode = ""
+policy = "allow"
+apply = "Follow the returned tasks."
+[missions]
+EOC
+AC3_ST="$TMP/w4a-acp-state"; mkdir -p "$AC3_ST"
+AC3_SF="$(acp_state "$AC3_ST" "$P_AC3" acp-cost)"
+AC3_EV="$(acp_events_file "$AC3_ST" "$P_AC3" acp-cost)"
+out="$(OPENCODE_STUB_SESSION_EXPORT_COST=2.5 OPENCODE_STUB_SESSION_EXPORT_INPUT=100 \
+  BOSS_CONFIG="$AC3_CONF" HERDR_AGENTS_JSON="$ACP_AGENTS" \
+  run_boss_state "$AC3_ST" dispatch acp-cost --project acp-test --runner opencode-cost)"
+check_eq "D11 dispatch status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+acp_wait_stop "$AC3_SF" 200 || true
+check_eq "D11 cost limit stop" "cost_limit" "$(jq -r '.acp.last_stop_reason' "$AC3_SF")"
+check_eq "D11 state cost from session export" "2.5" "$(jq -r '.model.cost_usd' "$AC3_SF")"
+check_contains "D11 wake names cost and limit" "cost 2.50 USD" "$(cat "$AC3_EV")"
+check_contains "D11 wake names limit" "limit 1.00 USD" "$(cat "$AC3_EV")"
+kill_acp_supervisor "$AC3_SF" 2>/dev/null || true
+
+make_change "$AP" acp-credit '- [ ] 1.1 Do it.'
+AC4_ST="$TMP/w4a-acp-credit-state"; mkdir -p "$AC4_ST"
+AC4_SF="$(acp_state "$AC4_ST" "$AP" acp-credit)"
+AC4_EV="$(acp_events_file "$AC4_ST" "$AP" acp-credit)"
+FAKE_ACP_MODE=credit acp_boss "$AC4_ST" dispatch acp-credit --project acp-test --runner opencode-acp >/dev/null
+acp_wait_stop "$AC4_SF" 150 || true
+check_eq "D12 provider credit stop" "provider_credit_exhausted" "$(jq -r '.acp.last_stop_reason' "$AC4_SF")"
+check_eq "D12 model stop recorded" "provider_credit_exhausted" "$(jq -r '.model.stop_reason' "$AC4_SF")"
+check_contains "D12 wake names credit stop" "provider_credit_exhausted" "$(cat "$AC4_EV")"
+check_contains "D12 wake no auto retrigger" "no automatic retrigger" "$(cat "$AC4_EV")"
+err="$(acp_boss_fail "$AC4_ST" retrigger acp-credit --project acp-test --note "retry" 2>&1)"
+check_contains "D12 retrigger blocked without confirmation" "provider_credit_exhausted" "$err"
+kill_acp_supervisor "$AC4_SF" 2>/dev/null || true
+
+make_change "$AP" acp-fresh '- [ ] 1.1 Do it.'
+AC5_ST="$TMP/w4a-acp-fresh-state"; mkdir -p "$AC5_ST"
+AC5_SF="$(acp_state "$AC5_ST" "$AP" acp-fresh)"
+AC5_SEQ="$TMP/w4a-acp-session-seq"; rm -f "$AC5_SEQ"
+FAKE_ACP_MODE=allow FAKE_ACP_SESSION_SEQ_FILE="$AC5_SEQ" \
+  acp_boss "$AC5_ST" dispatch acp-fresh --project acp-test --runner opencode-acp >/dev/null
+acp_wait_stop "$AC5_SF" 150 || true
+OLD_SESSION="$(jq -r '.acp.session_id' "$AC5_SF")"
+out="$(FAKE_ACP_MODE=allow FAKE_ACP_SESSION_SEQ_FILE="$AC5_SEQ" \
+  acp_boss "$AC5_ST" retrigger acp-fresh --project acp-test --fresh-session --note "round 2")"
+check_eq "D13 fresh session status" "retriggered" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "D13 fresh session flag" "true" "$(printf '%s' "$out" | jq -r '.fresh_session')"
+NEW_SESSION="$(printf '%s' "$out" | jq -r '.session_id // empty')"
+check_eq "D13 fresh session id changed" "1" \
+  "$([ -n "$NEW_SESSION" ] && [ "$NEW_SESSION" != "$OLD_SESSION" ] && printf 1 || printf 0)"
+check_eq "D13 previous session in list" "$OLD_SESSION" \
+  "$(jq -r --arg old "$OLD_SESSION" '.acp.previous_sessions[] | select(. == $old)' "$AC5_SF" 2>/dev/null | head -1)"
+check_eq "D13 state session is new" "$NEW_SESSION" "$(jq -r '.acp.session_id' "$AC5_SF")"
+check_eq "D13 same state file and apply root" "$AP" "$(jq -r '.project' "$AC5_SF")"
+check_eq "D13 state still present" "1" "$([ -f "$AC5_SF" ] && printf 1 || printf 0)"
+kill_acp_supervisor "$AC5_SF" 2>/dev/null || true
+
+# B4: settled apply with a background shell footer is waiting_background, no wake.
+B4_P="$TMP/w4a-bg-project"; make_project "$B4_P"
+B4_ST="$TMP/w4a-bg-state"; mkdir -p "$B4_ST/applies" "$B4_ST/cycles"
+B4_SF="$B4_ST/applies/$(run_lib sha1_hex "$B4_P")-bg-wait.json"
+jq -n --arg p "$B4_P" \
+  '{change:"bg-wait",project:$p,agent:"apply-bg-wait",pane_id:"p-bg",tab_id:"tab-bg",
+    workspace_id:"ws-1",transport:"herdr",kind:"opencode",runner:"native",
+    boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",parked:false,
+    last_state:"working",model:{declared:"m",status:"confirmed",billing:"free",provider:"x"}}' >"$B4_SF"
+B4_PANE="$TMP/w4a-bg-pane"; printf '1 shell still running\n' >"$B4_PANE"
+B4_EV="$B4_ST/cycles/$(run_lib sha1_hex "$B4_P")-bg-wait.events.jsonl"
+env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$B4_ST" \
+  HERDR_AGENT_STATUS=idle HERDR_LIVE_PANES="p-bg p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  HERDR_PANE_READ_FILE="$B4_PANE" BOSS_WAITER_SETTLE_GRACE_MS=0 \
+  BOSS_WAITER_BACKGROUND_POLL_S=0.1 "$BIN/deadline" 1 bash "$ROOT/runtime/bin/boss-waiter" "$B4_SF" >/dev/null 2>&1 || true
+check_eq "B4 background state recorded" "waiting_background" "$(jq -r '.last_state' "$B4_SF")"
+check_eq "B4 background event" "1" "$(acp_count "$B4_EV" waiting_background)"
+check_eq "B4 no false wake" "0" "$(acp_count "$B4_EV" wake)"
+
+# B5: review waiter does not wake while background shells run and no verdict exists.
+B5_SIDE="$B4_ST/reviews/$(run_lib sha1_hex "$B4_P")-bg-review.json"
+mkdir -p "$B4_ST/reviews"
+jq -n --arg p "$B4_P" \
+  '{role:"review",change:"bg-review",project:$p,workspace_id:"ws-1",
+    review_root:$p,agent:"review-bg",pane_id:"p-rev-bg",round:1,
+    review_file:"reviews/none.json",review_md:"reviews/none.md",
+    boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1"}' >"$B5_SIDE"
+B5_PANE="$TMP/w4a-rev-bg-pane"; printf '1 monitor still running\n' >"$B5_PANE"
+B5_EV="$B4_ST/cycles/$(run_lib sha1_hex "$B4_P")-bg-review.events.jsonl"
+env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CONFIG" BOSS_STATE_DIR="$B4_ST" \
+  HERDR_AGENT_STATUS=idle HERDR_LIVE_PANES="p-rev-bg p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  HERDR_PANE_READ_FILE="$B5_PANE" BOSS_WAITER_SETTLE_GRACE_MS=0 \
+  BOSS_WAITER_BACKGROUND_POLL_S=0.1 bash "$ROOT/runtime/bin/boss-waiter" "$B5_SIDE" >/dev/null 2>&1 &
+B5_PID=$!
+sleep 0.6
+check_eq "B5 review background no wake" "0" "$(acp_count "$B5_EV" wake)"
+printf 'idle\n' >"$B5_PANE"
+i=0; while [ "$i" -lt 40 ] && [ "$(acp_count "$B5_EV" wake)" -eq 0 ]; do sleep 0.1; i=$((i + 1)); done
+check_eq "B5 review wakes after background ends" "1" "$(acp_count "$B5_EV" wake)"
+kill "$B5_PID" 2>/dev/null || true
+
+# B6: paste placeholder is submitted with Enter and accepted; waiter/sidecar
+# setup is covered by review start arming before prompt.
+B6_PANE="$TMP/w4a-paste.pane"; B6_LOG="$TMP/w4a-paste.log"; B6_KEYS="$TMP/w4a-paste.keys"
+printf '[Pasted text #1 +6 lines]\n' >"$B6_PANE"; : >"$B6_LOG"; : >"$B6_KEYS"
+rm -f "$TMP/w4a-paste.stalls"
+HERDR_LIVE_PANES=p-send HERDR_AGENT_STATUS=idle HERDR_PROMPT_LOG="$B6_LOG" \
+  HERDR_PROMPT_STALL_COUNT=1 HERDR_PROMPT_STALL_FILE="$TMP/w4a-paste.stalls" \
+  HERDR_PANE_READ_FILE="$B6_PANE" HERDR_SEND_KEYS_LOG="$B6_KEYS" \
+  HERDR_SEND_KEYS_CLEAR_PANE=1 BOSS_AGENT_PROMPT_RETRY_S=0 \
+  run_apply_lib send_prompt p-send "long pasted prompt" >/dev/null 2>&1
+check_eq "B6 paste send rc" "0" "$?"
+check_eq "B6 one prompt" "1" "$(grep -c '^agent prompt ' "$B6_LOG" || true)"
+check_contains "B6 enter sent" "enter" "$(cat "$B6_KEYS")"
+
+# B7: a finished review tab is auto-replaced by --runner; a working one still
+# needs --replace.
+B7_P="$TMP/w4a-review-replace"; make_git_project "$B7_P"
+make_change "$B7_P" rev-b7 '- [ ] 1.1 Do it.'
+plan_commit "$B7_P" rev-b7 >/dev/null
+B7_ST="$TMP/w4a-review-state"; mkdir -p "$B7_ST/applies" "$B7_ST/reviews"
+jq -n --arg p "$B7_P" \
+  '{change:"rev-b7",project:$p,workspace_id:"ws-1",agent:"apply-rev-b7",
+    pane_id:null,tab_id:null,waiter_pid:null,merge_state:"none",merged:false,
+    merge_test:"not_run"}' >"$B7_ST/applies/$(run_lib sha1_hex "$B7_P")-rev-b7.json"
+B7_AGENTS="$(jq -nc --arg p "$B7_P" \
+  '[{name:"review-review-claude--rev-b7",pane_id:"p-old",tab_id:"tab-old",workspace_id:"ws-1",cwd:$p,agent_session:{value:"ses-old"}}]')"
+B7_CLOSE="$TMP/w4a-review-close.log"; : >"$B7_CLOSE"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$B7_AGENTS" HERDR_AGENT_STATUS=idle \
+  HERDR_LIVE_PANES=p-old HERDR_TAB_CLOSE_LOG="$B7_CLOSE" \
+  HERDR_TAB_CREATE_LOG="$TMP/w4a-b7-tab.log" HERDR_PROMPT_LOG="$TMP/w4a-b7-prompt.log" \
+  HERDR_AGENT_SESSION_ID=ses-new HERDR_AGENT_START_LOG="$TMP/w4a-b7-start.log" \
+  run_boss_state "$B7_ST" review start rev-b7 --project "$B7_P" --runner review-claude --json 2>"$TMP/w4a-b7.err")"
+check_eq "B7 finished review auto-replaced" "started" "$(printf '%s' "$out" | jq -r '.status // empty')"
+check_contains "B7 old tab closed" "tab-old" "$(cat "$B7_CLOSE")"
+err="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$B7_AGENTS" HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=p-old run_boss_fail_state "$B7_ST" review start rev-b7 --project "$B7_P" --runner review-claude --json 2>&1)"
+check_contains "B7 working review conflict without replace" "review_runner_conflict" "$err"
+out="$(BOSS_CONFIG="$TCONF" HERDR_AGENTS_JSON="$B7_AGENTS" HERDR_AGENT_STATUS=working \
+  HERDR_LIVE_PANES=p-old HERDR_TAB_CLOSE_LOG="$B7_CLOSE" \
+  HERDR_TAB_CREATE_LOG="$TMP/w4a-b7-tab2.log" HERDR_PROMPT_LOG="$TMP/w4a-b7-prompt.log" \
+  HERDR_AGENT_SESSION_ID=ses-new2 HERDR_AGENT_START_LOG="$TMP/w4a-b7-start.log" \
+  run_boss_state "$B7_ST" review start rev-b7 --project "$B7_P" --runner review-claude --replace --json 2>/dev/null)"
+check_eq "B7 working review replaced with --replace" "started" "$(printf '%s' "$out" | jq -r '.status // empty')"
+
+# E14: project profile table applies before [roles], explicit profile overrides.
+E14_P="$TMP/w4a-profile-project"; make_project "$E14_P"
+E14_CONF="$TMP/w4a-profile.toml"
+cat >"$E14_CONF" <<EOC
+default = "r-default"
+[roles]
+apply = "r-role"
+[runners.r-default]
+kind = "opencode"
+[runners.r-role]
+kind = "opencode"
+[runners.r-prof]
+kind = "opencode"
+[runners.r-prof2]
+kind = "opencode"
+[agents.apply.a1]
+runner = "r-prof"
+[agents.apply.a2]
+runner = "r-prof2"
+[profiles.p1]
+apply = "a1"
+[profiles.p2]
+apply = "a2"
+[projects.p]
+path = "$E14_P"
+profile = "p1"
+EOC
+out="$(BOSS_CONFIG="$E14_CONF" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$TMP/w4a-profile-state" status --project "$E14_P" --json 2>/dev/null)"
+check_eq "E14 project profile selected" "p1" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "E14 project profile beats roles" "r-prof" "$(printf '%s' "$out" | jq -r '.roles.apply')"
+out="$(BOSS_CONFIG="$E14_CONF" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$TMP/w4a-profile-state" status --project "$E14_P" --profile p2 --json 2>/dev/null)"
+check_eq "E14 explicit profile overrides project profile" "p2" "$(printf '%s' "$out" | jq -r '.profile')"
+check_eq "E14 explicit profile runner" "r-prof2" "$(printf '%s' "$out" | jq -r '.roles.apply')"
+E14_LEGACY="$TMP/w4a-profile-legacy.toml"
+cat >"$E14_LEGACY" <<EOC
+default = "r-default"
+[roles]
+apply = "r-role"
+[runners.r-default]
+kind = "opencode"
+[runners.r-role]
+kind = "opencode"
+[projects]
+p = "$E14_P"
+EOC
+out="$(BOSS_CONFIG="$E14_LEGACY" HERDR_AGENTS_JSON='[]' \
+  run_boss_state "$TMP/w4a-profile-state" status --project "$E14_P" --json 2>/dev/null)"
+check_eq "E14 legacy string project still roles" "r-role" "$(printf '%s' "$out" | jq -r '.roles.apply')"
+
+# E15: journal and lessons are boss-owned and do not block plan/base gates.
+E15_P="$TMP/w4a-journal-project"; make_git_project "$E15_P"
+make_change "$E15_P" jg-change '- [ ] 1.1 Do it.'
+plan_commit "$E15_P" jg-change >/dev/null
+run_boss journal --project "$E15_P" --change jg-change "journal gate entry" >/dev/null
+check_eq "E15 journal written dirty" "1" \
+  "$([ -n "$(git -C "$E15_P" status --porcelain -- openspec/journal.md)" ] && printf 1 || printf 0)"
+check_eq "E15 plan gate ignores journal" "" "$(run_apply_lib git_dirty_paths "$E15_P" plan)"
+check_eq "E15 base gate ignores journal" "" "$(run_apply_lib git_dirty_paths "$E15_P" base)"
+check_contains "E15 all gate still sees journal" "openspec/journal.md" "$(run_apply_lib git_dirty_paths "$E15_P" all)"
+printf 'other\n' >"$E15_P/openspec/extra.md"
+check_contains "E15 plan gate still sees other openspec" "openspec/extra.md" \
+  "$(run_apply_lib git_dirty_paths "$E15_P" plan)"
+rm -f "$E15_P/openspec/extra.md"
 
 # --------------------------------------------------------------- result ---
 

@@ -95,8 +95,17 @@ At the start of a RUN session, before the first dispatch:
 ```bash
 boss inbox                         # recover a wake lost earlier
 boss wait --all                    # scoped to this project/workspace; --all-projects for all
+boss recover                       # after a reboot: heal stale workspaces, restart waiters, report dead ACP applies and retrigger notes
 boss doctor --project <name|path>  # read-only preflight; --fix only safe repairs
 ```
+
+`boss recover` compares each apply/sidecar boot id with the current boot,
+heals stale workspace ids, restarts native waiters, marks dead ACP supervisors
+and prints the explicit `boss retrigger <change> --note "..."` next step when
+the worktree has uncommitted work; it never retriggers or deletes work itself.
+The first read-only boss command in a workspace also safely heals a nameless
+Explorer pane; `boss doctor` reports stale workspace ids (`workspace_ids`) and
+boot mismatches (`boot_recovery`).
 
 Then check the mission charter with `boss mission status <slug> --project <p>`.
 If it reports `charter_open`, do not dispatch: resolve the charter first, and
@@ -114,9 +123,21 @@ is explicit `--runner`, change/mission `runner:` bullet, the profile agent,
 `[roles]`, then `default`; selecting a profile never modifies `[roles]`.
 `boss status --json` reports the active `profile` and the resolved agent for
 each role, including in the aggregate object when no apply is recorded. An
-unknown profile or malformed config fails before any claim, journal/state
-write or early return; retrigger and resume keep the recorded apply runner and
-refuse a profile that resolves apply elsewhere with `profile_runner_conflict`.
+A project can carry its own default profile in table form (a legacy string
+project path still works):
+
+```toml
+[projects.whoop4all]
+path = "~/work/whoop4all"
+profile = "w4a"
+```
+
+Resolution order is explicit `--runner`, change/mission `runner:` bullet,
+explicit `--profile` or `BOSS_PROFILE`, the project default profile, profile
+agent, `[roles]`, then `default`; the project profile beats `[roles]` and an
+unknown or malformed profile fails before any claim, journal/state write or
+early return. Retrigger and resume keep the recorded apply runner and refuse a
+profile that resolves apply elsewhere with `profile_runner_conflict`.
 
 An optional `agent` field selects the native OpenCode or Claude agent profile
 passed as `--agent`. An OpenCode review must use the `boss-review` profile (any
@@ -362,6 +383,7 @@ not depend on it, and hand the decision to the operator at the end.
 | `provider_not_allowed` | The project does not allow the model's provider; a provider change is a charter decision |
 | `invalid_runner_model` | The runner selects a model twice or names an invalid effort; fix `boss.toml` |
 | wake `mismatch` / `cost_limit` | Review the kept worktree; retrigger only after an explicit decision, never with another model and never by raising the limit without authorization |
+| `provider_credit_exhausted` | Provider credits are exhausted; no automatic retrigger. Decide with the operator and pass `boss retrigger <change> --confirm-provider-credit` only after explicit approval |
 
 After a `wake mismatch` or `model_unverifiable`, the native waiter may be muted
 (`model.mismatch_reported: true`, reported as `muted` in `boss status` and
@@ -480,9 +502,12 @@ sends no prompt and closes the tab.
 4. **Fix or finish.**
    - Problems: update proposal/specs/design/tasks in the target project with
      the OpenSpec instructions and validate, then
-     `boss retrigger <change> --project <p> --note "<what to fix>"`. A fix that
-     changes the design goes through one explicit clarification round first;
-     a pure review fix does not.
+     `boss retrigger <change> --project <p> --note "<what to fix>"`. For a long
+     ACP follow-up round, add `--fresh-session` to start a new ACP session in
+     the same worktree (preserving the old session id under
+     `.acp.previous_sessions` and keeping cost accounting). A fix that changes
+     the design goes through one explicit clarification round first; a pure
+     review fix does not.
    - Only marked human tasks left: `boss park <change> --project <p> --note
      "<what the human must do>"`, then journal the handoff and continue with
      the changes that do not depend on it. Do not retrigger, do not use
@@ -586,16 +611,27 @@ removes, reports each closed tab, and leaves unrelated base tabs untouched.
 
 Apply agents run the project tests through `boss test <change> --project <p>`
 instead of `./tests/run.sh` or another raw test command; the apply prompt says
-the same. Run tests synchronously and do not leave background test processes
-behind; stop any test process before ending the turn. The Explorer uses
-`boss test <change> --project <p>` for its own
-suite runs so it shares the lock with apply agents, `boss review` and `boss
-finish`. One host-wide `flock` suite lock guards boss-managed test runs
-(`boss finish` takes it before the merge and holds it through the base test,
-and a wait past `BOSS_SUITE_LOCK_TIMEOUT_S` returns `suite_busy` without
-merging or marking a test failed). On a fast server the operator can switch
-the lock off with `[tests] suite_lock = false` or `BOSS_SUITE_LOCK=off` (the
-environment wins; `on`/`1` forces it on).
+the same. Other heavy work (builds, filtered tests) runs through
+`boss run-locked -- <command>`, which shares the same host-wide lock queue.
+Run tests synchronously and do not leave background test processes behind;
+stop any test process before ending the turn. The Explorer uses
+`boss test <change> --project <p>` for its own suite runs so it shares the lock
+with apply agents, `boss review` and `boss finish`. One host-wide `flock` suite
+lock (or up to `[tests] max_heavy_runners` slots, default 1) guards boss-managed
+heavy runs; waiters queue in FIFO order with their position, a same
+project+change+SHA+command run is awaited and its result adopted instead of
+running twice, and a wait past `BOSS_SUITE_LOCK_TIMEOUT_S` returns `suite_busy`
+without merging or marking a test failed. `boss test --json` keeps stdout pure
+JSON; lock notices and streamed command output go to stderr. A configured
+command or relative script that does not exist reports `test_command_missing`,
+never a red timeout. On a fast server the operator can switch the lock off
+with `[tests] suite_lock = false` or `BOSS_SUITE_LOCK=off` (the environment
+wins; `on`/`1` forces it on).
+
+`openspec/journal.md` and `openspec/lessons.md` are boss-owned: a dirty journal
+or lessons file does not block plan/worktree-dispatch/finish dirty gates, while
+every other `openspec/` edit still blocks. `boss plan commit` remains the
+commit path for them.
 
 ### Caller identity and wake targets
 
@@ -728,7 +764,11 @@ apply in the same workspace with `executer_busy`.
    that is still `working` thus stays silent – if it stays that way longer than
    `BOSS_WAITER_STALL_MS` (default 45 min), the waiter sends you a "still
    working" notice, no action required.
-4. **Being woken** – the waiter reports completion to you as a prompt, e.g.
+4. **Being woken** – before reporting a settled apply, the waiter checks the
+   visible pane footer for running background shells or monitors; while
+   `1 shell still running` / `1 monitor still running` is present the apply is
+   reported as `waiting_background` in state and no completion wake is sent.
+   The waiter reports completion to you as a prompt, e.g.
    `Apply add-auth in ~/work/shop: done. Last agent output: … Next step:
    boss status add-auth`; the agent's last output is already attached, you do
    not have to reconstruct it from logs and diffs. If the prompt arrives while
@@ -888,8 +928,17 @@ vendor - the `review` role (profile agent, then `[roles.review]`, then
 Each round arms a one-shot wake: call `boss review start <change>` once per
 round and wait for its wake instead of calling it again while the reviewer is
 `working` (a repeated start while `working` returns `status: "reused"` without
-sending the prompt again). The start reports `wake: "armed"` when its waiter is
-running, or `wake: "none"` with a warning when no waiter could be armed. When
+sending the prompt again). A finished review tab for the same identifier is
+replaced automatically when a new `--runner` starts a round; a still-working
+reviewer is only replaced with `boss review start <change> --replace`. The
+review waiter wakes only when the current round's verdict file exists or the
+reviewer settles with no background shell/monitor still running, so a reviewer
+waiting on `boss test` under the suite lock does not produce a premature
+`Verdict: missing` wake. Apply/review prompts that land in Claude's
+`[Pasted text #N ...]` placeholder are submitted with Enter and verified before
+a delivery failure is reported; the round's waiter is armed before the prompt
+is sent. The start reports `wake: "armed"` when its waiter is running, or
+`wake: "none"` with a warning when no waiter could be armed. When
 the review wake arrives, read the verdict and the review file
 `reviews/<sha>-independent.md` (or the tagged report) before deciding on a fix
 or a finish. `boss plan start` still arms no waiter.

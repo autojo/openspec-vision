@@ -132,7 +132,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.11.0"
+BOSS_VERSION="1.12.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -264,22 +264,81 @@ dispatch_lock() {
 }
 
 # --- Shared suite lock ---------------------------------------------------
-# One host-wide lock file guards every boss-managed test run. It is held with
-# flock so the kernel releases it on exit, crash or reboot; the holder writes
-# JSON metadata (pid, boot id, project, change, command, started_at) into the
-# same file while the lock is held. The mkdir state lock above is not used for
-# suites because its fixed stale age would break a long-running suite.
+# One host-wide lock (or up to [tests] max_heavy_runners slot locks) guards
+# every boss-managed heavy command. Locks are held with flock so the kernel
+# releases them on exit, crash or reboot; the holder writes JSON metadata
+# (pid, boot id, project, change, sha, command, started_at, result_file) into
+# the slot file while the lock is held. Waiters enqueue in a FIFO ticket queue;
+# a request for the same project+change+sha+command as a running holder waits
+# for and adopts that holder's result instead of running twice.
 BOSS_SUITE_LOCK_HELD=0
 BOSS_SUITE_LOCK_FD_OPEN=0
+BOSS_SUITE_LOCK_SLOT_FILE=""
+BOSS_SUITE_LOCK_COALESCED=0
+BOSS_SUITE_LOCK_ADOPTED_JSON=""
+BOSS_SUITE_LOCK_ADOPTED_RESULT=""
+BOSS_SUITE_LOCK_ADOPTED_EXIT=""
+BOSS_SUITE_LOCK_ADOPTED_LOG=""
+BOSS_SUITE_LOCK_ADOPTED_TAIL=""
+BOSS_SUITE_LOCK_RESULT_FILE=""
+BOSS_SUITE_LOCK_SHA=""
+BOSS_SUITE_LOCK_PROJECT=""
+BOSS_SUITE_LOCK_CHANGE=""
+BOSS_SUITE_LOCK_COMMAND=""
+BOSS_SUITE_LOCK_STARTED_AT=""
 
-# suite_lock_path -- path of the shared suite lock file.
+# suite_lock_path -- path of the first shared suite lock slot.
 suite_lock_path() {
   printf '%s/suite.lock\n' "$BOSS_LOCKS_DIR"
 }
 
-# suite_lock_boot_id -- kernel boot id when available, so a stale metadata
-# record from an earlier boot is distinguishable; 'unknown' otherwise.
-suite_lock_boot_id() {
+# suite_lock_slot_path <index> -- path of one heavy-run slot file. Slot 1 is
+# the historical suite.lock path; extra slots are suite.lock.2 ... .
+suite_lock_slot_path() {
+  local n="${1:-1}"
+  if [ "$n" = "1" ] || [ -z "$n" ]; then
+    printf '%s/suite.lock\n' "$BOSS_LOCKS_DIR"
+  else
+    printf '%s/suite.lock.%s\n' "$BOSS_LOCKS_DIR" "$n"
+  fi
+}
+
+# suite_lock_slots -- configured number of concurrent heavy-run slots: env
+# BOSS_MAX_HEAVY_RUNNERS, then [tests] max_heavy_runners, default 1.
+suite_lock_slots() {
+  local env_val="${BOSS_MAX_HEAVY_RUNNERS:-}" val=""
+  if [ -n "$env_val" ]; then
+    val="$env_val"
+  elif [ -f "$BOSS_CONFIG" ] && command -v python3 >/dev/null 2>&1; then
+    val="$(python3 - "$BOSS_CONFIG" 2>/dev/null <<'PY'
+import sys
+try:
+    import tomllib
+except ModuleNotFoundError:
+    sys.exit(0)
+try:
+    with open(sys.argv[1], "rb") as f:
+        cfg = tomllib.load(f)
+except Exception:
+    sys.exit(0)
+tests = cfg.get("tests")
+value = tests.get("max_heavy_runners") if isinstance(tests, dict) else None
+if isinstance(value, int) and not isinstance(value, bool):
+    print(value)
+PY
+)"
+  fi
+  case "$val" in
+    "") val=1 ;;
+    *[!0-9]*|0*) die_json "invalid_max_heavy_runners" "max_heavy_runners must be a positive integer, got '$val'" ;;
+  esac
+  [ "$val" -ge 1 ] 2>/dev/null || die_json "invalid_max_heavy_runners" "max_heavy_runners must be a positive integer, got '$val'"
+  printf '%s' "$val"
+}
+
+# host_boot_id -- kernel boot id when available, so stale apply/suite metadata
+# from an earlier boot is distinguishable; 'unknown' otherwise.
+host_boot_id() {
   local id=""
   if [ -r /proc/sys/kernel/random/boot_id ]; then
     id="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
@@ -288,6 +347,11 @@ suite_lock_boot_id() {
     id="$(sysctl -n kern.boottime 2>/dev/null | tr -d ' ' || true)"
   fi
   printf '%s' "${id:-unknown}"
+}
+
+# suite_lock_boot_id -- boot id stored in suite-lock holder metadata.
+suite_lock_boot_id() {
+  host_boot_id
 }
 
 # suite_lock_enabled -- 0 when the shared suite lock is enabled. The default is
@@ -345,72 +409,327 @@ suite_lock_holder_desc() {
   printf '%s' "${out:-unknown holder}"
 }
 
-# suite_lock_report_wait <holder-json> -- visible notice while this process
-# waits for another suite to release the lock.
-suite_lock_report_wait() {
-  local holder="$1" desc
-  desc="$(suite_lock_holder_desc "$holder")"
-  if [ -n "${BOSS_LOG_FILE:-}" ]; then
-    log "suite lock: waiting for suite lock held by $desc"
+# suite_lock_slot_held <slot-file> -- 0 when the slot lock is currently held.
+suite_lock_slot_held() {
+  local lock="$1"
+  [ -f "$lock" ] || return 1
+  command -v flock >/dev/null 2>&1 || return 1
+  if flock -n "$lock" -c : >/dev/null 2>&1; then
+    return 1
   fi
-  printf 'waiting for suite lock held by %s\n' "$desc" >&2
+  return 0
 }
 
-# suite_lock_state_json -- compact {enabled, holder} describing the lock for
-# status and doctor. When the lock is not held, holder is null even if stale
-# metadata from a crash remains in the file.
+# suite_lock_first_holder_json -- compact metadata of the first held slot, or
+# empty when no slot is held.
+suite_lock_first_holder_json() {
+  local slots n path holder
+  slots="$(suite_lock_slots 2>/dev/null || printf 1)"
+  n=1
+  while [ "$n" -le "$slots" ]; do
+    path="$(suite_lock_slot_path "$n")"
+    if suite_lock_slot_held "$path"; then
+      holder="$(suite_lock_holder_json "$path")"
+      if [ -n "$holder" ]; then
+        printf '%s' "$holder"
+        return 0
+      fi
+    fi
+    n=$((n + 1))
+  done
+  return 0
+}
+
+# suite_lock_report_wait <holder-json> [<position> <total>] -- visible notice
+# while this process waits for another heavy run to release a slot. Always on
+# stderr so `boss test --json` keeps stdout pure JSON.
+suite_lock_report_wait() {
+  local holder="$1" position="${2:-}" total="${3:-}" desc suffix=""
+  desc="$(suite_lock_holder_desc "$holder")"
+  if [ -n "$position" ] && [ -n "$total" ]; then
+    suffix=" (queue position $position of $total)"
+  fi
+  if [ -n "${BOSS_LOG_FILE:-}" ]; then
+    log "suite lock: waiting for suite lock held by $desc$suffix"
+  fi
+  printf 'waiting for suite lock held by %s%s\n' "$desc" "$suffix" >&2
+}
+
+# suite_lock_state_json -- compact {enabled, holder, holders} describing the
+# lock for status and doctor. When no slot is held, holder is null even if
+# stale metadata from a crash remains in the files.
 suite_lock_state_json() {
   if ! suite_lock_enabled; then
-    jq -nc '{enabled: false, holder: null}'
+    jq -nc '{enabled: false, holder: null, holders: []}'
     return 0
   fi
-  local lock holder="" held=0
-  lock="$(suite_lock_path)"
-  if [ -f "$lock" ] && command -v flock >/dev/null 2>&1; then
-    # A free probe briefly takes the lock; when the lock is already held it
-    # fails immediately and we report the current holder metadata.
-    if ! flock -n "$lock" -c : >/dev/null 2>&1; then
-      held=1
+  local slots n path holder holders="[]"
+  slots="$(suite_lock_slots 2>/dev/null || printf 1)"
+  n=1
+  while [ "$n" -le "$slots" ]; do
+    path="$(suite_lock_slot_path "$n")"
+    if suite_lock_slot_held "$path"; then
+      holder="$(suite_lock_holder_json "$path")"
+      if [ -n "$holder" ]; then
+        holders="$(printf '%s' "$holders" | jq -c --argjson h "$holder" '. + [$h]')"
+      fi
     fi
-  fi
-  if [ "$held" -eq 1 ]; then
-    holder="$(suite_lock_holder_json "$lock")"
-  fi
-  if [ -n "$holder" ]; then
-    printf '%s' "$holder" | jq -c '{enabled: true, holder: .}'
+    n=$((n + 1))
+  done
+  if [ "$holders" != "[]" ]; then
+    printf '%s' "$holders" | jq -c --argjson enabled true '{
+      enabled: $enabled, holder: .[0], holders: .
+    }'
   else
-    jq -nc '{enabled: true, holder: null}'
+    jq -nc '{enabled: true, holder: null, holders: []}'
   fi
 }
 
 # suite_lock_state_desc <state-json> -- short text: off, on (holder: none), or
-# on (holder: ...).
+# on (holder: ...), or on (holders: ...).
 suite_lock_state_desc() {
-  local state="$1" enabled holder
+  local state="$1" enabled count holder desc out=""
   enabled="$(printf '%s' "$state" | jq -r '.enabled // false' 2>/dev/null || printf false)"
   if [ "$enabled" != "true" ]; then
     printf 'off'
     return 0
   fi
-  holder="$(printf '%s' "$state" | jq -c '.holder // empty' 2>/dev/null || true)"
-  if [ -n "$holder" ]; then
-    printf 'on (holder: %s)' "$(suite_lock_holder_desc "$holder")"
+  count="$(printf '%s' "$state" | jq -r '(.holders // []) | length' 2>/dev/null || printf 0)"
+  if [ "$count" -eq 0 ]; then
+    holder="$(printf '%s' "$state" | jq -c '.holder // empty' 2>/dev/null || true)"
+    if [ -n "$holder" ]; then
+      printf 'on (holder: %s)' "$(suite_lock_holder_desc "$holder")"
+    else
+      printf 'on (holder: none)'
+    fi
+    return 0
+  fi
+  while IFS= read -r holder; do
+    [ -n "$holder" ] || continue
+    desc="$(suite_lock_holder_desc "$holder")"
+    out="${out:+$out; }$desc"
+  done < <(printf '%s' "$state" | jq -c '.holders[]? // empty' 2>/dev/null)
+  [ -n "$out" ] || out="none"
+  if [ "$count" -eq 1 ]; then
+    printf 'on (holder: %s)' "$out"
   else
-    printf 'on (holder: none)'
+    printf 'on (holders: %s)' "$out"
   fi
 }
 
-# suite_lock_acquire <project> <change> <command> [<timeout-seconds>] -- take
-# the shared suite lock. A disabled lock returns 0 without opening the file. A
-# missing flock while enabled fails with suite_lock_unavailable; a wait past
-# BOSS_SUITE_LOCK_TIMEOUT_S (default 3600) fails with suite_busy. On success
-# the holder metadata is written into the lock file and an EXIT trap releases
-# the lock. The fd is closed in test child processes by the callers.
+# --- suite queue helpers -------------------------------------------------
+suite_queue_file() {
+  printf '%s/suite.queue\n' "$BOSS_LOCKS_DIR"
+}
+
+suite_queue_read() {
+  local qf
+  qf="$(suite_queue_file)"
+  if [ -s "$qf" ] && jq -e 'type == "array"' "$qf" >/dev/null 2>&1; then
+    jq -c '.' "$qf" 2>/dev/null || printf '[]'
+  else
+    printf '[]'
+  fi
+}
+
+suite_queue_write() {
+  local qf tmp
+  qf="$(suite_queue_file)"
+  tmp="$(mktemp "$qf.XXXXXX" 2>/dev/null)" || { printf '%s\n' "$1" >"$qf"; return 0; }
+  if printf '%s\n' "$1" >"$tmp" && mv "$tmp" "$qf"; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  return 1
+}
+
+suite_queue_prune_json() {
+  local qjson="$1" current_boot="$2" kept="[]" e pid boot
+  while IFS= read -r e; do
+    [ -n "$e" ] || continue
+    pid="$(printf '%s' "$e" | jq -r '.pid // empty' 2>/dev/null || true)"
+    boot="$(printf '%s' "$e" | jq -r '.boot_id // empty' 2>/dev/null || true)"
+    [ -n "$pid" ] || continue
+    kill -0 "$pid" 2>/dev/null || continue
+    if [ -n "$boot" ] && [ "$boot" != "unknown" ] && [ "$current_boot" != "unknown" ] \
+       && [ "$boot" != "$current_boot" ]; then
+      continue
+    fi
+    kept="$(printf '%s' "$kept" | jq -c --argjson e "$e" '. + [$e]')"
+  done < <(printf '%s' "$qjson" | jq -c '.[]?' 2>/dev/null)
+  printf '%s' "$kept"
+}
+
+# suite_queue_lock / suite_queue_unlock -- guard queue read-modify-write.
+suite_queue_lock() {
+  exec 8<>"$(suite_queue_file).lock" || return 1
+  flock 8
+}
+
+suite_queue_unlock() {
+  flock -u 8 2>/dev/null || true
+  exec 8>&- || true
+}
+
+suite_queue_enqueue() {
+  local entry="$1" current_boot="$2" q
+  if ! suite_queue_lock; then printf '1 1\n'; return 0; fi
+  q="$(suite_queue_read)"
+  q="$(suite_queue_prune_json "$q" "$current_boot")"
+  q="$(printf '%s' "$q" | jq -c --argjson e "$entry" '. + [$e]')"
+  suite_queue_write "$q"
+  local total pos
+  total="$(printf '%s' "$q" | jq 'length' 2>/dev/null || printf 1)"
+  pos="$(printf '%s' "$q" | jq -r --arg t "$(printf '%s' "$entry" | jq -r '.ticket')" \
+    '(. as $a | [range(0; length) as $i | select($a[$i].ticket == $t) | $i + 1] | .[0] // 1)' 2>/dev/null || printf 1)"
+  suite_queue_unlock
+  printf '%s %s\n' "$pos" "$total"
+}
+
+suite_queue_position() {
+  local ticket="$1" current_boot="$2" q pos total
+  if ! suite_queue_lock; then printf '0 0\n'; return 0; fi
+  q="$(suite_queue_read)"
+  q="$(suite_queue_prune_json "$q" "$current_boot")"
+  suite_queue_write "$q"
+  total="$(printf '%s' "$q" | jq 'length' 2>/dev/null || printf 0)"
+  pos="$(printf '%s' "$q" | jq -r --arg t "$ticket" \
+    '(. as $a | [range(0; length) as $i | select($a[$i].ticket == $t) | $i + 1] | .[0] // 0)' 2>/dev/null || printf 0)"
+  suite_queue_unlock
+  printf '%s %s\n' "$pos" "$total"
+}
+
+suite_queue_remove() {
+  local ticket="$1" current_boot="$2" q
+  if ! suite_queue_lock; then return 0; fi
+  q="$(suite_queue_read)"
+  q="$(suite_queue_prune_json "$q" "$current_boot")"
+  q="$(printf '%s' "$q" | jq -c --arg t "$ticket" 'map(select(.ticket != $t))')"
+  suite_queue_write "$q"
+  suite_queue_unlock
+}
+
+# suite_lock_find_match <project> <change> <sha> <command> -- print JSON
+# {slot_path, holder} of a running holder with the same key, or empty. Only
+# requests with a non-empty change and sha coalesce.
+suite_lock_find_match() {
+  local project="$1" change="$2" sha="$3" command="$4" slots n path holder
+  [ -n "$change" ] && [ -n "$sha" ] || return 0
+  slots="$(suite_lock_slots 2>/dev/null || printf 1)"
+  n=1
+  while [ "$n" -le "$slots" ]; do
+    path="$(suite_lock_slot_path "$n")"
+    if suite_lock_slot_held "$path"; then
+      holder="$(suite_lock_holder_json "$path")"
+      if [ -n "$holder" ] && printf '%s' "$holder" | jq -e \
+          --arg p "$project" --arg c "$change" --arg s "$sha" --arg x "$command" \
+          '.project == $p and .change == $c and (.sha // "") == $s and .command == $x' \
+          >/dev/null 2>&1; then
+        jq -nc --arg sp "$path" --argjson h "$holder" '{slot_path: $sp, holder: $h}'
+        return 0
+      fi
+    fi
+    n=$((n + 1))
+  done
+  return 0
+}
+
+suite_lock_adopt_result_file() {
+  local file="$1" holder="$2" data result exit_code log tail
+  [ -f "$file" ] || return 1
+  if ! jq -e '.finished_at != null and (.result // "") != ""' "$file" >/dev/null 2>&1; then
+    return 1
+  fi
+  data="$(cat "$file" 2>/dev/null || true)"
+  [ -n "$data" ] || return 1
+  result="$(printf '%s' "$data" | jq -r '.result // "fail"')"
+  exit_code="$(printf '%s' "$data" | jq -r '.exit_code // 1')"
+  log="$(printf '%s' "$data" | jq -r '.log // empty')"
+  tail="$(printf '%s' "$data" | jq -r '.tail // empty')"
+  BOSS_SUITE_LOCK_COALESCED=1
+  BOSS_SUITE_LOCK_ADOPTED_JSON="$data"
+  BOSS_SUITE_LOCK_ADOPTED_RESULT="$result"
+  BOSS_SUITE_LOCK_ADOPTED_EXIT="$exit_code"
+  BOSS_SUITE_LOCK_ADOPTED_LOG="$log"
+  BOSS_SUITE_LOCK_ADOPTED_TAIL="$tail"
+  BOSS_SUITE_LOCK_RESULT_FILE="$file"
+  return 0
+}
+
+# suite_lock_wait_coalesced <match-json> <deadline-ms> -- wait for the matching
+# holder's result file; adopt it when present. Returns 0 adopted, 1 holder
+# gone without a result, 2 timeout.
+suite_lock_wait_coalesced() {
+  local match="$1" deadline="$2" holder slot_path pid result_file now
+  holder="$(printf '%s' "$match" | jq -c '.holder')"
+  slot_path="$(printf '%s' "$match" | jq -r '.slot_path // empty')"
+  pid="$(printf '%s' "$holder" | jq -r '.pid // empty')"
+  result_file="$(printf '%s' "$holder" | jq -r '.result_file // empty')"
+  [ -n "$result_file" ] || return 1
+  while :; do
+    if suite_lock_adopt_result_file "$result_file" "$holder"; then
+      return 0
+    fi
+    if ! suite_lock_slot_held "$slot_path"; then
+      if suite_lock_adopt_result_file "$result_file" "$holder"; then
+        return 0
+      fi
+      return 1
+    fi
+    now="$(now_ms)"
+    [ "$now" -lt "$deadline" ] || return 2
+    sleep 0.2 2>/dev/null || sleep 1
+  done
+}
+
+# suite_lock_record_result <result> <exit_code> [<log>] [<tail>] -- atomically
+# publish this holder's outcome so a coalesced waiter can adopt it.
+suite_lock_record_result() {
+  local result="$1" exit_code="$2" log="${3:-}" tail="${4:-}" file tmp
+  file="${BOSS_SUITE_LOCK_RESULT_FILE:-}"
+  [ -n "$file" ] || return 0
+  mkdir -p "$(dirname "$file")" 2>/dev/null || return 0
+  tmp="$(mktemp "$file.XXXXXX" 2>/dev/null)" || return 0
+  if jq -n --argjson pid "$$" --arg boot "$(host_boot_id)" \
+      --arg project "${BOSS_SUITE_LOCK_PROJECT:-}" \
+      --arg change "${BOSS_SUITE_LOCK_CHANGE:-}" \
+      --arg sha "${BOSS_SUITE_LOCK_SHA:-}" \
+      --arg command "${BOSS_SUITE_LOCK_COMMAND:-}" \
+      --arg started "${BOSS_SUITE_LOCK_STARTED_AT:-}" \
+      --arg finished "$(now_iso)" --arg result "$result" \
+      --argjson exit_code "${exit_code:-1}" --arg log "$log" --arg tail "$tail" \
+      '{holder_pid: $pid, pid: $pid, boot_id: $boot,
+        project: $project, change: $change, sha: $sha, command: $command,
+        result: $result, exit_code: $exit_code, log: $log, tail: $tail,
+        started_at: $started, finished_at: $finished}' >"$tmp" 2>/dev/null \
+     && mv "$tmp" "$file"; then
+    return 0
+  fi
+  rm -f "$tmp" 2>/dev/null || true
+  return 0
+}
+
+# suite_lock_acquire <project> <change> <command> [<timeout-seconds>] [<sha>]
+# [<allow-coalesce:1|0>] -- take one shared heavy-run slot in FIFO queue order.
+# A disabled lock returns 0 without opening a file. A same
+# project+change+sha+command running holder is awaited and its result adopted
+# (BOSS_SUITE_LOCK_COALESCED=1) unless allow-coalesce is 0. On success the
+# holder metadata is written into the slot file and an EXIT trap releases the
+# lock. The fd is closed in test child processes by the callers.
 suite_lock_acquire() {
   local project="${1:-}" change="${2:-}" command="${3:-}"
   local timeout="${4:-${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}}"
-  local lock boot started holder json rc
+  local sha="${5:-}" allow_coalesce="${6:-1}" slots lock_meta boot started holder json rc now
   BOSS_SUITE_LOCK_HELD=0
+  BOSS_SUITE_LOCK_FD_OPEN=0
+  BOSS_SUITE_LOCK_SLOT_FILE=""
+  BOSS_SUITE_LOCK_COALESCED=0
+  BOSS_SUITE_LOCK_ADOPTED_JSON=""
+  BOSS_SUITE_LOCK_ADOPTED_RESULT=""
+  BOSS_SUITE_LOCK_ADOPTED_EXIT=""
+  BOSS_SUITE_LOCK_ADOPTED_LOG=""
+  BOSS_SUITE_LOCK_ADOPTED_TAIL=""
+  BOSS_SUITE_LOCK_RESULT_FILE=""
   if ! suite_lock_enabled; then
     return 0
   fi
@@ -420,62 +739,132 @@ suite_lock_acquire() {
   case "$timeout" in
     ''|*[!0-9]*) die_json "invalid_suite_lock_timeout" "BOSS_SUITE_LOCK_TIMEOUT_S must be a non-negative integer number of seconds, got '$timeout'" ;;
   esac
-  lock="$(suite_lock_path)"
+  slots="$(suite_lock_slots)"
   mkdir -p "$BOSS_LOCKS_DIR" 2>/dev/null \
     || die_json "suite_lock_unavailable" "cannot create suite lock directory $BOSS_LOCKS_DIR"
-  # Open read-write without truncating: opening with '>' would wipe the live
-  # holder metadata before this process has acquired the lock.
-  exec 9<>"$lock" \
-    || die_json "suite_lock_unavailable" "cannot open suite lock file $lock"
-  BOSS_SUITE_LOCK_FD_OPEN=1
-  flock -n 9
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    if [ "$timeout" -eq 0 ] 2>/dev/null; then
-      rc=1
-    else
-      holder="$(suite_lock_holder_json "$lock")"
-      suite_lock_report_wait "$holder"
-      flock -w "$timeout" 9
-      rc=$?
+  if [ -z "$sha" ] && [ -n "$project" ] && [ -d "$project" ]; then
+    sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  BOSS_SUITE_LOCK_PROJECT="$project"
+  BOSS_SUITE_LOCK_CHANGE="$change"
+  BOSS_SUITE_LOCK_COMMAND="$command"
+  BOSS_SUITE_LOCK_SHA="$sha"
+  BOSS_SUITE_LOCK_STARTED_AT="$(now_iso)"
+  local key result_dir result_file ticket current_boot deadline entry pos total
+  current_boot="$(host_boot_id)"
+  key="$(sha1_hex "$project|$change|$sha|$command")"
+  result_dir="$BOSS_STATE_DIR/test-results"
+  mkdir -p "$result_dir" 2>/dev/null || true
+  result_file="${BOSS_TESTS_RESULTS_DIR:-$result_dir}/$key.json"
+  BOSS_SUITE_LOCK_RESULT_FILE="$result_file"
+  deadline=$(( $(now_ms) + timeout * 1000 ))
+  ticket="$$-$(now_ms)-${RANDOM:-0}"
+  entry="$(jq -nc --arg ticket "$ticket" --argjson pid "$$" --arg boot "$current_boot" \
+    --arg project "$project" --arg change "$change" --arg sha "$sha" --arg command "$command" \
+    --arg requested "$BOSS_SUITE_LOCK_STARTED_AT" \
+    '{ticket: $ticket, pid: $pid, boot_id: $boot, project: $project,
+      change: $change, sha: $sha, command: $command, requested_at: $requested}')"
+  read -r pos total < <(suite_queue_enqueue "$entry" "$current_boot")
+  pos="${pos:-1}"; total="${total:-1}"
+  local last_desc="" last_pos="" match adopt_rc slot_path meta slot
+  while :; do
+    match=""
+    if [ "$allow_coalesce" = "1" ]; then
+      match="$(suite_lock_find_match "$project" "$change" "$sha" "$command")"
     fi
-  fi
-  if [ "$rc" -ne 0 ]; then
-    exec 9>&-
-    BOSS_SUITE_LOCK_FD_OPEN=0
-    holder="$(suite_lock_holder_json "$lock")"
-    die_json "suite_busy" "suite lock wait timed out after ${timeout}s (held by $(suite_lock_holder_desc "$holder"))" \
-      "$(jq -nc --argjson h "${holder:-null}" '{holder: $h}')"
-  fi
-  BOSS_SUITE_LOCK_HELD=1
-  boot="$(suite_lock_boot_id)"
-  started="$(now_iso)"
-  json="$(jq -nc --argjson pid "$$" --arg boot "$boot" --arg project "$project" \
-    --arg change "$change" --arg command "$command" --arg started "$started" \
-    '{pid: $pid, boot_id: $boot, project: $project,
-      change: (if $change == "" then null else $change end),
-      command: $command, started_at: $started}')"
-  : >"$lock"
-  printf '%s\n' "$json" >&9
-  trap 'suite_lock_release' EXIT
-  return 0
+    if [ -n "$match" ]; then
+      suite_queue_remove "$ticket" "$current_boot"
+      adopt_rc=0
+      suite_lock_wait_coalesced "$match" "$deadline" || adopt_rc=$?
+      if [ "$adopt_rc" -eq 0 ]; then
+        log "suite lock: adopted running result for $change ($sha)"
+        return 0
+      fi
+      if [ "$adopt_rc" -eq 2 ]; then
+        holder="$(printf '%s' "$match" | jq -c '.holder')"
+        die_json "suite_busy" "suite lock wait timed out after ${timeout}s (held by $(suite_lock_holder_desc "$holder"))" \
+          "$(jq -nc --argjson h "${holder:-null}" '{holder: $h}')"
+      fi
+      # Holder vanished without a result: re-enqueue and try normally.
+      read -r pos total < <(suite_queue_enqueue "$entry" "$current_boot")
+      pos="${pos:-1}"; total="${total:-1}"
+    fi
+    read -r pos total < <(suite_queue_position "$ticket" "$current_boot")
+    if [ "${pos:-0}" -eq 0 ]; then
+      # Ticket disappeared; re-enqueue once.
+      read -r pos total < <(suite_queue_enqueue "$entry" "$current_boot")
+      pos="${pos:-1}"; total="${total:-1}"
+    fi
+    if [ "$pos" -eq 1 ]; then
+      # Head of the FIFO queue: try the available slots.
+      slot=1
+      while [ "$slot" -le "$slots" ]; do
+        slot_path="$(suite_lock_slot_path "$slot")"
+        exec 9<>"$slot_path" || { slot=$((slot + 1)); continue; }
+        if flock -n 9; then
+          BOSS_SUITE_LOCK_FD_OPEN=1
+          BOSS_SUITE_LOCK_SLOT_FILE="$slot_path"
+          BOSS_SUITE_LOCK_HELD=1
+          break
+        fi
+        exec 9>&- || true
+        slot=$((slot + 1))
+      done
+      if [ "$BOSS_SUITE_LOCK_HELD" -eq 1 ]; then
+        boot="$(suite_lock_boot_id)"
+        meta="$(jq -nc --argjson pid "$$" --arg boot "$boot" --arg project "$project" \
+          --arg change "$change" --arg command "$command" --arg sha "$sha" \
+          --arg started "$BOSS_SUITE_LOCK_STARTED_AT" --arg result_file "$result_file" \
+          --argjson slot "$slot" \
+          '{pid: $pid, boot_id: $boot, project: $project,
+            change: (if $change == "" then null else $change end),
+            sha: (if $sha == "" then null else $sha end),
+            command: $command, started_at: $started,
+            result_file: $result_file, slot: $slot}')"
+        : >"$BOSS_SUITE_LOCK_SLOT_FILE"
+        printf '%s\n' "$meta" >&9
+        suite_queue_remove "$ticket" "$current_boot"
+        trap 'suite_lock_release' EXIT
+        return 0
+      fi
+    fi
+    now="$(now_ms)"
+    if [ "$timeout" -eq 0 ] 2>/dev/null || [ "$now" -ge "$deadline" ]; then
+      suite_queue_remove "$ticket" "$current_boot"
+      holder="$(suite_lock_first_holder_json)"
+      die_json "suite_busy" "suite lock wait timed out after ${timeout}s (held by $(suite_lock_holder_desc "$holder"))" \
+        "$(jq -nc --argjson h "${holder:-null}" '{holder: $h}')"
+    fi
+    holder="$(suite_lock_first_holder_json)"
+    local desc
+    desc="$(suite_lock_holder_desc "$holder")"
+    if [ "$desc" != "$last_desc" ] || [ "${pos}/${total}" != "$last_pos" ]; then
+      suite_lock_report_wait "$holder" "$pos" "$total"
+      last_desc="$desc"
+      last_pos="${pos}/${total}"
+    fi
+    sleep 0.5 2>/dev/null || sleep 1
+  done
 }
 
 # suite_lock_release -- clear the holder metadata and close the lock fd. Safe
-# to call when no lock is held or from the EXIT trap after an explicit release.
+# to call when no lock is held, when coalesced, or from the EXIT trap after an
+# explicit release.
 suite_lock_release() {
   local lock
   if [ "${BOSS_SUITE_LOCK_FD_OPEN:-0}" != "1" ]; then
     BOSS_SUITE_LOCK_HELD=0
+    BOSS_SUITE_LOCK_SLOT_FILE=""
     return 0
   fi
-  lock="$(suite_lock_path)"
+  lock="${BOSS_SUITE_LOCK_SLOT_FILE:-$(suite_lock_path)}"
   if [ -f "$lock" ]; then
     : >"$lock" 2>/dev/null || true
   fi
-  exec 9>&-
+  exec 9>&- || true
   BOSS_SUITE_LOCK_FD_OPEN=0
   BOSS_SUITE_LOCK_HELD=0
+  BOSS_SUITE_LOCK_SLOT_FILE=""
   return 0
 }
 
@@ -992,6 +1381,137 @@ herdr_workspace_for_path() {
     fi
   fi
   printf '%s\n' "$ws"
+}
+
+# herdr_workspace_exists <workspace-id> -- 0 when the workspace exists in a
+# readable Herdr workspace list, 1 when the list confirms it is gone, 2 when
+# Herdr is unavailable and existence is unknown.
+herdr_workspace_exists() {
+  local ws="${1:-}" out rc=0
+  [ -n "$ws" ] && [ "$ws" != "null" ] || return 1
+  out="$(herdr workspace list 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$out" ] \
+     || ! printf '%s' "$out" | jq -e '((.result.workspaces // .workspaces) | type) == "array"' >/dev/null 2>&1; then
+    return 2
+  fi
+  printf '%s' "$out" | jq -e --arg w "$ws" \
+    '((.result.workspaces // .workspaces) | map(.workspace_id) | index($w) != null)' >/dev/null 2>&1
+}
+
+# state_workspace_heal_json <state-file> [<fix:0|1>] -- inspect the apply's
+# workspace_id/worktree_workspace against Herdr. A confirmed-missing id is
+# stale; the fallback is the other live id of the state, then a workspace
+# hosting the worktree or project path. With fix=1 the state is healed. An
+# unavailable Herdr (rc 2) is never treated as stale.
+state_workspace_heal_json() {
+  local f="$1" fix="${2:-0}" ws wws root project has_wt stale=false new="" rc=0 out
+  [ -f "$f" ] || { printf '%s\n' '{"stale":false,"healed":false}'; return 0; }
+  ws="$(jq -r '.workspace_id // empty' "$f" 2>/dev/null || true)"
+  wws="$(jq -r '.worktree_workspace // empty' "$f" 2>/dev/null || true)"
+  root="$(jq -r '.worktree // .project // empty' "$f" 2>/dev/null || true)"
+  project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+  has_wt="$(jq -r 'if (.worktree // "") != "" then "true" else "false" end' "$f" 2>/dev/null || printf false)"
+  [ "$ws" = "null" ] && ws=""
+  [ "$wws" = "null" ] && wws=""
+  local old_ws="$ws" old_wws="$wws"
+  if [ -n "$ws" ]; then
+    herdr_workspace_exists "$ws"; rc=$?
+    [ "$rc" -eq 1 ] && { stale=true; ws=""; }
+  fi
+  if [ -n "$wws" ]; then
+    herdr_workspace_exists "$wws"; rc=$?
+    [ "$rc" -eq 1 ] && { stale=true; wws=""; }
+  fi
+  if [ "$stale" = true ]; then
+    # Prefer an already-live id from the state, then resolve from the path.
+    if [ -n "$ws" ]; then new="$ws"; fi
+    if [ -z "$new" ] && [ -n "$wws" ]; then new="$wws"; fi
+    if [ -z "$new" ] && [ -n "$root" ]; then
+      new="$(herdr_workspace_for_path "$root" 2>/dev/null || true)"
+    fi
+    if [ -z "$new" ] && [ -n "$project" ] && [ "$project" != "$root" ]; then
+      new="$(herdr_workspace_for_path "$project" 2>/dev/null || true)"
+    fi
+  else
+    new="$ws"
+    [ -n "$new" ] || new="$wws"
+  fi
+  local healed=false out_ws="$old_ws" out_wws="$old_wws"
+  if [ "$stale" = true ] && [ -n "$new" ]; then
+    out_ws="$new"
+    [ "$has_wt" = true ] && out_wws="$new"
+    if [ "$fix" = "1" ]; then
+      acp_update_state "$f" \
+        'if $has_wt then .workspace_id = $ws | .worktree_workspace = $ws
+         else .workspace_id = $ws end
+         | .workspace_healed_at = (now | strftime("%Y-%m-%dT%H:%M:%S%z"))
+         | .workspace_healed_from = $old' \
+        --arg ws "$new" --arg old "$old_ws" --argjson has_wt "$has_wt"
+      healed=true
+    fi
+  fi
+  out="$(jq -nc --argjson stale "$stale" --argjson healed "$healed" \
+    --arg old_ws "$old_ws" --arg old_wws "$old_wws" \
+    --arg ws "$out_ws" --arg wws "$out_wws" \
+    '{stale: $stale, healed: $healed,
+      old_workspace_id: (if $old_ws == "" then null else $old_ws end),
+      old_worktree_workspace: (if $old_wws == "" then null else $old_wws end),
+      workspace_id: (if $ws == "" then null else $ws end),
+      worktree_workspace: (if $wws == "" then null else $wws end)}')"
+  printf '%s\n' "$out"
+}
+
+# sidecar_workspace_heal_json <sidecar-file> [<fix:0|1>] [<candidate-ws>] --
+# inspect and optionally heal a review/plan sidecar whose recorded workspace
+# no longer exists in Herdr. Prints {stale, healed, workspace_id}.
+sidecar_workspace_heal_json() {
+  local f="$1" fix="${2:-0}" candidate="${3:-}" ws root new="" rc=0 stale=false healed=false
+  [ -f "$f" ] || { printf '%s\n' '{"stale":false,"healed":false}'; return 0; }
+  ws="$(jq -r '.workspace_id // empty' "$f" 2>/dev/null || true)"
+  [ "$ws" = "null" ] && ws=""
+  root="$(jq -r '.review_root // .worktree // .root // .project // empty' "$f" 2>/dev/null || true)"
+  if [ -n "$ws" ]; then
+    herdr_workspace_exists "$ws"; rc=$?
+    [ "$rc" -eq 1 ] && stale=true
+  fi
+  if [ "$stale" = true ]; then
+    if [ -n "$candidate" ] && herdr_workspace_exists "$candidate"; then
+      new="$candidate"
+    elif [ -n "$root" ]; then
+      new="$(herdr_workspace_for_path "$root" 2>/dev/null || true)"
+    fi
+    if [ -n "$new" ] && [ "$fix" = "1" ]; then
+      acp_update_state "$f" '.workspace_id = $ws' --arg ws "$new"
+      healed=true
+    fi
+  else
+    new="$ws"
+  fi
+  jq -nc --argjson stale "$stale" --argjson healed "$healed" \
+    --arg old "$ws" --arg new "$new" \
+    '{stale: $stale, healed: $healed,
+      old_workspace_id: (if $old == "" then null else $old end),
+      workspace_id: (if $new == "" then null else $new end)}'
+}
+
+# pane_background_running <pane-or-agent> -- 0 when the visible pane footer
+# reports a still-running background shell or monitor (native Claude keeps
+# these while Herdr may already report idle/done).
+pane_background_running() {
+  local pane="$1" visible
+  visible="$(run_with_deadline 2 herdr pane read "$pane" --source visible --lines 30 2>/dev/null || true)"
+  printf '%s' "$visible" | grep -Eq '[1-9][0-9]* (shell|shells|monitor|monitors) still running'
+}
+
+# pane_has_paste_placeholder <pane-or-agent> -- 0 when the visible input area
+# shows a collapsed paste placeholder such as '[Pasted text #1 +6 lines]'.
+pane_has_paste_placeholder() {
+  local target="$1" pane visible
+  pane="$(run_with_deadline 2 herdr agent get "$target" 2>/dev/null \
+    | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+  [ -n "$pane" ] || pane="$target"
+  visible="$(run_with_deadline 2 herdr pane read "$pane" --source visible --lines 40 2>/dev/null || true)"
+  printf '%s' "$visible" | grep -Eq '\[Pasted text #[0-9]+( \+[0-9]+ lines)?\]|\[Pasted text #[0-9]+'
 }
 
 # herdr_close_apply_tabs <worktree> <change> <workspace> <base-workspace>
@@ -2787,7 +3307,7 @@ journal_append() {
 # test runs through 'boss test' under the shared suite lock.
 apply_test_prompt_block() {
   local project="$1" change="$2"
-  printf "Run the project tests through 'boss test %s --project %s' instead of ./tests/run.sh or another raw test command; boss holds a shared suite lock around test runs. The lock is on by default; a fast server can switch it off with [tests] suite_lock = false or BOSS_SUITE_LOCK=off. Run tests synchronously and do not leave background test processes behind; stop any test process before ending the turn." "$change" "$project"
+  printf "Run the project tests through 'boss test %s --project %s' instead of ./tests/run.sh or another raw test command; boss holds a shared suite lock around test runs. Run any other heavy work (builds, filtered tests) through 'boss run-locked -- <command>' so the whole host is serialized under the same lock; never start a raw suite or build outside these commands. The lock is on by default; a fast server can switch it off with [tests] suite_lock = false or BOSS_SUITE_LOCK=off. Run tests synchronously and do not leave background test processes behind; stop any test process before ending the turn." "$change" "$project"
 }
 
 # compose_apply_prompt <apply-cmd> <note> <lessons> <external> <commit> <yield>
@@ -3092,11 +3612,12 @@ model_config_validate() {
 # model_project_key <config-json> <project-path> -- the [model_providers] key
 # for a project: its registry name when one matches, otherwise the basename.
 model_project_key() {
-  local cfg="$1" project="$2" key
+  local cfg="$1" project="$2" key path
   key="$(printf '%s' "$cfg" | jq -r --arg p "$project" --arg b "$(basename "$project")" '
     (.projects // {}) | to_entries[]
-    | select((.value | type) == "string")
-    | select(.value == $p or .value == $b)
+    | (.value | if type == "string" then . elif type == "object" then (.path // "") else "" end) as $path
+    | select($path != "")
+    | select($path == $p or $path == $b or ($path | split("/") | last) == $b)
     | .key' 2>/dev/null | head -n 1)"
   [ -n "$key" ] || key="$(basename "$project")"
   printf '%s' "$key"
@@ -4242,18 +4763,94 @@ test_log_file() {
   mktemp "${TMPDIR:-/tmp}/boss-$name-$label-XXXXXXXX" 2>/dev/null
 }
 
-# test_command_available <root> <command> -- whether the command's program can
-# be resolved. A detected convention command is a path ('./tests/run.sh'), so it
-# is checked against <root> where test_gate_run executes it; everything else is
-# a program name checked against PATH. A command that cannot be found is not a
-# red test and must be reported as not_run.
-test_command_available() {
-  local root="$1" prog="${2%% *}"
+# test_command_token_available <root> <token> -- whether one program or script
+# token can be resolved, relative scripts against <root>.
+test_command_token_available() {
+  local root="$1" prog="$2"
   case "$prog" in
-    ""|/*) [ -n "$prog" ] && [ -x "$prog" ] ;;
-    ./*|../*) [ -x "$root/$prog" ] ;;
+    ""|*=*) return 0 ;;
+    /*) [ -x "$prog" ] ;;
+    */*) [ -x "$root/$prog" ] ;;
     *) command -v "$prog" >/dev/null 2>&1 ;;
   esac
+}
+
+# test_command_available <root> <command> -- whether the command's program (and
+# a script operand behind common wrappers such as nice, taskset, timeout, env
+# or bash) can be resolved. Relative script paths are checked against <root>,
+# where test_gate_run executes them; plain programs are checked against PATH.
+# A missing command must be reported as test_command_missing, never as a red
+# timeout/fail.
+test_command_available() {
+  local root="$1" cmd="$2" tok i n=0
+  local -a toks=()
+  [ -n "$cmd" ] || return 1
+  # Word splitting is sufficient for the runtime's own configured commands.
+  # shellcheck disable=SC2086
+  set -- $cmd
+  while [ $# -gt 0 ]; do toks+=("$1"); shift; done
+  while [ "$n" -lt "${#toks[@]}" ]; do
+    tok="${toks[$n]}"
+    n=$((n + 1))
+    case "$tok" in
+      ""|*=*) continue ;;
+      nice)
+        command -v nice >/dev/null 2>&1 || return 1
+        if [ "$n" -lt "${#toks[@]}" ] && [ "${toks[$n]}" = "-n" ]; then n=$((n + 2)); fi
+        continue
+        ;;
+      taskset)
+        command -v taskset >/dev/null 2>&1 || return 1
+        if [ "$n" -lt "${#toks[@]}" ]; then
+          case "${toks[$n]}" in -c|--cpu-list) n=$((n + 2)) ;; -*) n=$((n + 1)) ;; esac
+        fi
+        continue
+        ;;
+      timeout)
+        command -v timeout >/dev/null 2>&1 || return 1
+        while [ "$n" -lt "${#toks[@]}" ]; do
+          case "${toks[$n]}" in
+            -k|-s|--kill-after|--signal) n=$((n + 2)) ;;
+            -*) n=$((n + 1)) ;;
+            *) break ;;
+          esac
+        done
+        # Skip the duration argument, then resolve the wrapped command.
+        [ "$n" -lt "${#toks[@]}" ] && n=$((n + 1))
+        continue
+        ;;
+      env)
+        command -v env >/dev/null 2>&1 || return 1
+        while [ "$n" -lt "${#toks[@]}" ]; do
+          case "${toks[$n]}" in
+            -*|*=*) n=$((n + 1)) ;;
+            *) break ;;
+          esac
+        done
+        continue
+        ;;
+      bash|sh|zsh)
+        command -v "$tok" >/dev/null 2>&1 || return 1
+        while [ "$n" -lt "${#toks[@]}" ]; do
+          case "${toks[$n]}" in
+            -c)
+              # A shell string cannot be resolved reliably; the shell itself
+              # exists, which is the best preflight answer available.
+              return 0
+              ;;
+            -*) n=$((n + 1)) ;;
+            *) break ;;
+          esac
+        done
+        continue
+        ;;
+      *)
+        test_command_token_available "$root" "$tok"
+        return $?
+        ;;
+    esac
+  done
+  return 1
 }
 
 # test_gate_run <root> <command> <timeout-seconds> <log-file> -- run the

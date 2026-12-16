@@ -147,6 +147,51 @@ def stall_interval() -> float:
     return value if value > 0 else 0.0
 
 
+def cost_poll_interval() -> float:
+    """Minimum seconds between OpenCode session-cost queries during a turn."""
+    value = env_seconds("BOSS_ACP_COST_POLL_S", 30)
+    return value if value > 0 else 1.0
+
+
+def provider_credit_error_text(text: str) -> bool:
+    lowered = str(text or "").lower()
+    patterns = (
+        "credit_balance_exhausted",
+        "credit balance",
+        "insufficient credits",
+        "insufficient_quota",
+        "exceeded your current quota",
+        "billing hard limit",
+        "billing_hard_limit",
+        "out of credits",
+    )
+    return any(pattern in lowered for pattern in patterns)
+
+
+def provider_credit_error(exc: "AcpError") -> bool:
+    parts = [str(getattr(exc, "code", "") or ""), str(getattr(exc, "message", "") or "")]
+    data = getattr(exc, "data", None)
+    if data:
+        try:
+            parts.append(json.dumps(data, default=str))
+        except Exception:
+            parts.append(str(data))
+    return provider_credit_error_text(" ".join(parts))
+
+
+def opencode_token_total(tokens) -> int | None:
+    if not isinstance(tokens, dict):
+        return None
+    total = 0
+    found = False
+    for key in ("input", "output", "reasoning"):
+        value = tokens.get(key)
+        if isinstance(value, (int, float)):
+            total += int(value)
+            found = True
+    return total if found else None
+
+
 def pid_alive(pid) -> bool:
     try:
         os.kill(int(pid), 0)
@@ -623,6 +668,22 @@ class Supervisor:
             self.cost_total = None
         if not isinstance(self.tokens_total, (int, float)):
             self.tokens_total = None
+        self.cost_offset = self.model_state.get("cost_offset")
+        if not isinstance(self.cost_offset, (int, float)):
+            self.cost_offset = 0.0
+        self.tokens_offset = self.model_state.get("tokens_offset")
+        if not isinstance(self.tokens_offset, (int, float)):
+            self.tokens_offset = 0
+        raw_command = str(self.acp.get("command") or "").strip()
+        try:
+            self.opencode_command = bool(
+                raw_command and os.path.basename(shlex.split(raw_command)[0]) == "opencode"
+            )
+        except ValueError:
+            self.opencode_command = False
+        self.provider_usage_fetched = False
+        self.last_provider_cost_poll = 0.0
+        self.provider_cost_warned = False
         self.turn_usage = None
         self.force_cost_limit = False
         self.limit_stopped = False
@@ -1317,6 +1378,10 @@ class Supervisor:
             self.turn_usage = usage
             self.acp_set(usage=usage)
             self.transcript_append({"type": "usage", "usage": usage})
+            if self.opencode_command and self.session_id:
+                task = asyncio.create_task(self.refresh_provider_usage_and_enforce())
+                self.wake_tasks.add(task)
+                task.add_done_callback(self.wake_tasks.discard)
             # Usage is reported separately; keep last_update for the last
             # message or tool activity.
             summary = None
@@ -1728,6 +1793,8 @@ class Supervisor:
     # ------------------------------------------------------ model and cost ---
     def usage_totals(self) -> tuple:
         """Committed totals plus the current turn's latest usage snapshot."""
+        if getattr(self, "provider_usage_fetched", False):
+            return self.cost_total, self.tokens_total
         cost = self.cost_total
         tokens = self.tokens_total
         if self.turn_usage is not None:
@@ -1737,6 +1804,100 @@ class Supervisor:
             if snapshot_tokens is not None:
                 tokens = (tokens or 0) + snapshot_tokens
         return cost, tokens
+
+    def usage_suffix(self) -> str:
+        cost, tokens = self.usage_totals()
+        parts = []
+        if cost is not None:
+            if isinstance(self.limit_usd, (int, float)):
+                parts.append(f"cost {cost:.2f} USD of {self.limit_usd:.2f} USD")
+            else:
+                parts.append(f"cost {cost:.2f} USD")
+        if tokens is not None:
+            if isinstance(self.limit_tokens, (int, float)):
+                parts.append(f"{tokens} tokens of {self.limit_tokens} tokens")
+            elif cost is not None or self.billing == "metered":
+                parts.append(f"{tokens} tokens")
+        return f" (usage: {', '.join(parts)})" if parts else ""
+
+    async def refresh_opencode_usage(self, force: bool = False) -> bool:
+        """Read the authoritative OpenCode session cost/tokens for this apply."""
+        if not self.opencode_command or not self.session_id:
+            return False
+        now = time.monotonic()
+        if (
+            not force
+            and self.last_provider_cost_poll > 0
+            and (now - self.last_provider_cost_poll) < cost_poll_interval()
+        ):
+            return False
+        self.last_provider_cost_poll = now
+        try:
+            argv = shlex.split(str(self.acp.get("command") or "opencode"))
+        except ValueError:
+            return False
+        if not argv:
+            return False
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                "session",
+                "export",
+                self.session_id,
+                cwd=self.root or None,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                return False
+        except Exception as exc:
+            if not self.provider_cost_warned:
+                self.provider_cost_warned = True
+                log(f"acp: cannot query opencode session cost: {exc!r}")
+            return False
+        if proc.returncode != 0 or not out:
+            return False
+        try:
+            payload = json.loads(out.decode("utf-8", errors="replace"))
+        except Exception:
+            return False
+        info = payload.get("info") if isinstance(payload, dict) else None
+        if not isinstance(info, dict):
+            return False
+        fields = {}
+        cost = info.get("cost")
+        if isinstance(cost, (int, float)):
+            self.cost_total = float(self.cost_offset) + float(cost)
+            fields["cost_usd"] = self.cost_total
+        token_total = opencode_token_total(info.get("tokens"))
+        if token_total is not None:
+            self.tokens_total = int(self.tokens_offset) + token_total
+            fields["tokens"] = self.tokens_total
+        if not fields:
+            return False
+        fields["usage_at"] = now_iso()
+        self.provider_usage_fetched = True
+        self.model_update(**fields)
+        return True
+
+    async def refresh_provider_usage_and_enforce(self) -> None:
+        try:
+            await self.refresh_opencode_usage()
+            await self.maybe_enforce_limit()
+        except Exception as exc:
+            log(f"acp: provider usage refresh failed: {exc!r}")
 
     def limit_exceeded(self) -> bool:
         cost, tokens = self.usage_totals()
@@ -1756,7 +1917,7 @@ class Supervisor:
         return ", ".join(parts)
 
     def record_usage(self, usage) -> None:
-        if usage:
+        if usage and not getattr(self, "provider_usage_fetched", False):
             cost, tokens = usage_fields(usage)
             if cost is not None:
                 self.cost_total = (self.cost_total or 0.0) + cost
@@ -1964,6 +2125,10 @@ class Supervisor:
             )
             return "model_mismatch"
 
+        # OpenCode reports tokens over ACP but not cost; refresh the session
+        # cost from the session store before checking an already-reached limit.
+        if self.opencode_command and self.session_id:
+            await self.refresh_opencode_usage()
         # A limit that was already reached (a resumed apply) is a hard stop:
         # no further prompt is sent. The first stop wakes once.
         if self.limit_exceeded():
@@ -2028,6 +2193,10 @@ class Supervisor:
                 log(f"acp: turn lost its transport: {exc.message}")
             elif exc.code == "cancelled":
                 stop_reason = "cancelled"
+            elif provider_credit_error(exc):
+                stop_reason = "provider_credit_exhausted"
+                self.acp_set(error=None, last_provider_error=exc.message)
+                log(f"acp: provider credit exhausted: {exc.message}")
             else:
                 stop_reason = "failed"
                 self.acp_set(error=exc.message)
@@ -2037,10 +2206,17 @@ class Supervisor:
 
         if usage is None:
             usage = self.turn_usage
-        self.record_usage(usage)
+        if self.opencode_command and self.session_id:
+            await self.refresh_opencode_usage(force=True)
+        if getattr(self, "provider_usage_fetched", False):
+            self.record_usage(None)
+        else:
+            self.record_usage(usage)
         await self.maybe_enforce_limit()
         if self.force_cost_limit:
             stop_reason = "cost_limit"
+        if stop_reason == "provider_credit_exhausted":
+            self.model_update(stop_reason="provider_credit_exhausted", stop_at=now_iso())
         self.event(
             "acp_stop",
             {
@@ -2061,7 +2237,13 @@ class Supervisor:
         # or PTY children behind. Reap them now, excluding the ACP child itself
         # so a healthy session can continue; if something survives, record it
         # and stop/restart the child on the next prompt.
-        if stop_reason in ("failed", "cancelled", "turn_timeout", "transport_lost"):
+        if stop_reason in (
+            "failed",
+            "provider_credit_exhausted",
+            "cancelled",
+            "turn_timeout",
+            "transport_lost",
+        ):
             child_pid = None
             if self.proc is not None and self.proc.returncode is None:
                 child_pid = self.proc.pid
@@ -2104,6 +2286,16 @@ class Supervisor:
                 "turn_timeout (ACP turn did not answer within "
                 f"BOSS_ACP_TURN_TIMEOUT_S={int(timeout or 0)}s)"
             )
+        elif stop_reason == "provider_credit_exhausted":
+            detail = summarize_text(str(
+                self.acp.get("last_provider_error")
+                or self.acp.get("error")
+                or "provider reports exhausted credits"
+            ))
+            message = (
+                f"provider_credit_exhausted ({detail}); no automatic retrigger "
+                "without an operator decision"
+            )
         elif stop_reason == "transport_lost":
             message = ""
         else:
@@ -2116,8 +2308,8 @@ class Supervisor:
             )
         else:
             wake_text = (
-                f"Apply {self.change} in {self.project}: {message}. "
-                f"Next step: boss status {self.change}"
+                f"Apply {self.change} in {self.project}: {message}"
+                f"{self.usage_suffix()}. Next step: boss status {self.change}"
             )
         await self.wake("settled", last_state, wake_text)
         if self.exit_when_idle:
@@ -2687,15 +2879,29 @@ class Supervisor:
             detail = exc.message
             if self.stderr_tail:
                 detail = f"{detail} (stderr: {' | '.join(self.stderr_tail[-3:])[:800]})"
-            self.acp_set(error=detail, error_code=exc.code)
-            self.set_phase("failed", "failed")
-            if self.acp.get("ready"):
-                await self.wake(
-                    "settled",
-                    "failed",
-                    f"Apply {self.change} in {self.project}: failed ({detail}). "
-                    f"Next step: boss status {self.change}",
-                )
+            if provider_credit_error(exc):
+                self.model_update(stop_reason="provider_credit_exhausted", stop_at=now_iso())
+                self.acp_set(error=detail, error_code=exc.code,
+                             last_stop_reason="provider_credit_exhausted")
+                self.set_phase("failed", "provider_credit_exhausted")
+                if self.acp.get("ready"):
+                    await self.wake(
+                        "settled",
+                        "provider_credit_exhausted",
+                        f"Apply {self.change} in {self.project}: provider_credit_exhausted "
+                        f"({detail}); no automatic retrigger without an operator decision. "
+                        f"Next step: boss status {self.change}",
+                    )
+            else:
+                self.acp_set(error=detail, error_code=exc.code)
+                self.set_phase("failed", "failed")
+                if self.acp.get("ready"):
+                    await self.wake(
+                        "settled",
+                        "failed",
+                        f"Apply {self.change} in {self.project}: failed ({detail}). "
+                        f"Next step: boss status {self.change}",
+                    )
         except Exception as exc:  # last resort: never die silently
             log(f"acp: supervisor crashed: {exc!r}")
             self.acp_set(error=f"supervisor crashed: {exc}")

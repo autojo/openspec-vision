@@ -74,7 +74,11 @@ is_project_registered() {
   local project="$1" cfg name path
   cfg="$(config_json)" || exit 1
   while IFS= read -r name; do
-    path="$(printf '%s' "$cfg" | jq -r --arg n "$name" '.projects[$n] // empty')"
+    path="$(printf '%s' "$cfg" | jq -r --arg n "$name" '
+      (.projects[$n] // empty)
+      | if type == "string" then .
+        elif type == "object" then (.path // "")
+        else "" end')"
     [ -n "$path" ] || continue
     [ "$(canonical_path "$path")" = "$project" ] && return 0
   done < <(printf '%s' "$cfg" | jq -r '(.projects // {}) | keys[]')
@@ -90,7 +94,11 @@ _config_test_entry() {
   cfg="$(config_json)" || exit 1
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    path="$(printf '%s' "$cfg" | jq -r --arg n "$name" '.projects[$n] // empty')"
+    path="$(printf '%s' "$cfg" | jq -r --arg n "$name" '
+      (.projects[$n] // empty)
+      | if type == "string" then .
+        elif type == "object" then (.path // "")
+        else "" end')"
     [ -n "$path" ] || continue
     if [ "$(canonical_path "$path")" = "$project" ]; then
       entry="$(printf '%s' "$cfg" | jq -c --arg n "$name" '.tests[$n] // empty')"
@@ -245,10 +253,10 @@ changed_files_of() {
 # same-named agent in another project is never reused. The calling pane is
 # never reused.
 find_review_agent() {
-  local change="$1" root="$2" ws="$3" tag="${4:-}" name agents
+  local change="$1" root="$2" ws="$3" tag="${4:-}" name agents found
   name="$(review_agent_name "$change" "$tag")"
   agents="$(herdr_json agent list)" || exit 1
-  printf '%s' "$agents" | jq -c \
+  found="$(printf '%s' "$agents" | jq -c \
     --arg n "$name" --arg p "$root" --arg ps "$root/" --arg w "$ws" \
     --arg self "${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}" '
     [.agents[] | select(.name == $n)
@@ -257,14 +265,51 @@ find_review_agent() {
       | .pane_id as $pid
       | select(($pid // "") != $self)
       | {pane_id, tab_id, workspace_id,
-         session_id: (.agent_session.value // .agent_session.id // null)}] | .[0] // empty'
+         session_id: (.agent_session.value // .agent_session.id // null)}] | .[0] // empty')"
+  if { [ -z "$found" ] || [ "$found" = "null" ]; } && [ -n "$ws" ]; then
+    # Herdr may have recreated the tab in a new workspace after a restart;
+    # the checkout (cwd) and agent name still identify the same review.
+    found="$(printf '%s' "$agents" | jq -c \
+      --arg n "$name" --arg p "$root" --arg ps "$root/" \
+      --arg self "${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}" '
+      [.agents[] | select(.name == $n)
+        | select(((.cwd // "") == $p) or (((.cwd // "") | startswith($ps))))
+        | .pane_id as $pid
+        | select(($pid // "") != $self)
+        | {pane_id, tab_id, workspace_id,
+           session_id: (.agent_session.value // .agent_session.id // null)}] | .[0] // empty')"
+  fi
+  printf '%s\n' "$found"
+}
+
+# review_retire_existing <sidecar> <existing-json> -- close a replaced review
+# tab, its waiter and its sidecar. Never closes the verified caller tab.
+review_retire_existing() {
+  local sidecar="$1" existing="$2" tab pane waiter caller_pane caller_tab
+  tab="$(printf '%s' "$existing" | jq -r '.tab_id // empty')"
+  pane="$(printf '%s' "$existing" | jq -r '.pane_id // empty')"
+  caller_pane="${BOSS_CALLER_PANE:-${HERDR_PANE_ID:-}}"
+  if [ -n "$caller_pane" ] && [ "$pane" = "$caller_pane" ]; then
+    return 1
+  fi
+  if [ -n "$tab" ] && [ "$tab" != "null" ]; then
+    caller_tab="$(herdr_caller_tab_id "$caller_pane" 2>/dev/null || true)"
+    [ -n "$caller_tab" ] && [ "$tab" = "$caller_tab" ] && return 1
+    herdr tab close "$tab" >/dev/null 2>&1 || true
+  fi
+  if [ -f "$sidecar" ]; then
+    waiter="$(jq -r '.waiter_pid // empty' "$sidecar" 2>/dev/null || true)"
+    [ -n "$waiter" ] && kill_waiter "$waiter" >/dev/null 2>&1 || true
+    sidecar_remove_after_session_cleanup "$sidecar" >/dev/null 2>&1 || true
+  fi
+  return 0
 }
 
 # review_start_usage -- the 'boss review start' usage line.
 review_start_usage() {
   cat >&2 <<'EOF'
 usage:
-  boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--json]
+  boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--replace] [--json]
 EOF
 }
 
@@ -360,13 +405,14 @@ ensure_review_waiter() {
 # sidecar, wakes and report files so several reviewers can review one change
 # side by side.
 cmd_review_start() {
-  local change="" project_name="" runner_name="" profile_explicit="" json_only=0 arg
+  local change="" project_name="" runner_name="" profile_explicit="" json_only=0 replace=0 arg
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --runner) runner_name="${1:-}"; shift ;;
       --profile) profile_explicit="${1:-}"; shift ;;
+      --replace) replace=1 ;;
       --json) json_only=1 ;;
       -h|--help) review_start_usage; exit 2 ;;
       --*) usage_error "unknown option: $arg" ;;
@@ -390,7 +436,9 @@ cmd_review_start() {
   local dispatcher_boss="" dispatcher_pane="" dispatcher_workspace="" dispatcher_cwd=""
   local dispatcher_cross="false" dispatcher_cross_project="false"
   if [ -n "$state_file" ] && [ -f "$state_file" ]; then
-    workspace_id="$(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null || true)"
+    local ws_heal_json=""
+    ws_heal_json="$(state_workspace_heal_json "$state_file" 1)"
+    workspace_id="$(printf '%s' "$ws_heal_json" | jq -r '.workspace_id // empty' 2>/dev/null || true)"
     apply_model="$(jq -r '.model.declared // empty' "$state_file" 2>/dev/null || true)"
     apply_vendor="$(apply_vendor_from_state "$state_file" "$(config_json)")"
     dispatcher_boss="$(jq -r '.boss // empty' "$state_file" 2>/dev/null || true)"
@@ -402,8 +450,16 @@ cmd_review_start() {
     [ -n "$worktree" ] || worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
     if [ -n "$worktree" ]; then
       review_root="$worktree"
-      workspace_id="$(jq -r '.worktree_workspace // empty' "$state_file" 2>/dev/null || true)"
-      [ -n "$workspace_id" ] || workspace_id="$(find_workspace_for_repo "$review_root")"
+      workspace_id="$(printf '%s' "$ws_heal_json" | jq -r '.worktree_workspace // .workspace_id // empty' 2>/dev/null || true)"
+      if [ -z "$workspace_id" ]; then
+        workspace_id="$(find_workspace_for_repo "$review_root")"
+        if [ -n "$workspace_id" ]; then
+          acp_update_state "$state_file" \
+            '.workspace_id = $ws | .worktree_workspace = $ws
+             | .workspace_healed_at = (now | strftime("%Y-%m-%dT%H:%M:%S%z"))' \
+            --arg ws "$workspace_id"
+        fi
+      fi
     fi
   fi
   [ -d "$review_root" ] || die_json "worktree_missing" "the review root $review_root for '$change' is missing"
@@ -433,10 +489,11 @@ cmd_review_start() {
   local review_runner kind requested_model requested_vendor independence independent gap
   independence="null"; independent="null"; gap="null"
 
-  review_runner="$(resolve_role_runner review "$runner_name" "$profile_explicit")" || exit 1
+  profile_preflight "$profile_explicit" "$project"
+  review_runner="$(resolve_role_runner review "$runner_name" "$profile_explicit" "$project")" || exit 1
   local tag selected_profile tag_norm tab_label
   tag="$(printf '%s' "$review_runner" | jq -r '.tag // empty')"
-  selected_profile="$(profile_name_for "$profile_explicit")"
+  selected_profile="$(profile_name_for "$profile_explicit" "$project")"
   if [ -n "$tag" ]; then
     tag_norm="$(normalize_name "$tag")"
     tab_label="$(role_identity_label review "$change" "$tag")"
@@ -464,13 +521,34 @@ cmd_review_start() {
   rs_sidecar="$(review_state_file_for "$project" "$change" "$tag")"
   existing="$(find_review_agent "$change" "$review_root" "$workspace_id" "$tag")"
   if [ -n "$existing" ] && [ "$existing" != "null" ]; then
-    if [ -n "$runner_name" ]; then
-      die_json "review_runner_conflict" "a review-<change> tab is already open for '$change'; it keeps its runner. Close it or reuse it without --runner" \
-        "$(jq -nc --arg c "$change" --arg r "$runner_name" '{change: $c, requested_runner: $r}')"
+    local existing_state existing_pane existing_tab existing_ws
+    existing_pane="$(printf '%s' "$existing" | jq -r '.pane_id // empty')"
+    existing_tab="$(printf '%s' "$existing" | jq -r '.tab_id // empty')"
+    existing_ws="$(printf '%s' "$existing" | jq -r '.workspace_id // empty')"
+    existing_state="$(herdr agent get "$existing_pane" 2>/dev/null | jq -r '.result.agent.agent_status // "unknown"' 2>/dev/null || true)"
+    [ -n "$existing_state" ] || existing_state="unknown"
+    if [ -n "$runner_name" ] || [ "$replace" -eq 1 ]; then
+      if [ "$replace" -eq 1 ] || [ "$existing_state" != "working" ]; then
+        if ! review_retire_existing "$rs_sidecar" "$existing"; then
+          die_json "review_runner_conflict" "the existing review tab for '$change' could not be replaced safely (it may be the caller tab); close it manually or use another tag" \
+            "$(jq -nc --arg c "$change" --arg r "$runner_name" --arg s "$existing_state" \
+              '{change: $c, requested_runner: $r, existing_state: $s}')"
+        fi
+        existing=""
+      else
+        die_json "review_runner_conflict" "a working review-<change> tab is already open for '$change'; it keeps its runner. Wait for it, close it, use --replace, or reuse it without --runner" \
+          "$(jq -nc --arg c "$change" --arg r "$runner_name" --arg s "$existing_state" \
+            '{change: $c, requested_runner: $r, existing_state: $s}')"
+      fi
     fi
+  fi
+  if [ -n "$existing" ] && [ "$existing" != "null" ]; then
     pane_id="$(printf '%s' "$existing" | jq -r '.pane_id // empty')"
     tab_id="$(printf '%s' "$existing" | jq -r '.tab_id // empty')"
     workspace_id="$(printf '%s' "$existing" | jq -r '.workspace_id // empty')"
+    if [ -f "$rs_sidecar" ]; then
+      sidecar_workspace_heal_json "$rs_sidecar" 1 "$workspace_id" >/dev/null 2>&1 || true
+    fi
     if [ "$dispatcher_cross" != "true" ] && [ -n "$dispatcher_workspace" ] \
        && [ -n "$workspace_id" ] && [ "$dispatcher_workspace" != "$workspace_id" ]; then
       dispatcher_cross="true"
@@ -571,7 +649,6 @@ cmd_review_start() {
           *) review_json_abs="$review_root/$review_json_abs" ;;
         esac
         review_baseline="$(review_baseline_json "$review_json_abs")"
-        send_prompt "$pane_id" "$prompt"
         new_round=$(( side_round + 1 ))
         [ "$new_round" -ge 1 ] || new_round=1
         updated="$(printf '%s' "$rs_json" | jq -c \
@@ -582,6 +659,7 @@ cmd_review_start() {
           --argjson independent "$independent" --argjson gap "$gap" \
           --arg b "$dispatcher_boss" --arg bp "$dispatcher_pane" \
           --arg bw "$dispatcher_workspace" --arg bc "$dispatcher_cwd" \
+          --arg boot "$(host_boot_id)" \
           --argjson cross "$dispatcher_cross" --argjson crossp "$dispatcher_cross_project" \
           '. + {role: $role, review_root: $root, round: $round,
                 reviewed_sha: $sha, review_file: $rj, review_md: $rmd,
@@ -594,10 +672,15 @@ cmd_review_start() {
                 boss_workspace: (if $bw == "" then null else $bw end),
                 boss_cwd: (if $bc == "" then null else $bc end),
                 boss_cross_workspace: $cross, boss_cross_project: $crossp,
+                boot_id: $boot,
                 waiter_pid: null, waiter_round: null,
                 waiter_claim_round: null, waiter_claim_at: null,
                 waiter_claim_token: null}')"
         review_state_write "$rs_sidecar" "$updated"
+        # Arm the waiter before prompting: an ambiguous paste/placeholder
+        # delivery must still leave the round observable.
+        wake_status="$(ensure_review_waiter "$rs_sidecar")" || true
+        send_prompt "$pane_id" "$prompt"
         status="reused"
       fi
       wake_status="$(ensure_review_waiter "$rs_sidecar")" || true
@@ -667,9 +750,6 @@ cmd_review_start() {
       *) review_json_abs="$review_root/$review_json_abs" ;;
     esac
     review_baseline="$(review_baseline_json "$review_json_abs")"
-    send_prompt "$agent_name" "$prompt"
-    BOSS_FAILED_TAB=""
-    status="started"
     local started_session
     started_session="$(herdr agent get "$pane_id" 2>/dev/null | jq -r '.result.agent.agent_session.value // .result.agent.agent_session.id // empty' 2>/dev/null || true)"
     runner_out="$(printf '%s' "$review_runner" | jq -r '.name')"
@@ -692,6 +772,7 @@ cmd_review_start() {
         --arg root "$review_root" \
         --arg b "$dispatcher_boss" --arg bp "$dispatcher_pane" \
         --arg bw "$dispatcher_workspace" --arg bc "$dispatcher_cwd" \
+        --arg boot "$(host_boot_id)" \
         --argjson cross "$dispatcher_cross" --argjson crossp "$dispatcher_cross_project" \
         --argjson independent "$independent" --argjson gap "$gap" \
         '{role: "review",
@@ -713,18 +794,23 @@ cmd_review_start() {
           reviewed_sha: $sha, independent: $independent, gap: $gap,
           round: 1, waiter_pid: null, waiter_round: null,
           waiter_claim_round: null, waiter_claim_at: null,
-          waiter_claim_token: null,
+          waiter_claim_token: null, boot_id: $boot,
           boss: (if $b == "" then null else $b end),
           boss_pane: (if $bp == "" then null else $bp end),
           boss_workspace: (if $bw == "" then null else $bw end),
           boss_cwd: (if $bc == "" then null else $bc end),
           boss_cross_workspace: $cross, boss_cross_project: $crossp,
           created_at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
+    # Arm the waiter before prompting so a placeholder/paste stall still leaves
+    # the round observable and wakeable.
     wake_status="$(ensure_review_waiter "$rs_sidecar")" || true
     if [ "$wake_status" != "armed" ]; then
       wake_status="none"
       wake_warning="the review wake waiter could not be armed; the review will not wake you (watch the review tab or start the review again)"
     fi
+    send_prompt "$agent_name" "$prompt"
+    BOSS_FAILED_TAB=""
+    status="started"
     log "review: change=$change project=$project runner=$runner_out agent=$agent_name${tag:+ tag=$tag}${selected_profile:+ profile=$selected_profile} tab=$tab_id pane=$pane_id workspace=$workspace_id wake=$wake_status"
   fi
 
@@ -866,22 +952,38 @@ cmd_review() {
   local test_cmd test_result="not_run" test_timeout test_log="" test_count=""
   test_cmd="$(config_test_command "$project")"
   [ -n "$test_cmd" ] || test_cmd="$(detect_test_command "$review_root")"
-  # A command whose program is not installed did not run and must not read as
-  # a red test: drop it and report not_run instead.
+  # A missing configured program/script is a visible missing-command report,
+  # never a red timeout. Keep the command string in the report.
   if [ -n "$test_cmd" ] && ! test_command_available "$review_root" "$test_cmd"; then
-    log "test command '$test_cmd' not found; reporting not_run"
+    log "test command '$test_cmd' not found; reporting test_command_missing"
+    test_result="test_command_missing"
     test_cmd=""
   fi
   test_timeout="$(config_test_timeout "$project")"
   if [ -n "$test_cmd" ]; then
-    suite_lock_acquire "$project" "$change" "$test_cmd"
-    test_log="$(test_log_file "$change" review)"
-    [ -n "$test_log" ] || test_log="/dev/null"
-    # Close the suite-lock fd in the command-substitution shell too: if the
-    # boss is killed during the test, a surviving substitution shell must not
-    # keep the flock held.
-    test_result="$(exec 9>&-; test_gate_run "$review_root" "$test_cmd" "$test_timeout" "$test_log")"
-    suite_lock_release
+    local test_sha test_exit
+    test_sha="$(git -C "$review_root" rev-parse HEAD 2>/dev/null || true)"
+    suite_lock_acquire "$project" "$change" "$test_cmd" "${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}" "$test_sha"
+    if [ "${BOSS_SUITE_LOCK_COALESCED:-0}" = "1" ]; then
+      test_result="${BOSS_SUITE_LOCK_ADOPTED_RESULT:-fail}"
+      test_log="${BOSS_SUITE_LOCK_ADOPTED_LOG:-}"
+      [ -n "$test_log" ] || test_log="/dev/null"
+    else
+      test_log="$(test_log_file "$change" review)"
+      [ -n "$test_log" ] || test_log="/dev/null"
+      # Close the suite-lock fd in the command-substitution shell too: if the
+      # boss is killed during the test, a surviving substitution shell must not
+      # keep the flock held.
+      test_result="$(exec 9>&-; test_gate_run "$review_root" "$test_cmd" "$test_timeout" "$test_log")"
+      case "$test_result" in
+        pass) test_exit=0 ;;
+        timeout) test_exit=124 ;;
+        *) test_exit=1 ;;
+      esac
+      suite_lock_record_result "$test_result" "$test_exit" "$test_log" \
+        "$(test_output_tail "$test_log" 20 2>/dev/null || true)"
+      suite_lock_release
+    fi
     test_count="$(test_executed_count "$test_log")"
   fi
 

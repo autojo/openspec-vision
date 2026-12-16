@@ -586,9 +586,10 @@ cmd_plan_start() {
 
   local project runner kind workspace_id agent_name tab_label tag selected_profile
   project="$(resolve_project "$project_name")" || exit 1
-  runner="$(resolve_role_runner plan "$runner_name" "$profile_explicit")" || exit 1
+  profile_preflight "$profile_explicit" "$project"
+  runner="$(resolve_role_runner plan "$runner_name" "$profile_explicit" "$project")" || exit 1
   tag="$(printf '%s' "$runner" | jq -r '.tag // empty')"
-  selected_profile="$(profile_name_for "$profile_explicit")"
+  selected_profile="$(profile_name_for "$profile_explicit" "$project")"
   if [ "$(printf '%s' "$runner" | jq -r '.start // "herdr"')" = "acp" ]; then
     die_json "role_tab_acp_unsupported" "the plan tab needs a Herdr-native runner; runner '$(printf '%s' "$runner" | jq -r '.name')' uses start = \"acp\"" \
       "$(jq -nc --arg n "$(printf '%s' "$runner" | jq -r '.name')" '{role: "plan", runner: $n}')"

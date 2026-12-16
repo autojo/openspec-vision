@@ -619,8 +619,13 @@ cmd_status() {
       *) if [ -z "$change" ]; then change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
-  local role_status
-  role_status="$(resolved_roles_json "$profile_explicit")" || exit 1
+  local role_status role_project=""
+  if [ -n "$project_name" ]; then
+    role_project="$(resolve_project "$project_name")" || exit 1
+  elif [ -z "$change" ]; then
+    role_project="$(find_openspec_root "$PWD" || true)"
+  fi
+  role_status="$(resolved_roles_json "$profile_explicit" "$role_project")" || exit 1
   if [ -z "$change" ]; then
     status_all "$json_only" "$role_status"
   else
