@@ -617,27 +617,74 @@ finish_worktree() {
   fi
 
   # --discard is the deliberate drop: secure the branch under park/<change>-<ts>,
-  # then remove worktree, branch and state so a later dispatch starts clean.
+  # verify that backup before deleting anything, stop the owned tree, clean up
+  # recorded sessions, then verified-remove worktree, branch and state.
   if [ "$discard" = "1" ]; then
-    local discard_head discard_backup="" discard_tab discard_now
+    local discard_head discard_backup="" discard_tab discard_now cleanup_prev
+    local remove_json remove_rc=0 backup_ok=0 sess_json sess_rc=0 session_failed=0
     discard_tab="$(jq -r '.tab_id // empty' "$state_file" 2>/dev/null || true)"
-    discard_head="$(git -C "$project" rev-parse --verify --quiet "$branch" 2>/dev/null || true)"
-    if [ -n "$discard_head" ]; then
+    cleanup_prev="$(jq -r '.cleanup.backup_branch // empty' "$state_file" 2>/dev/null || true)"
+    discard_head="$(git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" 2>/dev/null || true)"
+    if [ -n "$cleanup_prev" ] \
+       && [ "$(git -C "$project" rev-parse --verify --quiet "refs/heads/$cleanup_prev" 2>/dev/null || true)" = "$discard_head" ] \
+       && [ -n "$discard_head" ]; then
+      discard_backup="$cleanup_prev"
+      backup_ok=1
+    elif [ -n "$discard_head" ]; then
       discard_now="$(date +%Y%m%dT%H%M%S)"
       discard_backup="park/$(normalize_name "$change")-$discard_now"
-      git -C "$project" branch "$discard_backup" "$discard_head" >/dev/null 2>&1 || discard_backup=""
+      if git -C "$project" branch "$discard_backup" "$discard_head" >/dev/null 2>&1 \
+         && [ "$(git -C "$project" rev-parse --verify --quiet "refs/heads/$discard_backup" 2>/dev/null || true)" = "$discard_head" ]; then
+        backup_ok=1
+      else
+        discard_backup=""
+      fi
+    fi
+    if [ "$backup_ok" -ne 1 ]; then
+      state_mark_cleanup_incomplete "$state_file" "discard" "discard backup branch could not be created or verified" \
+        '{"worktree_removed":false,"branch_removed":false,"worktree_present":true,"branch_present":true,"detail":"backup_failed"}'
+      die_json "cleanup_failed" "cannot discard '$change': the backup branch park/$(normalize_name "$change")-<timestamp> could not be created or verified; nothing was removed" \
+        '{"cleanup":"backup_failed","residuals":{"worktree_present":true,"branch_present":true,"detail":"backup_failed"}}'
     fi
     finish_refuse_caller_workspace "$worktree" "$worktree_workspace"
+    # Stop the complete owned tree before closing tabs/deleting the session.
+    if ! boss_stop_apply_owned "$state_file" finish; then
+      local stop_res
+      stop_res="${BOSS_STOP_RESULT_JSON:-}"
+      [ -n "$stop_res" ] || stop_res='{"survivors":[]}'
+      state_mark_cleanup_incomplete "$state_file" "discard" "owned processes survived discard stop" "$stop_res" "$discard_backup"
+      die_json "cleanup_failed" "cannot discard '$change': owned process(es) survived termination; state, worktree and branch kept" \
+        "$(printf '%s' "$stop_res" | jq -c --arg b "$discard_backup" '{cleanup:"processes_remaining", backup_branch:$b, residuals:.}' 2>/dev/null || printf '{"cleanup":"processes_remaining"}')"
+    fi
+    # Abort/delete recorded OpenCode sessions and verify absence before any
+    # worktree removal; a failure keeps the state and worktree.
+    sess_json="$(opencode_apply_sessions_cleanup "$state_file")" || sess_rc=$?
+    if [ "$sess_rc" -ne 0 ] || [ "$(printf '%s' "$sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+      session_failed=1
+    fi
+    if [ "$session_failed" -eq 1 ]; then
+      state_mark_cleanup_incomplete "$state_file" "discard" "session cleanup failed during discard" \
+        "$(printf '%s' "$sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')" "$discard_backup"
+      die_json "cleanup_failed" "cannot discard '$change': recorded OpenCode session cleanup failed; state and worktree kept" \
+        "$(printf '%s' "$sess_json" | jq -c --arg b "$discard_backup" '{cleanup:"session_cleanup_failed", backup_branch:$b, sessions:.}' 2>/dev/null || printf '{"cleanup":"session_cleanup_failed"}')"
+    fi
     if ! finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$discard_tab" "$caller_tab"; then
       die_json "caller_tab_unverified" "cannot verify the caller tab before discarding $worktree; refusing to remove it"
     fi
-    kill_waiter "$waiter_pid" >/dev/null 2>&1 || true
-    herdr_worktree_remove "$project" "$worktree" "$worktree_workspace"
-    git -C "$project" worktree remove --force "$worktree" >/dev/null 2>&1 || true
-    git -C "$project" worktree prune >/dev/null 2>&1 || true
-    [ -n "$branch" ] && git -C "$project" branch -D "$branch" >/dev/null 2>&1 || true
-    rm -rf "$worktree" 2>/dev/null || true
-    rmdir "$(dirname "$worktree")" 2>/dev/null || true
+    if ! kill_waiter "$waiter_pid" >/dev/null 2>&1; then
+      state_mark_cleanup_incomplete "$state_file" "discard" "waiter survived termination" \
+        '{"waiter_present":true,"detail":"waiter_remaining"}' "$discard_backup"
+      die_json "cleanup_failed" "cannot discard '$change': the apply waiter survived termination; state and worktree kept" \
+        '{"cleanup":"waiter_remaining"}'
+    fi
+    remove_json="$(boss_worktree_remove_verified "$project" "$worktree" "$branch" "$worktree_workspace" "$state_file")" || remove_rc=$?
+    if [ "$remove_rc" -ne 0 ] \
+       || [ "$(printf '%s' "$remove_json" | jq -r '.worktree_removed == true and .branch_removed == true' 2>/dev/null || printf false)" != "true" ]; then
+      state_mark_cleanup_incomplete "$state_file" "discard" "verified worktree/branch removal failed during discard" \
+        "$remove_json" "$discard_backup"
+      die_json "cleanup_failed" "cannot discard '$change': worktree or branch removal could not be verified; state kept" \
+        "$(printf '%s' "$remove_json" | jq -c --arg b "$discard_backup" '{cleanup:"removal_incomplete", backup_branch:$b, residuals:.}' 2>/dev/null || printf '{"cleanup":"removal_incomplete"}')"
+    fi
     rm -f "$state_file"
     inbox_remove "$project" "$change"
     append_event "$(events_file_for "$project" "$change")" finish \
@@ -654,12 +701,23 @@ finish_worktree() {
     return 0
   fi
 
-  # --no-merge is the manual path: close the agent, keep worktree and state.
+  # --no-merge is the manual path: clean its record sessions, close the agent
+  # and keep worktree and state.
   if [ "$no_merge" = "1" ]; then
+    local nm_now tmp nm_sess="" nm_sess_rc=0
+    nm_sess="$(opencode_apply_sessions_cleanup "$state_file")" || nm_sess_rc=$?
+    if [ "$nm_sess_rc" -ne 0 ] || [ "$(printf '%s' "$nm_sess" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+      state_mark_cleanup_incomplete "$state_file" "finish" "session cleanup failed during --no-merge" \
+        "$(printf '%s' "$nm_sess" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
+      die_json "cleanup_failed" "cannot detach '$change': recorded OpenCode session cleanup failed; state and worktree kept" \
+        "$(printf '%s' "$nm_sess" | jq -c '{cleanup:"session_cleanup_failed", sessions:.}' 2>/dev/null || printf '{"cleanup":"session_cleanup_failed"}')"
+    fi
     finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$tab_id" "$caller_tab" \
       || log "warning: cannot verify the caller tab for $change; kept the worktree and its tabs"
-    kill_waiter "$waiter_pid" >/dev/null 2>&1 || true
-    local nm_now tmp
+    if ! kill_waiter "$waiter_pid" >/dev/null 2>&1; then
+      state_mark_cleanup_incomplete "$state_file" "finish" "waiter survived --no-merge termination" '{"waiter_present":true}'
+      die_json "cleanup_failed" "cannot detach '$change': the apply waiter survived termination; worktree and state kept" '{"cleanup":"waiter_remaining"}'
+    fi
     nm_now="$(now_iso)"
     tmp="$(mktemp)"
     if jq --arg t "$nm_now" \
@@ -784,6 +842,16 @@ finish_worktree() {
       '{change: $c, project: $p, started_at: $started_at, finished_at: $finished_at, duration_s: $duration_s, retriggers: $retriggers, blocked_count: $blocked_count, waiter_lost: $waiter_lost, tasks_open: $tasks_open, archived: $archived}')" \
     || log "warning: could not record cycle event"
 
+  # Session cleanup and waiter verification happen before any permanent
+  # removal; failures keep the state and are retryable.
+  local sess_json sess_rc=0
+  sess_json="$(opencode_apply_sessions_cleanup "$state_file")" || sess_rc=$?
+  if [ "$sess_rc" -ne 0 ] || [ "$(printf '%s' "$sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+    state_mark_cleanup_incomplete "$state_file" "finish" "session cleanup failed during finish" \
+      "$(printf '%s' "$sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
+    die_json "cleanup_failed" "cannot finish '$change': recorded OpenCode session cleanup failed; state kept" \
+      "$(printf '%s' "$sess_json" | jq -c '{cleanup:"session_cleanup_failed", sessions:.}' 2>/dev/null || printf '{"cleanup":"session_cleanup_failed"}')"
+  fi
   if ! finish_close_apply_tabs "$project" "$state_file" "$worktree" "$change" "$worktree_workspace" "$tab_id" "$caller_tab"; then
     if [ "$keep" = "1" ]; then
       log "warning: cannot verify the caller tab; kept the worktree and its tabs"
@@ -791,7 +859,10 @@ finish_worktree() {
       die_json "caller_tab_unverified" "cannot verify the caller tab before removing $worktree; refusing to remove the workspace"
     fi
   fi
-  kill_waiter "$waiter_pid" >/dev/null 2>&1 || true
+  if ! kill_waiter "$waiter_pid" >/dev/null 2>&1; then
+    state_mark_cleanup_incomplete "$state_file" "finish" "waiter survived finish termination" '{"waiter_present":true}'
+    die_json "cleanup_failed" "cannot finish '$change': the apply waiter survived termination; worktree and state kept" '{"cleanup":"waiter_remaining"}'
+  fi
 
   local lesson_json
   lesson_json="$(record_finish_lesson "$project" "$lesson_text" "$lesson_scope")"
@@ -800,7 +871,7 @@ finish_worktree() {
     tmp="$(mktemp)"
     if jq --arg t "$done_now" \
         '.kept = true | .pane_id = null | .tab_id = null | .waiter_pid = null
-         | .last_state = "finished" | .last_state_at = $t' \
+         | .last_state = "finished" | .last_state_at = $t | del(.cleanup)' \
         "$state_file" >"$tmp" 2>/dev/null; then
       mv "$tmp" "$state_file"
     else
@@ -820,13 +891,16 @@ finish_worktree() {
     return 0
   fi
 
-  # Cleanup on green: remove the worktree, delete the branch and the state.
-  herdr_worktree_remove "$project" "$worktree" "$worktree_workspace"
-  git -C "$project" worktree remove --force "$worktree" >/dev/null 2>&1 || true
-  git -C "$project" worktree prune >/dev/null 2>&1 || true
-  git -C "$project" branch -D "$branch" >/dev/null 2>&1 || true
-  rm -rf "$worktree" 2>/dev/null || true
-  rmdir "$(dirname "$worktree")" 2>/dev/null || true
+  # Cleanup on green: verified removal of worktree, registration and branch
+  # before the state is deleted and removed is reported.
+  local remove_json remove_rc=0
+  remove_json="$(boss_worktree_remove_verified "$project" "$worktree" "$branch" "$worktree_workspace" "$state_file")" || remove_rc=$?
+  if [ "$remove_rc" -ne 0 ] \
+     || [ "$(printf '%s' "$remove_json" | jq -r '.worktree_removed == true and .branch_removed == true' 2>/dev/null || printf false)" != "true" ]; then
+    state_mark_cleanup_incomplete "$state_file" "finish" "verified worktree/branch removal failed during finish" "$remove_json"
+    die_json "cleanup_failed" "cannot finish '$change': worktree or branch removal could not be verified; state kept" \
+      "$(printf '%s' "$remove_json" | jq -c '{cleanup:"removal_incomplete", residuals:.}' 2>/dev/null || printf '{"cleanup":"removal_incomplete"}')"
+  fi
   rm -f "$state_file"
   inbox_remove "$project" "$change"
 
@@ -903,9 +977,7 @@ cmd_finish() {
 
   # Finishing only ends the apply session; archiving stays a separate step.
   # The one thing worth guarding is an agent that is still working.
-  local acp_finish=0
   if acp_is_acp "$state_file"; then
-    acp_finish=1
     local acp_phase
     acp_phase="$(jq -r '.acp.phase // "unknown"' "$state_file" 2>/dev/null || printf unknown)"
     if [ "$force" -ne 1 ] && [ "$acp_phase" = "working" ]; then
@@ -927,7 +999,16 @@ cmd_finish() {
     [ -n "$finish_lock_cmd" ] || finish_lock_cmd="boss finish $change"
     suite_lock_acquire "$project" "$change" "$finish_lock_cmd"
   fi
-  [ "$acp_finish" -eq 1 ] && acp_stop_supervisor "$state_file" finish
+  # Stop the complete owned process tree before any merge, tab close or
+  # removal. Survivors are a cleanup failure, never ignored.
+  if ! boss_stop_apply_owned "$state_file" finish; then
+    local stop_residuals
+    stop_residuals="${BOSS_STOP_RESULT_JSON:-}"
+    [ -n "$stop_residuals" ] || stop_residuals='{"survivors":[]}'
+    state_mark_cleanup_incomplete "$state_file" "finish" "owned processes survived finish stop" "$stop_residuals"
+    die_json "cleanup_failed" "cannot finish '$change': owned process(es) for the apply survived termination; state and worktree kept" \
+      "$(printf '%s' "$stop_residuals" | jq -c '{cleanup: "processes_remaining", residuals: .}' 2>/dev/null || printf '{"cleanup":"processes_remaining"}')"
+  fi
 
   local finish_worktree_path finish_branch
   finish_worktree_path="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
@@ -958,7 +1039,10 @@ cmd_finish() {
   if [ "$review_rc" -ne 0 ]; then
     log "warning: could not close every review tab for $change; keeping the unclosed ownership record(s)"
   fi
-  kill_waiter "$waiter_pid"
+  if ! kill_waiter "$waiter_pid" >/dev/null 2>&1; then
+    state_mark_cleanup_incomplete "$state_file" "finish" "waiter survived finish termination" '{"waiter_present":true}'
+    die_json "cleanup_failed" "cannot finish '$change': the apply waiter survived termination; state kept" '{"cleanup":"waiter_remaining"}'
+  fi
 
   # The base-checkout path has no merge step, but it runs the same test gate so
   # a serial apply cannot be finished with a red or timed-out suite either.
@@ -1022,6 +1106,14 @@ cmd_finish() {
       '{change: $c, project: $p, started_at: $started_at, finished_at: $finished_at, duration_s: $duration_s, retriggers: $retriggers, blocked_count: $blocked_count, waiter_lost: $waiter_lost, tasks_open: $tasks_open, archived: $archived}')" \
     || log "warning: could not record cycle event"
 
+  local base_sess="" base_sess_rc=0
+  base_sess="$(opencode_apply_sessions_cleanup "$state_file")" || base_sess_rc=$?
+  if [ "$base_sess_rc" -ne 0 ] || [ "$(printf '%s' "$base_sess" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+    state_mark_cleanup_incomplete "$state_file" "finish" "session cleanup failed during finish" \
+      "$(printf '%s' "$base_sess" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
+    die_json "cleanup_failed" "cannot finish '$change': recorded OpenCode session cleanup failed; state kept" \
+      "$(printf '%s' "$base_sess" | jq -c '{cleanup:"session_cleanup_failed", sessions:.}' 2>/dev/null || printf '{"cleanup":"session_cleanup_failed"}')"
+  fi
   rm -f "$state_file"
   # The apply is gone: drop its pending wake items with it.
   inbox_remove "$project" "$change"
@@ -1111,9 +1203,6 @@ cmd_park() {
       if [ "$park_agent_state" = "working" ]; then
         die_json "agent_working" "ACP apply for '$change' is still working; wait for it (boss wait $change) before parking"
       fi
-      # Stop the supervisor first: a parked apply must not keep a session or a
-      # slot alive behind a closed tab.
-      acp_stop_supervisor "$state_file" finish
     else
       park_pane="$(jq -r '.pane_id // empty' "$state_file")"
       if [ -n "$park_pane" ] && herdr agent get "$park_pane" >/dev/null 2>&1; then
@@ -1122,6 +1211,16 @@ cmd_park() {
           die_json "agent_working" "apply agent for '$change' is still working; wait for it (boss wait $change) before parking"
         fi
       fi
+    fi
+    # Stop the complete owned process tree before closing the tab and updating
+    # state; the recorded session id stays for resume/retrigger.
+    if ! boss_stop_apply_owned "$state_file" finish; then
+      local park_stop_res
+      park_stop_res="${BOSS_STOP_RESULT_JSON:-}"
+      [ -n "$park_stop_res" ] || park_stop_res='{"survivors":[]}'
+      state_mark_cleanup_incomplete "$state_file" "park" "owned processes survived park stop" "$park_stop_res"
+      die_json "cleanup_failed" "cannot park '$change': owned process(es) survived termination; state kept" \
+        "$(printf '%s' "$park_stop_res" | jq -c '{cleanup:"processes_remaining", residuals:.}' 2>/dev/null || printf '{"cleanup":"processes_remaining"}')"
     fi
     tab_id="$(jq -r '.tab_id // empty' "$state_file")"
     waiter_pid="$(jq -r '.waiter_pid // empty' "$state_file")"
@@ -1360,6 +1459,22 @@ cmd_interrupt() {
     fi
     acp_status="$(printf '%s' "$acp_resp" | jq -r '.status // "cancel_requested"' 2>/dev/null || printf cancel_requested)"
     acp_phase="$(jq -r '.acp.phase // "unknown"' "$state_file" 2>/dev/null || printf unknown)"
+    # Reap detached test/PTY descendants of a cancelled turn while preserving
+    # the live supervisor and ACP child (and therefore the resumable session).
+    local acp_token acp_sup_pid acp_child_pid acp_reap=""
+    acp_token="$(state_ownership_token "$state_file")"
+    acp_sup_pid="$(acp_supervisor_pid "$state_file")"
+    acp_child_pid="$(jq -r '.acp.child_pid // empty' "$state_file" 2>/dev/null || true)"
+    if [ -n "$acp_token" ]; then
+      local -a acp_reap_args=("--token" "$acp_token" "--grace" "${BOSS_REAP_GRACE_S:-2}")
+      [ -n "$acp_sup_pid" ] && acp_reap_args+=("--exclude-pid" "$acp_sup_pid")
+      [ -n "$acp_child_pid" ] && acp_reap_args+=("--exclude-pid" "$acp_child_pid")
+      acp_reap="$(boss_process_reap_raw "${acp_reap_args[@]}")"
+      if [ "$(printf '%s' "$acp_reap" | jq -r '.survivors // [] | length' 2>/dev/null || printf 0)" != "0" ]; then
+        log "warning: interrupt of '$change' left surviving owned process(es): $(printf '%s' "$acp_reap" | jq -c '.survivors // []' 2>/dev/null || printf '[]')"
+        acp_update_state "$state_file" '.interrupt_survivors = $s' --argjson s "$(printf '%s' "$acp_reap" | jq -c '.survivors // []' 2>/dev/null || printf '[]')"
+      fi
+    fi
     local tab_closed=0
     if [ "$keep_tab" -eq 1 ]; then
       acp_update_state "$state_file" '.interrupted = true
@@ -1415,6 +1530,21 @@ cmd_interrupt() {
     local code
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
     die_json "send_keys_failed" "sending interrupt keys to pane $pane_id failed: $code"
+  fi
+  # Reap owned background test shells from the interrupted turn, excluding the
+  # pane's shell and live agent so the session stays resumable.
+  local nat_token nat_reap=""
+  nat_token="$(state_ownership_token "$state_file")"
+  if [ -n "$nat_token" ] && [ -n "$pane_id" ] && [ "$pane_id" != "null" ]; then
+    local -a nat_reap_args=("--token" "$nat_token" "--grace" "${BOSS_REAP_GRACE_S:-2}")
+    local pane_proc_pid
+    while IFS= read -r pane_proc_pid; do
+      [ -n "$pane_proc_pid" ] && nat_reap_args+=("--exclude-pid" "$pane_proc_pid")
+    done < <(boss_pane_process_pids "$pane_id")
+    nat_reap="$(boss_process_reap_raw "${nat_reap_args[@]}")"
+    if [ "$(printf '%s' "$nat_reap" | jq -r '.survivors // [] | length' 2>/dev/null || printf 0)" != "0" ]; then
+      log "warning: interrupt of '$change' left surviving owned process(es): $(printf '%s' "$nat_reap" | jq -c '.survivors // []' 2>/dev/null || printf '[]')"
+    fi
   fi
   ensure_waiter "$state_file" >/dev/null || true
 

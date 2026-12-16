@@ -132,7 +132,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.10.0"
+BOSS_VERSION="1.11.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -569,6 +569,9 @@ herdr_error_extra() {
 die_json() {
   local code="$1" msg="$2" extra="${3:-}" tail_json="null" keep_failed="${BOSS_KEEP_FAILED_TAB:-0}"
   local pane_text="" pane_tail="" dialog_json="" remedy_text=""
+  local original_code="$code" rollback_failed=0 cleanup_json="" cleanup_code="cleanup_failed"
+  local stop_failed=0 stop_json="" fail_res
+  BOSS_FAILED_CLEANUP_JSON=""
   # Read pane evidence before cleanup can close the tab or remove the worktree.
   if [ -n "${BOSS_FAILED_TAB:-}" ] || [ -n "${BOSS_FAILED_PANE:-}" ]; then
     pane_text="$(herdr pane read "${BOSS_FAILED_PANE:-}" --source visible --lines 15 2>/dev/null || true)"
@@ -589,13 +592,16 @@ die_json() {
       log "keeping the dispatched tab, worktree and state after $code (delivery unknown)"
     fi
   else
-    # A worktree dispatch that fails after creating its worktree must not leave
-    # a half-created apply behind. Cleanup never masks the original error.
-    if [ -n "${BOSS_FAILED_WORKTREE:-}" ]; then
-      worktree_cleanup_failed || true
+    # Stop the failed supervisor/apply tree before any removal. When a state
+    # exists the reaper uses the apply's marker and recorded pids; the old
+    # supervisor-pid escalation remains as a legacy fallback.
+    if [ -n "${BOSS_FAILED_ACP_PID:-}" ] && [ -n "${BOSS_FAILED_STATE:-}" ] && [ -f "$BOSS_FAILED_STATE" ]; then
+      if ! boss_stop_apply_owned "$BOSS_FAILED_STATE" finish; then
+        stop_failed=1
+        stop_json="${BOSS_STOP_RESULT_JSON:-}"
+      fi
+      BOSS_FAILED_ACP_PID=""
     fi
-    # A dispatch that wrote its state before starting the runner must not leave
-    # a half-created apply behind when the start fails.
     if [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
       # Wait for the failed supervisor to leave before its state file is
       # removed or a retry reuses the same path: a supervisor still in cleanup
@@ -611,12 +617,58 @@ die_json() {
         acp_pid_alive "$failed_pid" && kill -9 "$failed_pid" 2>/dev/null || true
       fi
     fi
-    if [ -n "${BOSS_FAILED_STATE:-}" ]; then
+    # A worktree dispatch that fails after creating its worktree must not leave
+    # a half-created apply behind. Verified removal is retried by doctor/finish;
+    # a failed rollback keeps the state and reports worktree_cleanup_failed.
+    if [ -n "${BOSS_FAILED_WORKTREE:-}" ]; then
+      if ! worktree_cleanup_failed; then
+        rollback_failed=1
+        cleanup_json="$BOSS_FAILED_CLEANUP_JSON"
+        cleanup_code="worktree_cleanup_failed"
+        if [ "$stop_failed" -eq 1 ] && [ -n "$stop_json" ]; then
+          cleanup_json="$(printf '%s' "$cleanup_json" | jq -c --argjson p "$stop_json" \
+            '. + {processes: $p}' 2>/dev/null || printf '%s' "$cleanup_json")"
+        fi
+      fi
+    fi
+    # A stop failure keeps the state for base-checkout and existing-worktree
+    # dispatches too, not only the newly created worktree rollback path.
+    if [ "$stop_failed" -eq 1 ] && [ "$rollback_failed" -eq 0 ]; then
+      rollback_failed=1
+      cleanup_json="${stop_json:-}"
+      cleanup_code="cleanup_failed"
+    fi
+    if [ "$rollback_failed" -eq 1 ] && [ -n "${BOSS_FAILED_STATE:-}" ] && [ -f "$BOSS_FAILED_STATE" ]; then
+      fail_res="${cleanup_json:-}"
+      [ -n "$fail_res" ] || fail_res='{}'
+      state_mark_cleanup_incomplete "$BOSS_FAILED_STATE" "dispatch" \
+        "failed dispatch rollback incomplete" "$fail_res"
+    fi
+    if [ "$rollback_failed" -eq 0 ] && [ -n "${BOSS_FAILED_STATE:-}" ]; then
       local failed_socket
       failed_socket="$(jq -r '.acp.control_socket // empty' "$BOSS_FAILED_STATE" 2>/dev/null || true)"
       [ -n "$failed_socket" ] && rm -f "$failed_socket" 2>/dev/null || true
       rm -f "$BOSS_FAILED_STATE" 2>/dev/null || true
       BOSS_FAILED_STATE=""
+    fi
+    if [ "$rollback_failed" -eq 1 ]; then
+      code="$cleanup_code"
+      local cleanup_detail cleanup_arg
+      cleanup_arg="${cleanup_json:-}"
+      [ -n "$cleanup_arg" ] || cleanup_arg='{}'
+      cleanup_detail="$(printf '%s' "$cleanup_arg" | jq -r '
+        if (.detail // "") != "" then .detail
+        elif ((.survivors // []) | length) > 0 then
+          "owned processes survived: " + ((.survivors // []) | map(((.pid // 0) | tostring) + ":" + (.cmd // "?")) | join(", "))
+        else "incomplete" end' 2>/dev/null || printf incomplete)"
+      msg="dispatch failed ($original_code: $msg) and the failed-dispatch rollback could not finish ($cleanup_detail); state and residuals kept for doctor --fix or a retry"
+      if [ -n "$extra" ] && printf '%s' "$extra" | jq -e . >/dev/null 2>&1; then
+        extra="$(printf '%s' "$extra" | jq -c --argjson c "$cleanup_arg" --arg o "$original_code" \
+          '. + {cleanup_rollback: $c, original_error: $o}')"
+      else
+        extra="$(jq -nc --argjson c "$cleanup_arg" --arg o "$original_code" \
+          '{cleanup_rollback: $c, original_error: $o}')"
+      fi
     fi
   fi
   # A dispatch that dies must not keep the dispatch lock (the next attempt in
@@ -897,15 +949,24 @@ herdr_worktree_open() {
 # herdr_worktree_remove <base> <path> [<workspace>] -- remove a worktree through
 # Herdr. Herdr addresses a worktree by its open workspace, not by --cwd/--path;
 # when the recorded workspace is unknown, look it up by path in
-# 'herdr worktree list'. Never fails; the caller has a git fallback.
+# 'herdr worktree list'. Returns nonzero and leaves the error in
+# HERDR_WORKTREE_REMOVE_OUTPUT when Herdr rejects the removal; callers still
+# verify the path and git registration themselves.
 herdr_worktree_remove() {
-  local base="$1" path="$2" workspace="${3:-}"
+  local base="$1" path="$2" workspace="${3:-}" out rc
+  HERDR_WORKTREE_REMOVE_OUTPUT=""
   if [ -z "$workspace" ] && [ -n "$path" ]; then
     workspace="$(herdr_worktree_list "$base" | jq -r --arg p "$path" \
       'map(select((.path // "") == $p)) | .[0].workspace_id // empty' 2>/dev/null || true)"
   fi
   [ -n "$workspace" ] || return 0
-  herdr worktree remove --workspace "$workspace" --force >/dev/null 2>&1 || true
+  out="$(herdr worktree remove --workspace "$workspace" --force 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    HERDR_WORKTREE_REMOVE_OUTPUT="$out"
+    return 1
+  fi
+  return 0
 }
 
 # herdr_workspace_for_path <path> -- workspace that hosts <path>: a workspace
@@ -1037,19 +1098,20 @@ herdr_close_review_tab() {
         '[.result.panes[]? | select(.pane_id == $p) | .tab_id] | .[0] // empty' 2>/dev/null || true)"
     fi
     if [ -z "$tab" ]; then
-      # The record names no tab and no live pane: nothing to close, drop the
-      # stale record.
-      rm -f "$state" 2>/dev/null || true
+      # The record names no tab and no live pane: nothing to close, clean its
+      # stored session and drop the stale record only on verified cleanup.
+      if ! sidecar_remove_after_session_cleanup "$state"; then rc=1; fi
       continue
     fi
     if [ -n "$caller_tab" ] && [ "$caller_tab" = "$tab" ]; then
-      # The caller tab is never closed; its ownership record is cleared.
+      # The caller tab is never closed and its live session stays untouched;
+      # its ownership record is cleared.
       rm -f "$state" 2>/dev/null || true
       continue
     fi
     if herdr tab close "$tab" >/dev/null 2>&1; then
       printf '%s\n' "$tab"
-      rm -f "$state" 2>/dev/null || true
+      if ! sidecar_remove_after_session_cleanup "$state"; then rc=1; fi
       continue
     fi
     # Close failed: a tab verifiably absent from a fresh readable tab list is
@@ -1060,7 +1122,7 @@ herdr_close_review_tab() {
        && printf '%s' "$fail_tabs" | jq -e '((.result.tabs // .tabs) | type) == "array"' >/dev/null 2>&1 \
        && ! printf '%s' "$fail_tabs" | jq -e --arg t "$tab" \
          '((.result.tabs // .tabs) | map(.tab_id) | index($t) != null)' >/dev/null 2>&1; then
-      rm -f "$state" 2>/dev/null || true
+      if ! sidecar_remove_after_session_cleanup "$state"; then rc=1; fi
       continue
     fi
     rc=1
@@ -1068,29 +1130,36 @@ herdr_close_review_tab() {
   return "$rc"
 }
 
-# worktree_cleanup_failed -- undo a half-created worktree dispatch. Removes the
-# tab when one was created, the worktree and the branch. Intentionally quiet and
-# idempotent; die_json calls it before printing the original error.
+# worktree_cleanup_failed -- undo a half-created worktree dispatch through the
+# verified helper. Removes the worktree and branch only when removal is
+# verified; on failure keeps the state and records the residuals for doctor or
+# a retry. die_json calls it before printing the final error; sets
+# BOSS_FAILED_CLEANUP_JSON and returns 1 when the rollback is incomplete.
 worktree_cleanup_failed() {
   local project="${BOSS_FAILED_WORKTREE_PROJECT:-}" path="${BOSS_FAILED_WORKTREE:-}"
-  local branch="${BOSS_FAILED_WORKTREE_BRANCH:-}" tab="${BOSS_FAILED_TAB:-}"
-  local workspace="${BOSS_FAILED_WORKTREE_WS:-}"
-  BOSS_FAILED_WORKTREE=""
-  BOSS_FAILED_WORKTREE_WS=""
-  if [ -n "$tab" ]; then
-    herdr tab close "$tab" >/dev/null 2>&1 || true
+  local branch="${BOSS_FAILED_WORKTREE_BRANCH:-}" workspace="${BOSS_FAILED_WORKTREE_WS:-}"
+  local state="${BOSS_FAILED_STATE:-}" out rc
+  BOSS_FAILED_CLEANUP_JSON='{"worktree_removed":false,"branch_removed":false,"worktree_present":false,"branch_present":false,"herdr_removed":false,"detail":""}'
+  [ -n "$path" ] || return 0
+  if [ -z "$project" ]; then
+    out='{"worktree_removed":false,"branch_removed":false,"worktree_present":true,"branch_present":true,"herdr_removed":false,"detail":"project unknown"}'
+    BOSS_FAILED_CLEANUP_JSON="$out"
+    return 1
   fi
-  if [ -n "$path" ]; then
-    herdr_worktree_remove "$project" "$path" "$workspace"
-    if [ -n "$project" ]; then
-      git -C "$project" worktree remove --force "$path" >/dev/null 2>&1 || true
-      git -C "$project" worktree prune >/dev/null 2>&1 || true
-      [ -n "$branch" ] && git -C "$project" branch -D "$branch" >/dev/null 2>&1 || true
-      [ -d "$path" ] && rm -rf "$path" 2>/dev/null || true
-      rmdir "$(dirname "$path")" 2>/dev/null || true
-    fi
+  out="$(boss_worktree_remove_verified "$project" "$path" "$branch" "$workspace" "$state")"
+  rc=$?
+  BOSS_FAILED_CLEANUP_JSON="$out"
+  if [ "$rc" -eq 0 ] \
+     && [ "$(printf '%s' "$out" | jq -r '.worktree_removed == true and .branch_removed == true' 2>/dev/null || printf false)" = "true" ]; then
+    BOSS_FAILED_WORKTREE=""
+    BOSS_FAILED_WORKTREE_WS=""
+    log "cleaned up a failed worktree dispatch${path:+ for $path}"
+    return 0
   fi
-  log "cleaned up a failed worktree dispatch${path:+ for $path}"
+  if [ -n "$state" ] && [ -f "$state" ]; then
+    state_mark_cleanup_incomplete "$state" "dispatch" "failed dispatch rollback incomplete" "$out"
+  fi
+  return 1
 }
 
 # boss_registry_file_for <workspace-id> -- registry file for the workspace's boss
@@ -1286,6 +1355,22 @@ review_state_remove() {
   done < <(review_state_files_for "$project" "$change")
 }
 
+# sidecar_remove_after_session_cleanup <sidecar-file> -- remove a permanently
+# closed review/plan sidecar only after its recorded OpenCode session was
+# aborted, deleted and verified absent. A cleanup failure keeps the sidecar so
+# the session id remains retryable and visible to doctor.
+sidecar_remove_after_session_cleanup() {
+  local file="$1" out rc=0
+  [ -f "$file" ] || return 0
+  out="$(opencode_sidecar_sessions_cleanup "$file")" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    rm -f "$file" 2>/dev/null || true
+    return 0
+  fi
+  log "warning: could not clean up session for sidecar $file: $(printf '%s' "$out" | jq -c '.failed // []' 2>/dev/null || printf '%s' "$out")"
+  return 1
+}
+
 # file_mtime_ns <path> -- modification time in integer nanoseconds, or empty
 # when the file does not exist or its mtime cannot be read. Keeps sub-second
 # precision where stat supports it so a same-SHA report rewrite is detectable.
@@ -1372,6 +1457,28 @@ plan_state_write() {
     rm -f "$tmp"
     die_json "state_write" "cannot write the plan state $file"
   fi
+}
+
+# plan_state_files_for <project> -- every plan-tab sidecar of this project.
+plan_state_files_for() {
+  local project="$1" dir prefix f
+  dir="$BOSS_PLANS_DIR"
+  [ -d "$dir" ] || return 0
+  prefix="$dir/$(sha1_hex "$project")-"
+  for f in "$prefix"*.json; do
+    [ -f "$f" ] || continue
+    [ "$(jq -r '.project // ""' "$f" 2>/dev/null || true)" = "$project" ] || continue
+    printf '%s\n' "$f"
+  done
+}
+
+# plan_state_remove <project> <scope> [<tag>] -- permanently remove a plan
+# sidecar after its recorded OpenCode session was cleaned up; a cleanup
+# failure keeps the sidecar for retry.
+plan_state_remove() {
+  local project="$1" scope="$2" tag="${3:-}" file
+  file="$(plan_state_file_for "$project" "$scope" "$tag")"
+  sidecar_remove_after_session_cleanup "$file"
 }
 
 # apply_vendor_from_state <state-file> <config-json> -- the vendor of the model
@@ -2680,7 +2787,7 @@ journal_append() {
 # test runs through 'boss test' under the shared suite lock.
 apply_test_prompt_block() {
   local project="$1" change="$2"
-  printf "Run the project tests through 'boss test %s --project %s' instead of ./tests/run.sh or another raw test command; boss holds a shared suite lock around test runs. The lock is on by default; a fast server can switch it off with [tests] suite_lock = false or BOSS_SUITE_LOCK=off." "$change" "$project"
+  printf "Run the project tests through 'boss test %s --project %s' instead of ./tests/run.sh or another raw test command; boss holds a shared suite lock around test runs. The lock is on by default; a fast server can switch it off with [tests] suite_lock = false or BOSS_SUITE_LOCK=off. Run tests synchronously and do not leave background test processes behind; stop any test process before ending the turn." "$change" "$project"
 }
 
 # compose_apply_prompt <apply-cmd> <note> <lessons> <external> <commit> <yield>
@@ -2806,6 +2913,17 @@ boss_model_py() {
     printf '%s\n' "$dir/boss_model.py"
   elif [ -f "$dir/../lib/boss_model.py" ]; then
     printf '%s\n' "$dir/../lib/boss_model.py"
+  fi
+}
+
+# boss_process_py -- path of the process ownership/reaper helper.
+boss_process_py() {
+  local dir="${BIN_DIR:-}"
+  [ -n "$dir" ] || dir="$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")"
+  if [ -f "$dir/boss_process.py" ]; then
+    printf '%s\n' "$dir/boss_process.py"
+  elif [ -f "$dir/../lib/boss_process.py" ]; then
+    printf '%s\n' "$dir/../lib/boss_process.py"
   fi
 }
 
@@ -4204,15 +4322,33 @@ waiter_alive() {
   printf '%s' "$args" | grep -qE '(^|/)boss-waiter( |$)'
 }
 
-# kill_waiter <pid> -- stop a running waiter, if the pid really is a boss-waiter
+# kill_waiter <pid> -- stop a running waiter, if the pid really is a
+# boss-waiter. Sends TERM, waits briefly, escalates to KILL and verifies the
+# process is gone; returns nonzero only when a waiter survives.
 kill_waiter() {
-  local pid="$1"
+  local pid="$1" grace="${BOSS_WAITER_STOP_GRACE_S:-2}" ticks i=0
   [ -n "$pid" ] && [ "$pid" != "null" ] || return 0
-  if waiter_alive "$pid"; then
-    kill "$pid" 2>/dev/null || true
+  if ! waiter_alive "$pid"; then
     return 0
   fi
-  return 1
+  kill "$pid" 2>/dev/null || true
+  ticks="$(awk -v g="$grace" 'BEGIN { n = int(g / 0.05); if (n < 1) n = 1; print n }' 2>/dev/null || printf 20)"
+  case "$ticks" in ''|*[!0-9]*) ticks=20 ;; esac
+  while [ "$i" -lt "$ticks" ]; do
+    waiter_alive "$pid" || return 0
+    sleep 0.05
+    i=$((i + 1))
+  done
+  if waiter_alive "$pid"; then
+    kill -9 "$pid" 2>/dev/null || true
+    i=0
+    while [ "$i" -lt 40 ]; do
+      waiter_alive "$pid" || return 0
+      sleep 0.05
+      i=$((i + 1))
+    done
+  fi
+  ! waiter_alive "$pid"
 }
 
 # detach_waiter <state-file> -- start the waiter detached from this process so
@@ -4404,24 +4540,719 @@ detach_acp_event() {
   return 0
 }
 
+# --- Apply ownership, process reaping and session cleanup -----------------
+
+# new_apply_token <project> -- a unique ownership marker for one apply. The
+# project hash prefix lets doctor attribute marker-only orphans to a project
+# without matching generic process names.
+new_apply_token() {
+  local project="${1:-}" hash="000000000000" rand
+  if [ -n "$project" ]; then
+    hash="$(sha1_hex "$(canonical_path "$project")" 2>/dev/null || sha1_hex "$project" 2>/dev/null || true)"
+    hash="$(printf '%s' "${hash:-000000000000}" | cut -c1-12)"
+  fi
+  rand="$(python3 -c 'import secrets; print(secrets.token_hex(12))' 2>/dev/null || true)"
+  [ -n "$rand" ] || rand="$(date +%s)-$$-${RANDOM:-0}"
+  printf 'boss-%s-%s\n' "$hash" "$rand"
+}
+
+# state_ownership_token <state-file> -- the recorded marker, or empty.
+state_ownership_token() {
+  jq -r '.ownership.token // empty' "$1" 2>/dev/null || true
+}
+
+# state_record_session <state-file> <session-id> [<role>] -- append a session
+# id to the apply's ownership history without duplicating an identical entry.
+state_record_session() {
+  local f="$1" sid="${2:-}" role="${3:-apply}" lock tmp acquired=0 at
+  [ -n "$sid" ] && [ "$sid" != "null" ] || return 0
+  [ -f "$f" ] || return 0
+  lock="$(state_lock "$f")"
+  if lock_acquire "$lock"; then acquired=1; fi
+  tmp="$(mktemp)"
+  at="$(now_iso)"
+  if jq --arg id "$sid" --arg role "$role" --arg at "$at" '
+      .ownership = ((.ownership // {}) | if (.sessions | type) == "array" then . else .sessions = [] end)
+      | .ownership.sessions = (((.ownership.sessions // [])
+          | map(select((.id // "") != $id or (.role // "") != $role)))
+        + [{id: $id, role: $role, recorded_at: $at}])
+    ' "$f" >"$tmp" 2>/dev/null; then
+    mv "$tmp" "$f"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+  [ "$acquired" -eq 1 ] && lock_release "$lock"
+  return 0
+}
+
+# state_sessions_cleanup_ids <state-file> -- every recorded OpenCode session
+# id of an apply (ownership history plus legacy .acp.session_id), unique.
+state_sessions_cleanup_ids() {
+  jq -r '
+    ([ (.ownership.sessions // [])[]?.id, .acp.session_id // empty,
+       (if .session_id != null then .session_id else empty end) ]
+     | map(select(. != null and . != "" and . != "null"))
+     | unique | .[]) // empty' "$1" 2>/dev/null || true
+}
+
+# state_is_opencode_backed <state-file> -- whether the recorded session ids
+# belong to OpenCode rather than another agent.
+state_is_opencode_backed() {
+  jq -e '
+    ((.opencode_version // null) != null)
+    or ((.kind // "") == "opencode")
+    or (((.runner // "") | tostring | ascii_downcase | contains("opencode")))
+    or (((.acp.command // "") | tostring | ascii_downcase | contains("opencode")))
+    or ((((.ownership.sessions // []) | length) > 0) and ((.transport // "herdr") == "herdr") and ((.kind // "") == ""))
+  ' "$1" >/dev/null 2>&1
+}
+
+# state_mark_cleanup_incomplete <state-file> <mode> <error> <residuals-json>
+# [<backup-branch>] -- keep retryable residuals in the state after a failed
+# cleanup; the state is never deleted while this record exists.
+state_mark_cleanup_incomplete() {
+  local f="$1" mode="$2" error="$3" residuals="${4:-}" backup="${5:-}"
+  [ -f "$f" ] || return 0
+  [ -n "$residuals" ] || residuals='{}'
+  if ! printf '%s' "$residuals" | jq -e . >/dev/null 2>&1; then
+    residuals='{}'
+  fi
+  acp_update_state "$f" '
+    .cleanup = {
+      state: "incomplete",
+      mode: $mode,
+      last_error: $error,
+      residuals: $residuals,
+      at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))
+    } + (if $backup == "" then {} else {backup_branch: $backup} end)
+  ' --arg mode "$mode" --arg error "$error" --argjson residuals "$residuals" --arg backup "$backup"
+}
+
+# state_clear_cleanup <state-file> -- drop the incomplete-cleanup record.
+state_clear_cleanup() {
+  local f="$1"
+  [ -f "$f" ] || return 0
+  acp_update_state "$f" 'del(.cleanup)'
+}
+
+# state_owned_pids_csv <state-file> -- recorded supervisor/child pids for the
+# legacy fallback (without a marker) and for descendant discovery.
+state_owned_pids_csv() {
+  jq -r '[.acp.supervisor_pid, .acp.child_pid]
+    | map(select(. != null and . != "" and . != "null") | tostring)
+    | unique | join(",")' "$1" 2>/dev/null || true
+}
+
+boss_process_list_raw() {
+  local py out rc=0
+  py="$(boss_process_py)"
+  if [ -z "$py" ] || [ ! -f "$py" ]; then
+    printf '{"ok":false,"discovery_error":"boss_process.py missing","owned_count":0,"owned":[],"skipped_shared":[]}\n'
+    return 1
+  fi
+  out="$(python3 "$py" list "$@" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$out" ] || ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | jq -e '.ok == false' >/dev/null 2>&1; then
+      printf '%s\n' "$out"
+    else
+      printf '{"ok":false,"discovery_error":"process discovery unavailable","owned_count":0,"owned":[],"skipped_shared":[]}\n'
+    fi
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+boss_process_reap_raw() {
+  local py out rc=0
+  py="$(boss_process_py)"
+  if [ -z "$py" ] || [ ! -f "$py" ]; then
+    printf '{"ok":false,"discovery_error":"boss_process.py missing","stopped":[],"survivors":[{"pid":0,"cmd":"boss_process.py missing","evidence":"reaper_missing"}],"skipped_shared":[],"owned_count":0}\n'
+    return 1
+  fi
+  out="$(python3 "$py" reap "$@" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$out" ] || ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | jq -e '.ok == false' >/dev/null 2>&1; then
+      printf '%s\n' "$out"
+    else
+      printf '{"ok":false,"discovery_error":"process discovery unavailable","stopped":[],"survivors":[{"pid":0,"cmd":"process discovery unavailable","evidence":"discovery_error"}],"skipped_shared":[],"owned_count":0}\n'
+    fi
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# state_reap_list_json <state-file> -- list processes owned by an apply.
+state_reap_list_json() {
+  local f="$1" token pids wt
+  token="$(state_ownership_token "$f")"
+  pids="$(state_owned_pids_csv "$f")"
+  wt="$(jq -r '.worktree // empty' "$f" 2>/dev/null || true)"
+  if [ -n "$token" ]; then
+    if [ -n "$pids" ]; then
+      boss_process_list_raw --token "$token" --pids "$pids"
+    else
+      boss_process_list_raw --token "$token"
+    fi
+  elif [ -n "$pids" ] && [ -n "$wt" ]; then
+    boss_process_list_raw --pids "$pids" --pid-match acp --worktree "$wt"
+  elif [ -n "$pids" ]; then
+    boss_process_list_raw --pids "$pids" --pid-match acp
+  elif [ -n "$wt" ]; then
+    boss_process_list_raw --worktree "$wt"
+  else
+    printf '{"owned_count":0,"owned":[],"skipped_shared":[]}\n'
+  fi
+}
+
+# state_reap_json <state-file> [<grace>] -- reap every process owned by an
+# apply (marker plus recorded pids; a legacy state without a marker falls back
+# to its recorded pids and worktree directory).
+state_reap_json() {
+  local f="$1" grace="${2:-${BOSS_REAP_GRACE_S:-5}}" token pids wt
+  token="$(state_ownership_token "$f")"
+  pids="$(state_owned_pids_csv "$f")"
+  wt="$(jq -r '.worktree // empty' "$f" 2>/dev/null || true)"
+  if [ -n "$token" ]; then
+    if [ -n "$pids" ]; then
+      boss_process_reap_raw --token "$token" --pids "$pids" --grace "$grace"
+    else
+      boss_process_reap_raw --token "$token" --grace "$grace"
+    fi
+  elif [ -n "$pids" ] && [ -n "$wt" ]; then
+    boss_process_reap_raw --pids "$pids" --pid-match acp --worktree "$wt" --grace "$grace"
+  elif [ -n "$pids" ]; then
+    boss_process_reap_raw --pids "$pids" --pid-match acp --grace "$grace"
+  elif [ -n "$wt" ]; then
+    boss_process_reap_raw --worktree "$wt" --grace "$grace"
+  else
+    printf '{"stopped":[],"survivors":[],"skipped_shared":[],"owned_count":0}\n'
+  fi
+}
+
+# boss_stop_apply_owned <state-file> [<command>] -- stop the apply's complete
+# owned process tree (graceful supervisor finish for ACP, TERM->wait->KILL and
+# verification for all), setting BOSS_STOP_RESULT_JSON. Returns 1 when any
+# process survives or the supervisor cannot be verified gone.
+BOSS_STOP_RESULT_JSON='{"stopped":[],"survivors":[],"skipped_shared":[],"owned_count":0}'
+boss_stop_apply_owned() {
+  local f="$1" command="${2:-finish}" out survivors supervisor_left=0
+  BOSS_STOP_RESULT_JSON='{"stopped":[],"survivors":[],"skipped_shared":[],"owned_count":0}'
+  [ -f "$f" ] || return 0
+  if acp_is_acp "$f"; then
+    if ! acp_stop_supervisor "$f" "$command"; then
+      supervisor_left=1
+    fi
+  else
+    BOSS_STOP_RESULT_JSON="$(state_reap_json "$f" "${BOSS_REAP_GRACE_S:-5}")"
+  fi
+  out="${BOSS_STOP_RESULT_JSON:-}"
+  if [ -z "$out" ] || ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+    out='{"stopped":[],"survivors":[{"pid":0,"cmd":"stop_result_unavailable"}],"skipped_shared":[],"owned_count":0}'
+    BOSS_STOP_RESULT_JSON="$out"
+  fi
+  survivors="$(printf '%s' "$out" | jq -r '.survivors // [] | length' 2>/dev/null || printf 1)"
+  [ "$survivors" = "0" ] && [ "$supervisor_left" -eq 0 ]
+}
+
+# --- Verified worktree and branch removal ---------------------------------
+
+# boss_git_common_dir <project> -- absolute git common directory, or empty.
+boss_git_common_dir() {
+  local project="$1" common
+  common="$(git -C "$project" rev-parse --git-common-dir 2>/dev/null || true)"
+  [ -n "$common" ] || return 1
+  case "$common" in
+    /*) canonical_path "$common" ;;
+    *) canonical_path "$project/$common" ;;
+  esac
+}
+
+# boss_worktree_canonical_ok <project> <worktree> <branch> -- 0 only for a
+# canonical boss worktree path of this project. The expected path is derived
+# from the project hash and the normalized change name; an arbitrary path is
+# never eligible for rm -rf or verified removal.
+boss_worktree_canonical_ok() {
+  local project="$1" worktree="$2" branch="${3:-}" change expected_raw expected_canon
+  local wt_canon project_canon
+  [ -n "$project" ] && [ -n "$worktree" ] || return 1
+  case "$branch" in
+    refs/heads/boss/*) change="${branch#refs/heads/boss/}" ;;
+    boss/*) change="${branch#boss/}" ;;
+    *) change="$(basename "$worktree")" ;;
+  esac
+  change="$(normalize_name "$change")"
+  [ -n "$change" ] || return 1
+  wt_canon="$(canonical_path "$worktree")"
+  expected_raw="$(canonical_path "$(worktree_path_for "$project" "$change")")"
+  project_canon="$(canonical_path "$project")"
+  expected_canon="$(canonical_path "$(worktree_path_for "$project_canon" "$change")")"
+  [ "$wt_canon" = "$expected_raw" ] || [ "$wt_canon" = "$expected_canon" ]
+}
+
+# boss_git_worktree_registered <project> <path> -- 0 when git worktree list
+# still records the path (either the literal or canonical spelling).
+boss_git_worktree_registered() {
+  local project="$1" path="$2" wt_canon line entry entry_canon
+  wt_canon="$(canonical_path "$path")"
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*)
+        entry="${line#worktree }"
+        entry_canon="$(canonical_path "$entry")"
+        if [ "$entry" = "$path" ] || [ "$entry_canon" = "$wt_canon" ]; then
+          return 0
+        fi
+        ;;
+    esac
+  done < <(git -C "$project" worktree list --porcelain 2>/dev/null || true)
+  return 1
+}
+
+# boss_git_worktree_admin_remove_target <project> <worktree> -- remove only
+# the git admin directory whose gitdir points at this worktree's .git, never a
+# repo-wide prune and never another project's registration.
+boss_git_worktree_admin_remove_target() {
+  local project="$1" worktree="$2" common admin gitdir target_dir wt_canon
+  common="$(boss_git_common_dir "$project" 2>/dev/null || true)"
+  [ -n "$common" ] && [ -d "$common/worktrees" ] || return 0
+  wt_canon="$(canonical_path "$worktree")"
+  for admin in "$common/worktrees"/*; do
+    [ -d "$admin" ] || continue
+    [ -f "$admin/gitdir" ] || continue
+    gitdir="$(head -n 1 "$admin/gitdir" 2>/dev/null | sed -e 's/^gitdir:[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    [ -n "$gitdir" ] || continue
+    target_dir="$(dirname "$(canonical_path "$gitdir")")"
+    if [ "$target_dir" = "$wt_canon" ]; then
+      rm -rf -- "$admin" 2>/dev/null || true
+    fi
+  done
+}
+
+# boss_worktree_remove_verified <project> <worktree> <branch> <workspace>
+# [<state-file>] -- stop owned processes first, capture Herdr/git errors,
+# remove the worktree and branch, verify directory/registration/branch absence
+# and print structured facts:
+# {worktree_removed, branch_removed, worktree_present, branch_present,
+#  herdr_removed, detail}. Never runs a global 'git worktree prune' and only
+# uses rm -rf on a verified canonical boss worktree path of this project.
+boss_worktree_remove_verified() {
+  local project="$1" worktree="$2" branch="${3:-}" workspace="${4:-}" state_file="${5:-}"
+  local wt_canon wt_root project_canon hash_raw hash_canon detail="" herdr_removed=false
+  local out out2 rc worktree_present=false branch_present=false
+  local canonical_ok=0 common="" wt_common=""
+  project_canon="$(canonical_path "$project")"
+  wt_canon="$(canonical_path "$worktree")"
+  wt_root="$(canonical_path "$BOSS_WORKTREES_DIR")"
+  hash_raw="$(sha1_hex "$project" 2>/dev/null || true)"
+  hash_canon="$(sha1_hex "$project_canon" 2>/dev/null || true)"
+  if [ -n "$worktree" ]; then
+    case "$wt_canon/" in
+      "$wt_root/$hash_raw/"*|"$wt_root/$hash_canon/"*) canonical_ok=1 ;;
+    esac
+  fi
+  if [ "$canonical_ok" -eq 1 ] && boss_worktree_canonical_ok "$project" "$worktree" "$branch"; then
+    canonical_ok=1
+  else
+    canonical_ok=0
+  fi
+  if [ "$canonical_ok" -ne 1 ]; then
+    detail="not a canonical boss worktree path for this project"
+  fi
+  # Stop the apply's owned tree first; never remove a worktree under a live
+  # process that could still write into it.
+  if [ -n "$state_file" ] && [ -f "$state_file" ]; then
+    if ! boss_stop_apply_owned "$state_file" finish; then
+      detail="${detail:+$detail; }owned processes remain: $(printf '%s' "$BOSS_STOP_RESULT_JSON" | jq -c '.survivors // []' 2>/dev/null || printf '[]')"
+      worktree_present=false
+      [ -e "$worktree" ] && worktree_present=true
+      boss_git_worktree_registered "$project" "$worktree" && worktree_present=true
+      branch_present=false
+      if [ -n "$branch" ] && git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1; then
+        branch_present=true
+      fi
+      printf '%s' "$(jq -nc --argjson wr false --argjson br false \
+        --argjson wp "$worktree_present" --argjson bp "$branch_present" \
+        --argjson hr false --arg detail "$detail" \
+        '{worktree_removed: $wr, branch_removed: $br, worktree_present: $wp,
+          branch_present: $bp, herdr_removed: $hr, detail: $detail}')"
+      return 1
+    fi
+  fi
+  if [ "$canonical_ok" -ne 1 ]; then
+    worktree_present=false
+    [ -e "$worktree" ] && worktree_present=true
+    boss_git_worktree_registered "$project" "$worktree" && worktree_present=true
+    branch_present=false
+    if [ -n "$branch" ] && git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1; then
+      branch_present=true
+    fi
+    printf '%s' "$(jq -nc --argjson wp "$worktree_present" --argjson bp "$branch_present" --arg detail "$detail" \
+      '{worktree_removed: false, branch_removed: false, worktree_present: $wp,
+        branch_present: $bp, herdr_removed: false, detail: $detail}')"
+    return 1
+  fi
+
+  common="$(boss_git_common_dir "$project" 2>/dev/null || true)"
+  # Herdr removal is attempted first, but its failure is not hidden: git and
+  # the filesystem checks below still run and the detail names the error.
+  HERDR_WORKTREE_REMOVE_OUTPUT=""
+  if herdr_worktree_remove "$project" "$worktree" "$workspace"; then
+    herdr_removed=true
+  else
+    detail="${detail:+$detail; }herdr_remove_failed: ${HERDR_WORKTREE_REMOVE_OUTPUT:-unknown}"
+  fi
+
+  # git worktree remove (with a second force path after unlock). A failed git
+  # removal is kept as a residual fact: the canonical rm -rf fallback is only
+  # used after git itself accepted the removal, never to mask a git failure.
+  local git_remove_failed=0
+  if [ -d "$worktree" ] || boss_git_worktree_registered "$project" "$worktree"; then
+    out="$(git -C "$project" worktree remove --force "$worktree" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      git -C "$project" worktree unlock "$worktree" >/dev/null 2>&1 || true
+      out2="$(git -C "$project" worktree remove --force --force "$worktree" 2>&1)"
+      rc=$?
+      if [ "$rc" -ne 0 ]; then
+        git_remove_failed=1
+        out="$(printf '%s' "$out" | tr '\n' ' ') ${out2:-}"
+        detail="${detail:+$detail; }git_worktree_remove_failed: ${out:0:500}"
+      fi
+    fi
+  fi
+
+  # Verify the directory before any rm -rf fallback: canonical path, project
+  # identity (git common dir from the worktree when it still exists).
+  if [ "$git_remove_failed" -eq 0 ] && { [ -e "$worktree" ] || [ -L "$worktree" ]; }; then
+    wt_common="$(git -C "$worktree" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [ -n "$wt_common" ]; then
+      case "$wt_common" in
+        /*) wt_common="$(canonical_path "$wt_common")" ;;
+        *) wt_common="$(canonical_path "$worktree/$wt_common")" ;;
+      esac
+    fi
+    if [ "$canonical_ok" -eq 1 ] && [ -n "$common" ] && [ -n "$wt_common" ] \
+       && [ "$wt_common" = "$common" ]; then
+      # rm -rf is only allowed once the canonical path and project hash and
+      # basename have all been verified above.
+      rm -rf -- "$wt_canon" 2>/dev/null || detail="${detail:+$detail; }rm_rf_failed"
+    else
+      detail="${detail:+$detail; }worktree_common_dir_mismatch"
+    fi
+  fi
+  # Remove targeted stale metadata only (admin dir for this exact worktree)
+  # when removal did not fail; never mask a git failure with metadata surgery.
+  if [ "$git_remove_failed" -eq 0 ] \
+     && { boss_git_worktree_registered "$project" "$worktree" || [ ! -e "$worktree" ]; }; then
+    boss_git_worktree_admin_remove_target "$project" "$worktree"
+  fi
+  if [ -d "$(dirname "$wt_canon")" ] \
+     && { [ "$(canonical_path "$(dirname "$wt_canon")")" = "$(canonical_path "$wt_root/$hash_raw")" ] \
+          || [ "$(canonical_path "$(dirname "$wt_canon")")" = "$(canonical_path "$wt_root/$hash_canon")" ]; }; then
+    rmdir "$(dirname "$wt_canon")" 2>/dev/null || true
+  fi
+
+  worktree_present=false
+  if [ -e "$worktree" ] || [ -L "$worktree" ]; then worktree_present=true; fi
+  if boss_git_worktree_registered "$project" "$worktree"; then worktree_present=true; fi
+  branch_present=false
+  if [ -n "$branch" ] && git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1; then
+    branch_present=true
+  fi
+
+  # Only delete the branch after the worktree path and registration are gone.
+  if [ "$worktree_present" = false ] && [ -n "$branch" ] && [ "$branch_present" = true ]; then
+    out="$(git -C "$project" branch -D "$branch" 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      detail="${detail:+$detail; }git_branch_delete_failed: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-500)"
+    fi
+    branch_present=false
+    if git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1; then
+      branch_present=true
+    fi
+  fi
+  local worktree_removed=false branch_removed=false
+  [ "$worktree_present" = false ] && worktree_removed=true
+  if [ -z "$branch" ] || [ "$branch_present" = false ]; then branch_removed=true; fi
+  if [ "$worktree_present" = true ] && [ -z "$detail" ]; then
+    detail="worktree is still present"
+  fi
+  if [ "$branch_present" = true ] && [ -z "$detail" ]; then
+    detail="branch is still present"
+  fi
+  if [ "$herdr_removed" = false ] && [ -z "$detail" ]; then
+    detail="herdr removal failed"
+  fi
+  printf '%s' "$(jq -nc --argjson wr "$worktree_removed" --argjson br "$branch_removed" \
+    --argjson wp "$worktree_present" --argjson bp "$branch_present" \
+    --argjson hr "$herdr_removed" --arg detail "$detail" \
+    '{worktree_removed: $wr, branch_removed: $br, worktree_present: $wp,
+      branch_present: $bp, herdr_removed: $hr, detail: $detail}')"
+  [ "$worktree_removed" = true ] && [ "$branch_removed" = true ] && [ "$herdr_removed" = true ]
+}
+
+# --- OpenCode session store helpers --------------------------------------
+
+# opencode_session_list_json [<cwd>] -- list stored sessions once, bounded.
+# Prints a compact JSON array and returns nonzero (fail closed) when listing
+# fails or returns something other than a JSON array/object.
+opencode_session_list_json() {
+  local cwd="${1:-}" out rc=0 dir timeout
+  dir="${cwd:-$PWD}"
+  [ -d "$dir" ] || dir="${HOME:-/}"
+  timeout="${BOSS_OPENCODE_SESSION_TIMEOUT_S:-30}"
+  if ! command -v opencode >/dev/null 2>&1; then
+    return 1
+  fi
+  out="$(cd "$dir" 2>/dev/null && run_with_deadline "$timeout" opencode session list --format json 2>/dev/null)" || rc=$?
+  [ "$rc" -eq 0 ] || return 1
+  [ -n "$out" ] || return 1
+  if printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -c '.'
+    return 0
+  fi
+  if printf '%s' "$out" | jq -e '(.sessions | type) == "array"' >/dev/null 2>&1; then
+    printf '%s' "$out" | jq -c '.sessions'
+    return 0
+  fi
+  return 1
+}
+
+# opencode_session_error_not_found <text> -- 0 when an OpenCode API/CLI error
+# means the session is already absent (404 / SessionNotFoundError). Cleanup
+# treats that as already cleaned so retries converge.
+opencode_session_error_not_found() {
+  printf '%s' "$1" | grep -Eiq 'sessionnotfound|404|not[[:space:]_-]*found|no such session|does not exist'
+}
+
+# opencode_session_abort <id> [<cwd>] -- abort one session in the shared server.
+# A not-found/404 response means the session is already gone and succeeds.
+opencode_session_abort() {
+  local id="$1" cwd="${2:-}" dir timeout rc=0 out
+  dir="${cwd:-$PWD}"
+  [ -d "$dir" ] || dir="${HOME:-/}"
+  timeout="${BOSS_OPENCODE_SESSION_TIMEOUT_S:-30}"
+  out="$( cd "$dir" 2>/dev/null || exit 1
+    run_with_deadline "$timeout" opencode api post "/api/session/$id/abort" 2>&1 )" || rc=$?
+  OPENCODE_SESSION_LAST_OUTPUT="$out"
+  if [ "$rc" -ne 0 ] && opencode_session_error_not_found "$out"; then
+    return 0
+  fi
+  return "$rc"
+}
+
+# opencode_session_delete <id> [<cwd>] -- delete one session from the store.
+# A not-found/404 response means the session is already gone and succeeds.
+opencode_session_delete() {
+  local id="$1" cwd="${2:-}" dir timeout rc=0 out
+  dir="${cwd:-$PWD}"
+  [ -d "$dir" ] || dir="${HOME:-/}"
+  timeout="${BOSS_OPENCODE_SESSION_TIMEOUT_S:-30}"
+  out="$( cd "$dir" 2>/dev/null || exit 1
+    run_with_deadline "$timeout" opencode session delete "$id" 2>&1 )" || rc=$?
+  OPENCODE_SESSION_LAST_OUTPUT="$out"
+  if [ "$rc" -ne 0 ] && opencode_session_error_not_found "$out"; then
+    return 0
+  fi
+  return "$rc"
+}
+
+# opencode_sessions_cleanup_ids <cwd> <id>... -- stop processes carrying a
+# recorded session id, skip ids already absent from a fresh session list,
+# abort and delete the rest (treating not-found/404 as already cleaned), then
+# verify absence with a final list. Prints a structured result and returns 1
+# on any failure.
+opencode_sessions_cleanup_ids() {
+  local cwd="$1"; shift
+  local ids_csv="" id abort_ok delete_ok cleaned='[]' failed='[]' remaining='[]'
+  local reap_out reap_survivors list_out list_rc=0 initial_list initial_rc=0 error_text="" timeout
+  if [ "$#" -eq 0 ]; then
+    printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[]}\n'
+    return 0
+  fi
+  ids_csv="$(printf '%s\n' "$@" | paste -sd, - 2>/dev/null || printf '%s' "$*" | tr ' ' ',')"
+  reap_out="$(boss_process_reap_raw --session-ids "$ids_csv" --grace "${BOSS_REAP_GRACE_S:-2}")"
+  reap_survivors="$(printf '%s' "$reap_out" | jq -r '.survivors // [] | length' 2>/dev/null || printf 1)"
+  if [ "$reap_survivors" != "0" ]; then
+    printf '%s' "$reap_out" | jq -c --arg error "session processes survived" \
+      '{ok:false,cleaned:[],failed:[{id:"",error:$error,processes: (.survivors // [])}],remaining:[]}' 2>/dev/null \
+      || printf '{"ok":false,"cleaned":[],"failed":[{"id":"","error":"session processes survived"}],"remaining":[]}\n'
+    return 1
+  fi
+  # The initial list also detects sessions that were already deleted (for
+  # example by a previous cleanup whose worktree removal then failed).
+  initial_list="$(opencode_session_list_json "$cwd")" || initial_rc=$?
+  if [ "$initial_rc" -ne 0 ]; then
+    printf '{"ok":false,"cleaned":[],"failed":[{"id":"","error":"session_list_failed"}],"remaining":[]}\n'
+    return 1
+  fi
+  for id in "$@"; do
+    [ -n "$id" ] || continue
+    if ! printf '%s' "$initial_list" | jq -e --arg id "$id" \
+        '[.[]? | select((.id // "") == $id)] | length > 0' >/dev/null 2>&1; then
+      cleaned="$(printf '%s' "$cleaned" | jq -c --arg id "$id" '. + [$id]')"
+      continue
+    fi
+    abort_ok=1
+    delete_ok=1
+    if ! opencode_session_abort "$id" "$cwd"; then
+      abort_ok=0
+      failed="$(printf '%s' "$failed" | jq -c --arg id "$id" --arg e "abort_failed" '. + [{id:$id,error:$e}]')"
+      continue
+    fi
+    if ! opencode_session_delete "$id" "$cwd"; then delete_ok=0; fi
+    if [ "$abort_ok" -eq 1 ] && [ "$delete_ok" -eq 1 ]; then
+      cleaned="$(printf '%s' "$cleaned" | jq -c --arg id "$id" '. + [$id]')"
+    else
+      error_text=""
+      [ "$abort_ok" -eq 1 ] || error_text="abort_failed"
+      if [ "$delete_ok" -eq 0 ]; then
+        error_text="${error_text:+$error_text,}delete_failed"
+      fi
+      failed="$(printf '%s' "$failed" | jq -c --arg id "$id" --arg e "$error_text" '. + [{id:$id,error:$e}]')"
+    fi
+  done
+  # Verify absence with a fresh list; a list failure leaves the result failed
+  # (fail closed, never claim the session is gone without proof).
+  list_out="$(opencode_session_list_json "$cwd")" || list_rc=$?
+  if [ "$list_rc" -ne 0 ]; then
+    printf '%s' "$failed" | jq -e 'length > 0' >/dev/null 2>&1 \
+      || failed="$(printf '%s' "$failed" | jq -c '. + [{id:"",error:"session_list_failed"}]')"
+    printf '{"ok":false,"cleaned":%s,"failed":%s,"remaining":[]}\n' "$cleaned" "$failed"
+    return 1
+  fi
+  for id in "$@"; do
+    [ -n "$id" ] || continue
+    if printf '%s' "$list_out" | jq -e --arg id "$id" \
+        '[.[]? | select((.id // "") == $id)] | length > 0' >/dev/null 2>&1; then
+      remaining="$(printf '%s' "$remaining" | jq -c --arg id "$id" '. + [$id]')"
+      if ! printf '%s' "$failed" | jq -e --arg id "$id" \
+          '[.[]? | select((.id // "") == $id)] | length > 0' >/dev/null 2>&1; then
+        failed="$(printf '%s' "$failed" | jq -c --arg id "$id" '. + [{id:$id,error:"still_present"}]')"
+      fi
+    fi
+  done
+  if [ "$(printf '%s' "$failed" | jq 'length' 2>/dev/null || printf 1)" = "0" ] \
+     && [ "$(printf '%s' "$remaining" | jq 'length' 2>/dev/null || printf 1)" = "0" ]; then
+    printf '{"ok":true,"cleaned":%s,"failed":[],"remaining":[]}\n' "$cleaned"
+    return 0
+  fi
+  printf '{"ok":false,"cleaned":%s,"failed":%s,"remaining":%s}\n' "$cleaned" "$failed" "$remaining"
+  return 1
+}
+
+# opencode_apply_sessions_cleanup <state-file> -- abort/delete every recorded
+# session of an OpenCode-backed apply and verify absence. Prints JSON.
+opencode_apply_sessions_cleanup() {
+  local f="$1" ids=() id cwd project worktree
+  if [ ! -f "$f" ]; then
+    printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[]}\n'
+    return 0
+  fi
+  while IFS= read -r id; do
+    [ -n "$id" ] && ids+=("$id")
+  done < <(state_sessions_cleanup_ids "$f")
+  if [ "${#ids[@]}" -eq 0 ]; then
+    printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[]}\n'
+    return 0
+  fi
+  state_is_opencode_backed "$f" || {
+    printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[],"skipped":"not_opencode"}\n'
+    return 0
+  }
+  project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+  worktree="$(jq -r '.worktree // .acp.apply_root // empty' "$f" 2>/dev/null || true)"
+  cwd="$project"
+  [ -n "$worktree" ] && [ -d "$worktree" ] && cwd="$worktree"
+  [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
+  opencode_sessions_cleanup_ids "$cwd" "${ids[@]}"
+}
+
+# opencode_sidecar_sessions_cleanup <sidecar-file> -- abort/delete the recorded
+# session of a review or plan sidecar. A sidecar without a session id (or a
+# non-OpenCode engine) is a no-op success.
+opencode_sidecar_sessions_cleanup() {
+  local f="$1" sid engine runner project root cwd
+  [ -f "$f" ] || { printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[]}\n'; return 0; }
+  sid="$(jq -r '.session_id // empty' "$f" 2>/dev/null || true)"
+  engine="$(jq -r '.engine // empty' "$f" 2>/dev/null || true)"
+  runner="$(jq -r '.runner // empty' "$f" 2>/dev/null || true)"
+  if [ -z "$sid" ] || [ "$sid" = "null" ]; then
+    printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[]}\n'
+    return 0
+  fi
+  if [ -n "$engine" ] && [ "$engine" != "opencode" ] \
+     && ! printf '%s' "$runner" | grep -qi 'opencode'; then
+    printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[],"skipped":"not_opencode"}\n'
+    return 0
+  fi
+  project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+  root="$(jq -r '.review_root // .project // empty' "$f" 2>/dev/null || true)"
+  cwd="$root"
+  [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$project"
+  [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
+  opencode_sessions_cleanup_ids "$cwd" "$sid"
+}
+
 # acp_stop_supervisor <state-file> [<command>] -- ask the supervisor to close
-# its session and exit; fall back to a signal when the socket is unreachable.
+# its session and exit, wait for the pid to disappear, escalate TERM -> KILL,
+# then reap every remaining owned process and verify it is gone. Sets
+# BOSS_STOP_RESULT_JSON; returns 1 when the supervisor or an owned process
+# survives.
 acp_stop_supervisor() {
-  local f="$1" command="${2:-finish}" socket pid out
+  local f="$1" command="${2:-finish}" socket pid out i ticks
+  local budget stop_timeout wait_ticks term_ticks kill_ticks reap_out survivors
+  BOSS_STOP_RESULT_JSON='{"stopped":[],"survivors":[],"skipped_shared":[],"owned_count":0}'
   [ -f "$f" ] || return 0
   acp_is_acp "$f" || return 0
   socket="$(jq -r '.acp.control_socket // empty' "$f" 2>/dev/null || true)"
   pid="$(acp_supervisor_pid "$f")"
   if [ -n "$socket" ] && [ -S "$socket" ]; then
     out="$(acp_control_send "$socket" "$(jq -nc --arg c "$command" '{command: $c}')" 20 || true)"
-    if [ "$(printf '%s' "$out" | jq -r '.ok // false' 2>/dev/null || printf false)" = "true" ]; then
-      return 0
-    fi
   fi
-  if acp_pid_alive "$pid"; then
+  budget="${BOSS_ACP_SHUTDOWN_BUDGET_S:-15}"
+  case "$budget" in ''|*[!0-9.]*) budget=15 ;; esac
+  stop_timeout="${BOSS_ACP_STOP_TIMEOUT_S:-$(awk -v b="$budget" 'BEGIN { v = b + 5; if (v < 3) v = 3; print v }' 2>/dev/null || printf 20)}"
+  case "$stop_timeout" in ''|*[!0-9.]*) stop_timeout=20 ;; esac
+  ticks="$(awk -v t="$stop_timeout" 'BEGIN { n = int(t / 0.05); if (n < 1) n = 1; print n }' 2>/dev/null || printf 400)"
+  case "$ticks" in ''|*[!0-9]*) ticks=400 ;; esac
+  i=0
+  if [ -n "$pid" ] && acp_pid_alive "$pid"; then
+    while [ "$i" -lt "$ticks" ] && acp_pid_alive "$pid"; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+  fi
+  if [ -n "$pid" ] && acp_pid_alive "$pid"; then
     kill "$pid" 2>/dev/null || true
+    term_ticks="${BOSS_ACP_STOP_GRACE_S:-3}"
+    term_ticks="$(awk -v t="$term_ticks" 'BEGIN { n = int(t / 0.05); if (n < 1) n = 1; print n }' 2>/dev/null || printf 60)"
+    case "$term_ticks" in ''|*[!0-9]*) term_ticks=60 ;; esac
+    i=0
+    while [ "$i" -lt "$term_ticks" ] && acp_pid_alive "$pid"; do
+      sleep 0.05
+      i=$((i + 1))
+    done
   fi
-  return 0
+  if [ -n "$pid" ] && acp_pid_alive "$pid"; then
+    kill -9 "$pid" 2>/dev/null || true
+    kill_ticks=40
+    i=0
+    while [ "$i" -lt "$kill_ticks" ] && acp_pid_alive "$pid"; do
+      sleep 0.05
+      i=$((i + 1))
+    done
+  fi
+  reap_out="$(state_reap_json "$f" "${BOSS_REAP_GRACE_S:-2}")"
+  BOSS_STOP_RESULT_JSON="$reap_out"
+  if [ -n "$pid" ] && acp_pid_alive "$pid"; then
+    BOSS_STOP_RESULT_JSON="$(printf '%s' "$reap_out" | jq -c --argjson pid "$pid" \
+      '.survivors = ((.survivors // []) + [{pid: $pid, cmd: "boss-acp supervisor"}])' 2>/dev/null || printf '%s' "$reap_out")"
+  fi
+  survivors="$(printf '%s' "$BOSS_STOP_RESULT_JSON" | jq -r '.survivors // [] | length' 2>/dev/null || printf 1)"
+  [ "$survivors" = "0" ]
 }
 
 # boss_deliver <state-file> <text> <state> -- record the wake durably, then

@@ -6,6 +6,9 @@
 # project is touched. The installer tests use a separate temporary HOME.
 
 set -u
+# Keep the project suite deterministic when the caller (boss test) was started
+# with a lock override; individual lock tests set BOSS_SUITE_LOCK per command.
+unset BOSS_SUITE_LOCK
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 # Physical TMP: the runtime keys state files on the canonical project path, and
@@ -56,6 +59,15 @@ check_not_contains() {
     *"$needle"*) bad "$name: '$needle' unexpectedly present in '$haystack'" ;;
     *) ok ;;
   esac
+}
+
+# process_running <pid> -- 0 when the pid is alive and not a zombie.
+process_running() {
+  local pid="$1" st
+  [ -n "$pid" ] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  st="$(ps -o stat= -p "$pid" 2>/dev/null | tr -d ' ' | cut -c1)"
+  [ "$st" != "Z" ]
 }
 
 # check_order <name> <first> <second> <haystack> -- first must appear before
@@ -148,6 +160,74 @@ case "${1:-} ${2:-}" in
     else
       exit 1
     fi
+    ;;
+  "api post")
+    if [ -n "${OPENCODE_STUB_SESSION_LOG:-}" ]; then
+      printf 'abort %s\n' "${3:-}" >>"$OPENCODE_STUB_SESSION_LOG"
+    fi
+    if [ "${OPENCODE_STUB_SESSION_ABORT_FAIL:-0}" = "1" ]; then
+      exit 1
+    fi
+    case " ${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-} " in
+      *" ${3##*/} "*) exit 1 ;;
+    esac
+    case " ${OPENCODE_STUB_SESSION_ABORT_NOT_FOUND_IDS:-} " in
+      *" ${3##*/} "*)
+        printf '{"error":{"code":"SessionNotFoundError","message":"session not found","status":404}}\n' >&2
+        exit 1
+        ;;
+    esac
+    if [ -n "${OPENCODE_STUB_SESSION_STORE:-}" ] && [ -f "$OPENCODE_STUB_SESSION_STORE" ] \
+       && ! jq -e --arg id "${3##*/}" 'any(.[]?; (.id // "") == $id)' "$OPENCODE_STUB_SESSION_STORE" >/dev/null 2>&1; then
+      printf '{"error":{"code":"SessionNotFoundError","message":"session not found","status":404}}\n' >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+  "session list")
+    if [ -n "${OPENCODE_STUB_SESSION_LOG:-}" ]; then
+      printf 'list\n' >>"$OPENCODE_STUB_SESSION_LOG"
+    fi
+    if [ "${OPENCODE_STUB_SESSION_LIST_FAIL:-0}" = "1" ]; then
+      exit 1
+    fi
+    if [ -n "${OPENCODE_STUB_SESSION_STORE:-}" ] && [ -f "$OPENCODE_STUB_SESSION_STORE" ]; then
+      cat "$OPENCODE_STUB_SESSION_STORE"
+    elif [ -n "${OPENCODE_STUB_SESSIONS_JSON:-}" ]; then
+      printf '%s\n' "$OPENCODE_STUB_SESSIONS_JSON"
+    else
+      printf '[]\n'
+    fi
+    ;;
+  "session delete")
+    if [ -n "${OPENCODE_STUB_SESSION_LOG:-}" ]; then
+      printf 'delete %s\n' "${3:-}" >>"$OPENCODE_STUB_SESSION_LOG"
+    fi
+    if [ "${OPENCODE_STUB_SESSION_DELETE_FAIL:-0}" = "1" ]; then
+      exit 1
+    fi
+    case " ${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-} " in
+      *" ${3:-} "*) exit 1 ;;
+    esac
+    if [ -n "${OPENCODE_STUB_SESSION_STORE:-}" ] && [ -f "$OPENCODE_STUB_SESSION_STORE" ]; then
+      if ! jq -e --arg id "${3:-}" 'any(.[]?; (.id // "") == $id)' "$OPENCODE_STUB_SESSION_STORE" >/dev/null 2>&1; then
+        printf '{"error":{"code":"SessionNotFoundError","message":"session not found","status":404}}\n' >&2
+        exit 1
+      fi
+      tmp="$OPENCODE_STUB_SESSION_STORE.tmp.$$"
+      if jq -c --arg id "${3:-}" 'map(select((.id // "") != $id))' "$OPENCODE_STUB_SESSION_STORE" >"$tmp" 2>/dev/null; then
+        mv "$tmp" "$OPENCODE_STUB_SESSION_STORE"
+      else
+        rm -f "$tmp"
+      fi
+    fi
+    case " ${OPENCODE_STUB_SESSION_DELETE_NOT_FOUND_IDS:-} " in
+      *" ${3:-} "*)
+        printf '{"error":{"code":"SessionNotFoundError","message":"session not found","status":404}}\n' >&2
+        exit 1
+        ;;
+    esac
+    exit 0
     ;;
   *) exit 0 ;;
 esac
@@ -426,6 +506,10 @@ case "${1:-} ${2:-}" in
     printf '{"result":{"workspaces":%s}}\n' "$ws_json"
     ;;
   "tab list")
+    if [ "${HERDR_TAB_LIST_FAIL:-0}" = "1" ]; then
+      printf '%s\n' '{"error":{"code":"tab_list_failed","message":"stub tab list failure"}}'
+      exit 1
+    fi
     ws=""
     i=3
     while [ "$i" -le "$#" ]; do
@@ -444,6 +528,10 @@ case "${1:-} ${2:-}" in
     ;;
   "tab get")
     id="${3:-}"
+    if [ "${HERDR_TAB_GET_FAIL:-0}" = "1" ]; then
+      printf '%s\n' '{"error":{"code":"tab_get_failed","message":"stub tab get failure"}}'
+      exit 1
+    fi
     case " ${HERDR_DEAD_TABS:-} " in
       *" $id "*) exit 1 ;;
     esac
@@ -514,6 +602,10 @@ case "${1:-} ${2:-}" in
       if [ -n "${HERDR_WORKTREE_REMOVE_LOG:-}" ]; then
         printf '%s\n' "$*" >>"$HERDR_WORKTREE_REMOVE_LOG"
       fi
+      if [ "${HERDR_WORKTREE_REMOVE_FAIL:-0}" = "1" ]; then
+        printf '%s\n' '{"error":{"code":"worktree_remove_failed","message":"stub remove failure"}}'
+        exit 1
+      fi
       if [ "$seen_cwd" -eq 1 ] || [ "$seen_path" -eq 1 ]; then
         if [ "$seen_cwd" -eq 1 ]; then printf '%s\n' 'unknown option: --cwd'
         else printf '%s\n' 'unknown option: --path'; fi
@@ -562,7 +654,33 @@ cat >"$BIN/fake_acp_agent.py" <<'PYEOF'
 """Fake ACP agent for the boss regression suite."""
 import json
 import os
+import subprocess
 import sys
+
+DETACHED_SPAWNED = False
+
+
+def spawn_detached(path):
+    global DETACHED_SPAWNED
+    if not path:
+        return
+    try:
+        import signal
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(90)"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=os.environ.copy(),
+            close_fds=True,
+        )
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(str(child.pid) + "\n")
+        DETACHED_SPAWNED = True
+    except Exception:
+        pass
 
 MODE = os.environ.get("FAKE_ACP_MODE", "allow")
 MODE_FILE = os.environ.get("FAKE_ACP_MODE_FILE")
@@ -689,6 +807,7 @@ def main():
 
         if method == "initialize":
             if MODE == "no_handshake":
+                spawn_detached(os.environ.get("FAKE_ACP_DETACHED_ON_INIT", ""))
                 error(req_id, "fake handshake failure")
                 continue
             init_log = os.environ.get("FAKE_ACP_INIT_LOG")
@@ -699,7 +818,9 @@ def main():
             if env_log:
                 with open(env_log, "w", encoding="utf-8") as handle:
                     json.dump({"XDG_CONFIG_HOME": os.environ.get("XDG_CONFIG_HOME", ""),
-                               "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME", "")}, handle)
+                               "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME", ""),
+                               "BOSS_APPLY_TOKEN": os.environ.get("BOSS_APPLY_TOKEN", "")}, handle)
+            spawn_detached(os.environ.get("FAKE_ACP_DETACHED_ON_INIT", ""))
             result(req_id, {"protocolVersion": 1,
                             "agentCapabilities": {
                                 "loadSession": MODE not in ("no_load", "no_load_close_stdout")},
@@ -768,6 +889,8 @@ def main():
             prompt = req_id
             prompt_kind = MODE
             pending.clear()
+            if not DETACHED_SPAWNED:
+                spawn_detached(os.environ.get("FAKE_ACP_DETACHED_PID_FILE", ""))
             if MODE in ("close_stdout", "no_load_close_stdout"):
                 # The child keeps running but can no longer answer: the reader
                 # sees EOF while the process is still alive.
@@ -905,8 +1028,20 @@ cat >"$BIN/deadline" <<EOF
 run_with_deadline "\$@"
 EOF
 
+cat >"$BIN/git" <<EOF
+#!/usr/bin/env bash
+if [ -n "\${BOSS_TEST_GIT_FAIL:-}" ] && printf '%s ' "\$*" | grep -Eq "\$BOSS_TEST_GIT_FAIL"; then
+  printf 'stub git failure: %s\n' "\$*" >&2
+  exit 1
+fi
+if [ -n "\${BOSS_TEST_GIT_SKIP:-}" ] && printf '%s ' "\$*" | grep -Eq "\$BOSS_TEST_GIT_SKIP"; then
+  exit 0
+fi
+exec "$(command -v git)" "\$@"
+EOF
+
 chmod +x "$BIN/openspec" "$BIN/herdr" "$BIN/opencode" "$BIN/setsid" "$BIN/deadline" \
-  "$BIN/fake-opencode" "$BIN/fake_acp_agent.py"
+  "$BIN/fake-opencode" "$BIN/fake_acp_agent.py" "$BIN/git"
 
 # A tiny Herdr socket server for the pane.report_metadata call.
 python3 - "$SOCKET" <<'PY' &
@@ -996,6 +1131,7 @@ run_boss() {
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
     HERDR_WORKTREE_REMOVE_LOG="${HERDR_WORKTREE_REMOVE_LOG:-}" \
+    HERDR_WORKTREE_REMOVE_FAIL="${HERDR_WORKTREE_REMOVE_FAIL:-}" \
     FAIL_MARKER="${FAIL_MARKER:-}" \
     OPENCODE_STUB_VERSION="${OPENCODE_STUB_VERSION:-}" \
     OPENCODE_STUB_DEBUG_CONFIG="${OPENCODE_STUB_DEBUG_CONFIG:-}" \
@@ -1003,6 +1139,14 @@ run_boss() {
     OPENCODE_STUB_DEBUG_FAIL="${OPENCODE_STUB_DEBUG_FAIL:-}" \
     OPENCODE_STUB_API_CONFIG="${OPENCODE_STUB_API_CONFIG:-}" \
     OPENCODE_STUB_API_FAIL="${OPENCODE_STUB_API_FAIL:-}" \
+    OPENCODE_STUB_SESSION_STORE="${OPENCODE_STUB_SESSION_STORE:-}" \
+    OPENCODE_STUB_SESSIONS_JSON="${OPENCODE_STUB_SESSIONS_JSON:-}" \
+    OPENCODE_STUB_SESSION_LOG="${OPENCODE_STUB_SESSION_LOG:-}" \
+    OPENCODE_STUB_SESSION_LIST_FAIL="${OPENCODE_STUB_SESSION_LIST_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL="${OPENCODE_STUB_SESSION_ABORT_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL_IDS="${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL="${OPENCODE_STUB_SESSION_DELETE_FAIL:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL_IDS="${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-}" \
     OPENSPEC_STUB_VALIDATE_FAIL="${OPENSPEC_STUB_VALIDATE_FAIL:-}" \
     bash "$ROOT/runtime/bin/boss" "$@"
 }
@@ -1052,6 +1196,7 @@ run_boss_fail() {
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
     HERDR_WORKTREE_REMOVE_LOG="${HERDR_WORKTREE_REMOVE_LOG:-}" \
+    HERDR_WORKTREE_REMOVE_FAIL="${HERDR_WORKTREE_REMOVE_FAIL:-}" \
     FAIL_MARKER="${FAIL_MARKER:-}" \
     OPENCODE_STUB_VERSION="${OPENCODE_STUB_VERSION:-}" \
     OPENCODE_STUB_DEBUG_CONFIG="${OPENCODE_STUB_DEBUG_CONFIG:-}" \
@@ -1059,6 +1204,14 @@ run_boss_fail() {
     OPENCODE_STUB_DEBUG_FAIL="${OPENCODE_STUB_DEBUG_FAIL:-}" \
     OPENCODE_STUB_API_CONFIG="${OPENCODE_STUB_API_CONFIG:-}" \
     OPENCODE_STUB_API_FAIL="${OPENCODE_STUB_API_FAIL:-}" \
+    OPENCODE_STUB_SESSION_STORE="${OPENCODE_STUB_SESSION_STORE:-}" \
+    OPENCODE_STUB_SESSIONS_JSON="${OPENCODE_STUB_SESSIONS_JSON:-}" \
+    OPENCODE_STUB_SESSION_LOG="${OPENCODE_STUB_SESSION_LOG:-}" \
+    OPENCODE_STUB_SESSION_LIST_FAIL="${OPENCODE_STUB_SESSION_LIST_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL="${OPENCODE_STUB_SESSION_ABORT_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL_IDS="${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL="${OPENCODE_STUB_SESSION_DELETE_FAIL:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL_IDS="${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-}" \
     OPENSPEC_STUB_VALIDATE_FAIL="${OPENSPEC_STUB_VALIDATE_FAIL:-}" \
     bash "$ROOT/runtime/bin/boss" "$@" 2>&1
 }
@@ -1109,6 +1262,7 @@ run_boss_state() {
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
     HERDR_WORKTREE_REMOVE_LOG="${HERDR_WORKTREE_REMOVE_LOG:-}" \
+    HERDR_WORKTREE_REMOVE_FAIL="${HERDR_WORKTREE_REMOVE_FAIL:-}" \
     FAIL_MARKER="${FAIL_MARKER:-}" \
     OPENCODE_STUB_VERSION="${OPENCODE_STUB_VERSION:-}" \
     OPENCODE_STUB_DEBUG_CONFIG="${OPENCODE_STUB_DEBUG_CONFIG:-}" \
@@ -1116,6 +1270,14 @@ run_boss_state() {
     OPENCODE_STUB_DEBUG_FAIL="${OPENCODE_STUB_DEBUG_FAIL:-}" \
     OPENCODE_STUB_API_CONFIG="${OPENCODE_STUB_API_CONFIG:-}" \
     OPENCODE_STUB_API_FAIL="${OPENCODE_STUB_API_FAIL:-}" \
+    OPENCODE_STUB_SESSION_STORE="${OPENCODE_STUB_SESSION_STORE:-}" \
+    OPENCODE_STUB_SESSIONS_JSON="${OPENCODE_STUB_SESSIONS_JSON:-}" \
+    OPENCODE_STUB_SESSION_LOG="${OPENCODE_STUB_SESSION_LOG:-}" \
+    OPENCODE_STUB_SESSION_LIST_FAIL="${OPENCODE_STUB_SESSION_LIST_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL="${OPENCODE_STUB_SESSION_ABORT_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL_IDS="${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL="${OPENCODE_STUB_SESSION_DELETE_FAIL:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL_IDS="${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-}" \
     OPENSPEC_STUB_VALIDATE_FAIL="${OPENSPEC_STUB_VALIDATE_FAIL:-}" \
     bash "$ROOT/runtime/bin/boss" "$@"
 }
@@ -1166,6 +1328,7 @@ run_boss_fail_state() {
     HERDR_WORKTREE_CREATE_MINIMAL="${HERDR_WORKTREE_CREATE_MINIMAL:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
     HERDR_WORKTREE_REMOVE_LOG="${HERDR_WORKTREE_REMOVE_LOG:-}" \
+    HERDR_WORKTREE_REMOVE_FAIL="${HERDR_WORKTREE_REMOVE_FAIL:-}" \
     FAIL_MARKER="${FAIL_MARKER:-}" \
     OPENCODE_STUB_VERSION="${OPENCODE_STUB_VERSION:-}" \
     OPENCODE_STUB_DEBUG_CONFIG="${OPENCODE_STUB_DEBUG_CONFIG:-}" \
@@ -1173,6 +1336,14 @@ run_boss_fail_state() {
     OPENCODE_STUB_DEBUG_FAIL="${OPENCODE_STUB_DEBUG_FAIL:-}" \
     OPENCODE_STUB_API_CONFIG="${OPENCODE_STUB_API_CONFIG:-}" \
     OPENCODE_STUB_API_FAIL="${OPENCODE_STUB_API_FAIL:-}" \
+    OPENCODE_STUB_SESSION_STORE="${OPENCODE_STUB_SESSION_STORE:-}" \
+    OPENCODE_STUB_SESSIONS_JSON="${OPENCODE_STUB_SESSIONS_JSON:-}" \
+    OPENCODE_STUB_SESSION_LOG="${OPENCODE_STUB_SESSION_LOG:-}" \
+    OPENCODE_STUB_SESSION_LIST_FAIL="${OPENCODE_STUB_SESSION_LIST_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL="${OPENCODE_STUB_SESSION_ABORT_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL_IDS="${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL="${OPENCODE_STUB_SESSION_DELETE_FAIL:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL_IDS="${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-}" \
     OPENSPEC_STUB_VALIDATE_FAIL="${OPENSPEC_STUB_VALIDATE_FAIL:-}" \
     bash "$ROOT/runtime/bin/boss" "$@" 2>&1
 }
@@ -1189,12 +1360,21 @@ run_lib() {
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
     HERDR_WORKTREE_REMOVE_LOG="${HERDR_WORKTREE_REMOVE_LOG:-}" \
+    HERDR_WORKTREE_REMOVE_FAIL="${HERDR_WORKTREE_REMOVE_FAIL:-}" \
     OPENCODE_STUB_VERSION="${OPENCODE_STUB_VERSION:-}" \
     OPENCODE_STUB_DEBUG_CONFIG="${OPENCODE_STUB_DEBUG_CONFIG:-}" \
     OPENCODE_STUB_CWD_LOG="${OPENCODE_STUB_CWD_LOG:-}" \
     OPENCODE_STUB_DEBUG_FAIL="${OPENCODE_STUB_DEBUG_FAIL:-}" \
     OPENCODE_STUB_API_CONFIG="${OPENCODE_STUB_API_CONFIG:-}" \
     OPENCODE_STUB_API_FAIL="${OPENCODE_STUB_API_FAIL:-}" \
+    OPENCODE_STUB_SESSION_STORE="${OPENCODE_STUB_SESSION_STORE:-}" \
+    OPENCODE_STUB_SESSIONS_JSON="${OPENCODE_STUB_SESSIONS_JSON:-}" \
+    OPENCODE_STUB_SESSION_LOG="${OPENCODE_STUB_SESSION_LOG:-}" \
+    OPENCODE_STUB_SESSION_LIST_FAIL="${OPENCODE_STUB_SESSION_LIST_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL="${OPENCODE_STUB_SESSION_ABORT_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL_IDS="${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL="${OPENCODE_STUB_SESSION_DELETE_FAIL:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL_IDS="${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-}" \
     OPENSPEC_STUB_VALIDATE_FAIL="${OPENSPEC_STUB_VALIDATE_FAIL:-}" \
     bash -c '. "$1/runtime/bin/boss-lib.sh"; shift; "$@"' _ "$ROOT" "$@"
 }
@@ -1216,8 +1396,20 @@ run_lib_state() {
   BOSS_LOG_FILE="$TMP/boss.log" \
   BOSS_PROFILE="${BOSS_TEST_PROFILE-}" \
     HERDR_AGENTS_JSON="${HERDR_AGENTS_JSON:-}" \
+    HERDR_TABS_JSON="${HERDR_TABS_JSON:-}" \
+    HERDR_PANES_JSON="${HERDR_PANES_JSON:-}" \
+    HERDR_DEAD_TABS="${HERDR_DEAD_TABS:-}" \
+    HERDR_TAB_CLOSE_LOG="${HERDR_TAB_CLOSE_LOG:-}" \
     HERDR_INTEGRATION_STATUS="${HERDR_INTEGRATION_STATUS:-}" \
     HERDR_WORKTREE_MAP="${HERDR_WORKTREE_MAP:-$TMP/herdr-worktrees.jsonl}" \
+    OPENCODE_STUB_SESSION_STORE="${OPENCODE_STUB_SESSION_STORE:-}" \
+    OPENCODE_STUB_SESSIONS_JSON="${OPENCODE_STUB_SESSIONS_JSON:-}" \
+    OPENCODE_STUB_SESSION_LOG="${OPENCODE_STUB_SESSION_LOG:-}" \
+    OPENCODE_STUB_SESSION_LIST_FAIL="${OPENCODE_STUB_SESSION_LIST_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL="${OPENCODE_STUB_SESSION_ABORT_FAIL:-}" \
+    OPENCODE_STUB_SESSION_ABORT_FAIL_IDS="${OPENCODE_STUB_SESSION_ABORT_FAIL_IDS:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL="${OPENCODE_STUB_SESSION_DELETE_FAIL:-}" \
+    OPENCODE_STUB_SESSION_DELETE_FAIL_IDS="${OPENCODE_STUB_SESSION_DELETE_FAIL_IDS:-}" \
     bash -c '. "$1/runtime/bin/boss-lib.sh"; shift; "$@"' _ "$ROOT" "$@"
 }
 
@@ -6773,7 +6965,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.10.0" "1.10.0" "$out"
+check_contains "runtime: --version names 1.11.0" "1.11.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -10520,6 +10712,873 @@ check_contains "start diag readme: trust path" "~/.claude.json" "$readme_sd"
 check_contains "start diag readme: probe flag" "boss model check <runner> --start" "$readme_sd"
 check_contains "start diag readme: doctor read-only" "without editing or creating either file" "$readme_sd"
 check_contains "start diag readme: no prompt" "sends no prompt" "$readme_sd"
+
+# ------------------------------------------------- boss-orphan-reaping ---
+
+# 90a. Ownership marker: stable across retrigger/resume, new on a new dispatch,
+# exported to the native tab and to the ACP supervisor child environment.
+P_OWN="$TMP/project-owner"
+make_project "$P_OWN"
+make_change "$P_OWN" own-one '- [ ] 1.1 Code.'
+make_change "$P_OWN" own-two '- [ ] 1.1 Code.'
+OWN_CONF="$TMP/owner.toml"; base_config "$OWN_CONF" "$P_OWN"
+OWN_ST="$TMP/owner-state"; mkdir -p "$OWN_ST"
+OWN_TAB="$TMP/owner-tab.log"; : >"$OWN_TAB"
+out="$(BOSS_CONFIG="$OWN_CONF" HERDR_LIVE_PANES=pane-own-one HERDR_AGENT_STATUS=idle \
+  HERDR_AGENT_SESSION_ID=ses-native-own HERDR_TAB_CREATE_LOG="$OWN_TAB" \
+  run_boss_state "$OWN_ST" dispatch own-one --project "$P_OWN")"
+OWN_SF="$OWN_ST/applies/$(run_lib sha1_hex "$P_OWN")-own-one.json"
+OWN_TOKEN="$(jq -r '.ownership.token // empty' "$OWN_SF")"
+check_eq "owner: native token recorded" "1" "$([ -n "$OWN_TOKEN" ] && printf 1 || printf 0)"
+check_contains "owner: native tab exports token" "--env BOSS_APPLY_TOKEN=$OWN_TOKEN" "$(cat "$OWN_TAB")"
+check_eq "owner: native session recorded" "ses-native-own" \
+  "$(jq -r '.ownership.sessions[]? | select(.role=="apply") | .id' "$OWN_SF" | head -n 1)"
+out="$(BOSS_CONFIG="$OWN_CONF" HERDR_LIVE_PANES=pane-own-one HERDR_AGENT_STATUS=idle \
+  HERDR_AGENT_SESSION_ID=ses-native-own HERDR_PROMPT_LOG="$TMP/own-prompt.log" \
+  run_boss_state "$OWN_ST" retrigger own-one --project "$P_OWN")"
+check_eq "owner: retrigger keeps token" "$OWN_TOKEN" "$(jq -r '.ownership.token' "$OWN_SF")"
+OWN_ST2="$TMP/owner-state2"; mkdir -p "$OWN_ST2"
+out2="$(BOSS_CONFIG="$OWN_CONF" HERDR_LIVE_PANES=pane-own-two HERDR_AGENT_STATUS=idle \
+  run_boss_state "$OWN_ST2" dispatch own-two --project "$P_OWN")"
+OWN2_SF="$OWN_ST2/applies/$(run_lib sha1_hex "$P_OWN")-own-two.json"
+check_eq "owner: new dispatch gets a new token" "1" \
+  "$([ "$(jq -r '.ownership.token' "$OWN2_SF")" != "$OWN_TOKEN" ] && printf 1 || printf 0)"
+
+make_change "$AP" own-acp '- [ ] 1.1 Do the work.'
+OWN_AS="$TMP/owner-acp-state"; mkdir -p "$OWN_AS"
+OWN_SACP="$(acp_state "$OWN_AS" "$AP" own-acp)"
+OWN_ENV="$TMP/owner-acp-env.json"; rm -f "$OWN_ENV"
+FAKE_ACP_MODE=allow FAKE_ACP_ENV_LOG="$OWN_ENV" \
+  acp_boss "$OWN_AS" dispatch own-acp --project acp-test --runner opencode-acp >/dev/null
+acp_wait_stop "$OWN_SACP" || bad "owner: acp turn did not finish"
+OWN_ACP_TOKEN="$(jq -r '.ownership.token // empty' "$OWN_SACP")"
+check_eq "owner: acp token recorded" "1" "$([ -n "$OWN_ACP_TOKEN" ] && printf 1 || printf 0)"
+check_eq "owner: acp child sees marker" "$OWN_ACP_TOKEN" "$(jq -r '.BOSS_APPLY_TOKEN' "$OWN_ENV")"
+check_contains "owner: acp session history" "sess-fake" \
+  "$(jq -r '.ownership.sessions[]?.id' "$OWN_SACP")"
+ACP_SUP_PID="$(jq -r '.acp.supervisor_pid // empty' "$OWN_SACP")"
+check_eq "owner: acp supervisor has own session" "1" \
+  "$([ -n "$ACP_SUP_PID" ] && [ "$(ps -o sid= -p "$ACP_SUP_PID" 2>/dev/null | tr -d ' ')" != "$(ps -o sid= -p $$ 2>/dev/null | tr -d ' ')" ] && printf 1 || printf 0)"
+out="$(acp_boss "$OWN_AS" retrigger own-acp --project acp-test)"
+check_eq "owner: acp retrigger keeps token" "$OWN_ACP_TOKEN" "$(jq -r '.ownership.token' "$OWN_SACP")"
+acp_boss "$OWN_AS" finish own-acp --project acp-test >/dev/null 2>&1
+
+# 90b. Shared process reaper: detached setsid child, shared daemon, unkillable
+# survivor, group/session protection and an unrelated project process.
+REAP_TOKEN="boss-reap-test-$$-$(date +%s)"
+REAP_DIR="$TMP/reap-procs"; mkdir -p "$REAP_DIR"
+REAP_PIDS=""
+spawn_detached() {
+  local token="$1" out="$2" extra="$3"
+  python3 - "$token" "$out" "$extra" <<'PY'
+import os, subprocess, sys, time
+token, out, extra = sys.argv[1], sys.argv[2], sys.argv[3]
+env = dict(os.environ)
+if token:
+    env["BOSS_APPLY_TOKEN"] = token
+else:
+    env.pop("BOSS_APPLY_TOKEN", None)
+if extra == "shared":
+    # A fresh session with one owned and one unowned child, both in the same
+    # process group, plus the unowned session leader.
+    subprocess.Popen(
+        [sys.executable, "-c", """
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+token, out = sys.argv[1], sys.argv[2]
+env_a = dict(os.environ)
+env_a["BOSS_APPLY_TOKEN"] = token
+env_b = dict(os.environ)
+env_b.pop("BOSS_APPLY_TOKEN", None)
+a = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"], env=env_a,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+b = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"], env=env_b,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(out, "w").write(f"{a.pid} {b.pid} {os.getpid()}\\n")
+time.sleep(90)
+""", token, out],
+        start_new_session=True,
+    )
+else:
+    p = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(90)"],
+        start_new_session=True, env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    open(out, "w").write(str(p.pid))
+PY
+}
+spawn_detached "$REAP_TOKEN" "$REAP_DIR/detached.pid" normal
+sleep 0.2
+RPID="$(cat "$REAP_DIR/detached.pid")"
+out="$(RUN_TOKEN="$REAP_TOKEN" run_lib boss_process_reap_raw --token "$REAP_TOKEN" --grace 0.4)"
+check_eq "reaper: detached child stopped" "0" "$(kill -0 "$RPID" 2>/dev/null && printf 1 || printf 0)"
+check_eq "reaper: detached result survivors" "0" "$(printf '%s' "$out" | jq -r '.survivors | length')"
+check_contains "reaper: detached pid in stopped" "$RPID" \
+  "$(printf '%s' "$out" | jq -r '.stopped | join(",")')"
+
+# Shared group: owned child dies, unowned daemon/leader survives.
+REAP_TOKEN2="boss-reap-test2-$$-$(date +%s)"
+spawn_detached "$REAP_TOKEN2" "$REAP_DIR/shared" shared
+sleep 0.3
+read -r SH_OWNED SH_UNOWNED SH_LEADER <"$REAP_DIR/shared"
+REAP_PIDS="$REAP_PIDS $SH_OWNED $SH_UNOWNED $SH_LEADER"
+out="$(run_lib boss_process_reap_raw --token "$REAP_TOKEN2" --grace 0.4)"
+check_eq "reaper: shared owned child stopped" "0" "$(process_running "$SH_OWNED" && printf 1 || printf 0)"
+check_eq "reaper: shared unowned daemon alive" "1" "$(process_running "$SH_UNOWNED" && printf 1 || printf 0)"
+check_eq "reaper: shared leader alive" "1" "$(process_running "$SH_LEADER" && printf 1 || printf 0)"
+
+# Simulated unkillable survivor via the protected-pid test hook.
+REAP_TOKEN3="boss-reap-test3-$$-$(date +%s)"
+spawn_detached "$REAP_TOKEN3" "$REAP_DIR/survivor.pid" normal
+sleep 0.2
+SURV_PID="$(cat "$REAP_DIR/survivor.pid")"
+REAP_PIDS="$REAP_PIDS $SURV_PID"
+out="$(BOSS_REAP_PROTECT_PIDS="$SURV_PID" run_lib boss_process_reap_raw --token "$REAP_TOKEN3" --grace 0.3)"
+check_eq "reaper: survivor reported" "$SURV_PID" \
+  "$(printf '%s' "$out" | jq -r '.survivors[]?.pid' | tr '\n' ' ' | sed 's/ $//')"
+check_eq "reaper: survivor alive" "1" "$(kill -0 "$SURV_PID" 2>/dev/null && printf 1 || printf 0)"
+
+# Unrelated project token survives our reap.
+REAP_OTHER="boss-otherproject-$$-$(date +%s)"
+spawn_detached "$REAP_OTHER" "$REAP_DIR/other.pid" normal
+sleep 0.2
+OTHER_PID="$(cat "$REAP_DIR/other.pid")"
+REAP_PIDS="$REAP_PIDS $OTHER_PID"
+out="$(run_lib boss_process_reap_raw --token "$REAP_TOKEN" --grace 0.2)"
+check_eq "reaper: unrelated project process alive" "1" "$(kill -0 "$OTHER_PID" 2>/dev/null && printf 1 || printf 0)"
+for p in $REAP_PIDS; do kill -9 "$p" 2>/dev/null || true; done
+
+# 90c. ACP integration: detached descendant cleanup on failed/cancelled turns
+# and supervisor shutdown, and failed-dispatch rollback.
+make_change "$AP" acp-detach-fin '- [ ] 1.1 Do the work.'
+ADF_ST="$TMP/acp-detach-fin-state"; mkdir -p "$ADF_ST"
+ADF_SF="$(acp_state "$ADF_ST" "$AP" acp-detach-fin)"
+ADF_PIDF="$TMP/acp-detach-fin.pid"; rm -f "$ADF_PIDF"
+FAKE_ACP_MODE=allow FAKE_ACP_DETACHED_PID_FILE="$ADF_PIDF" \
+  BOSS_REAP_GRACE_S=0.5 BOSS_ACP_SHUTDOWN_BUDGET_S=4 \
+  acp_boss "$ADF_ST" dispatch acp-detach-fin --project acp-test --runner opencode-acp >/dev/null
+acp_wait_stop "$ADF_SF" || bad "acp detach finish: turn did not settle"
+i=0; while [ "$i" -lt 50 ] && [ ! -s "$ADF_PIDF" ]; do sleep 0.05; i=$((i + 1)); done
+ADF_CHILD="$(head -n 1 "$ADF_PIDF" 2>/dev/null || true)"
+check_eq "acp detach finish: child spawned" "1" "$([ -n "$ADF_CHILD" ] && kill -0 "$ADF_CHILD" 2>/dev/null && printf 1 || printf 0)"
+out="$(BOSS_REAP_GRACE_S=0.5 BOSS_ACP_SHUTDOWN_BUDGET_S=4 \
+  acp_boss "$ADF_ST" finish acp-detach-fin --project acp-test)"
+check_eq "acp detach finish: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "acp detach finish: detached descendant dead" "0" \
+  "$(process_running "$ADF_CHILD" && printf 1 || printf 0)"
+check_contains "acp detach finish: survivors empty" "0" \
+  "$(jq -r '(.acp.survivors // []) | length' "$ADF_SF" 2>/dev/null || printf 0)"
+
+make_change "$AP" acp-detach-cancel '- [ ] 1.1 Do the work.'
+ADC_ST="$TMP/acp-detach-cancel-state"; mkdir -p "$ADC_ST"
+ADC_SF="$(acp_state "$ADC_ST" "$AP" acp-detach-cancel)"
+ADC_PIDF="$TMP/acp-detach-cancel.pid"; rm -f "$ADC_PIDF"
+FAKE_ACP_MODE=cancel FAKE_ACP_DETACHED_PID_FILE="$ADC_PIDF" \
+  acp_boss "$ADC_ST" dispatch acp-detach-cancel --project acp-test --runner opencode-acp >/dev/null
+i=0; while [ "$i" -lt 80 ] && [ ! -s "$ADC_PIDF" ]; do sleep 0.05; i=$((i + 1)); done
+ADC_CHILD="$(head -n 1 "$ADC_PIDF" 2>/dev/null || true)"
+check_eq "acp cancelled turn: child spawned" "1" "$([ -n "$ADC_CHILD" ] && kill -0 "$ADC_CHILD" 2>/dev/null && printf 1 || printf 0)"
+out="$(BOSS_REAP_GRACE_S=0.5 acp_boss "$ADC_ST" interrupt acp-detach-cancel --project acp-test)"
+i=0; while [ "$i" -lt 60 ] && process_running "$ADC_CHILD"; do sleep 0.05; i=$((i + 1)); done
+check_eq "acp cancelled turn: detached test reaped" "0" \
+  "$(process_running "$ADC_CHILD" && printf 1 || printf 0)"
+acp_boss "$ADC_ST" finish acp-detach-cancel --project acp-test --force >/dev/null 2>&1
+
+make_change "$AP" acp-fail-detach '- [ ] 1.1 Do the work.'
+AFD_ST="$TMP/acp-fail-detach-state"; mkdir -p "$AFD_ST"
+AFD_PIDF="$TMP/acp-fail-detach.pid"; rm -f "$AFD_PIDF"
+err="$(FAKE_ACP_MODE=no_handshake FAKE_ACP_DETACHED_ON_INIT="$AFD_PIDF" \
+  BOSS_REAP_GRACE_S=0.5 acp_boss_fail "$AFD_ST" dispatch acp-fail-detach --project acp-test --runner opencode-acp 2>&1)"
+check_contains "acp failed dispatch: error kept" "acp_start_failed" "$err"
+check_eq "acp failed dispatch: state removed" "0" \
+  "$([ -f "$(acp_state "$AFD_ST" "$AP" acp-fail-detach)" ] && printf 1 || printf 0)"
+i=0; while [ "$i" -lt 50 ] && [ ! -s "$AFD_PIDF" ]; do sleep 0.05; i=$((i + 1)); done
+AFD_CHILD="$(head -n 1 "$AFD_PIDF" 2>/dev/null || true)"
+check_eq "acp failed dispatch: detached child recorded" "1" \
+  "$([ -n "$AFD_CHILD" ] && printf 1 || printf 0)"
+check_eq "acp failed dispatch: owned child rolled back" "0" \
+  "$(process_running "$AFD_CHILD" && printf 1 || printf 0)"
+
+# 90d. Verified finish/discard cleanup: backup safety, worktree/branch removal
+# failures keep state, retry converges, and merged green cleanup verifies.
+P_VF="$TMP/project-verify-finish"
+make_git_project "$P_VF"
+make_change "$P_VF" vf-discard '- [ ] 1.1 Code.'
+plan_commit "$P_VF" vf-discard >/dev/null
+VF_ST="$TMP/verify-finish-state"; mkdir -p "$VF_ST"
+out="$(run_boss_state "$VF_ST" dispatch vf-discard --project "$P_VF" --worktree)"
+VF_WT="$(printf '%s' "$out" | jq -r '.worktree // empty')"
+if [ -z "$VF_WT" ] || [ ! -d "$VF_WT" ]; then bad "vf discard: no worktree: $out"; VF_WT="$TMP/missing-vf-wt"; fi
+VF_SF="$VF_ST/applies/$(run_lib sha1_hex "$P_VF")-vf-discard.json"
+printf 'verify discard\n' >"$VF_WT/file.txt"
+git -C "$VF_WT" add -A; git -C "$VF_WT" commit -qm "verify work"
+: >"$TMP/boss.log"
+err="$(BOSS_TEST_GIT_FAIL='branch park/' run_boss_fail_state "$VF_ST" \
+  finish vf-discard --project "$P_VF" --discard 2>&1)"
+check_contains "discard backup failure: cleanup_failed" "cleanup_failed" "$err"
+check_eq "discard backup failure: state kept" "1" "$([ -f "$VF_SF" ] && printf 1 || printf 0)"
+check_eq "discard backup failure: worktree kept" "1" "$([ -d "$VF_WT" ] && printf 1 || printf 0)"
+check_eq "discard backup failure: branch kept" "1" \
+  "$(git -C "$P_VF" branch --list 'boss/vf-discard' | wc -l | tr -d ' ')"
+check_not_contains "discard backup failure: no removed log" "discarded worktree=" "$(cat "$TMP/boss.log" 2>/dev/null)"
+out="$(run_boss_state "$VF_ST" finish vf-discard --project "$P_VF" --discard)"
+check_eq "discard retry: status" "discarded" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "discard retry: state removed" "0" "$([ -f "$VF_SF" ] && printf 1 || printf 0)"
+check_eq "discard retry: backup exists" "1" \
+  "$(git -C "$P_VF" rev-parse --verify --quiet "refs/heads/$(printf '%s' "$out" | jq -r '.backup_branch')" >/dev/null 2>&1 && printf 1 || printf 0)"
+
+P_VR="$TMP/project-verify-remove"
+make_git_project "$P_VR"
+make_change "$P_VR" vf-remove '- [ ] 1.1 Code.'
+plan_commit "$P_VR" vf-remove >/dev/null
+VR_ST="$TMP/verify-remove-state"; mkdir -p "$VR_ST"
+out="$(run_boss_state "$VR_ST" dispatch vf-remove --project "$P_VR" --worktree)"
+VR_WT="$(printf '%s' "$out" | jq -r '.worktree // empty')"
+if [ -z "$VR_WT" ] || [ ! -d "$VR_WT" ]; then bad "vf remove: no worktree: $out"; VR_WT="$TMP/missing-vr-wt"; fi
+VR_SF="$VR_ST/applies/$(run_lib sha1_hex "$P_VR")-vf-remove.json"
+printf 'remove fail\n' >"$VR_WT/file.txt"
+git -C "$VR_WT" add -A; git -C "$VR_WT" commit -qm "remove fail work"
+err="$(BOSS_TEST_GIT_FAIL='worktree remove' run_boss_fail_state "$VR_ST" \
+  finish vf-remove --project "$P_VR" --discard 2>&1)"
+check_contains "worktree removal failure: cleanup_failed" "cleanup_failed" "$err"
+check_eq "worktree removal failure: state kept" "1" "$([ -f "$VR_SF" ] && printf 1 || printf 0)"
+check_eq "worktree removal failure: cleanup marked incomplete" "incomplete" \
+  "$(jq -r '.cleanup.state // empty' "$VR_SF")"
+check_eq "worktree removal failure: residual worktree" "true" \
+  "$(jq -r '.cleanup.residuals.worktree_present' "$VR_SF")"
+check_eq "worktree removal failure: worktree still present" "1" "$([ -d "$VR_WT" ] && printf 1 || printf 0)"
+check_not_contains "worktree removal failure: no removed true" '"removed":true' "$(printf '%s' "$err")"
+out="$(run_boss_state "$VR_ST" finish vf-remove --project "$P_VR" --discard)"
+check_eq "worktree removal retry: status" "discarded" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "worktree removal retry: worktree gone" "0" "$([ -e "$VR_WT" ] && printf 1 || printf 0)"
+check_eq "worktree removal retry: state gone" "0" "$([ -f "$VR_SF" ] && printf 1 || printf 0)"
+
+P_VB="$TMP/project-verify-branch"
+make_git_project "$P_VB"
+make_change "$P_VB" vf-branch '- [ ] 1.1 Code.'
+plan_commit "$P_VB" vf-branch >/dev/null
+VB_ST="$TMP/verify-branch-state"; mkdir -p "$VB_ST"
+out="$(run_boss_state "$VB_ST" dispatch vf-branch --project "$P_VB" --worktree)"
+VB_WT="$(printf '%s' "$out" | jq -r '.worktree // empty')"
+if [ -z "$VB_WT" ] || [ ! -d "$VB_WT" ]; then bad "vf branch: no worktree: $out"; VB_WT="$TMP/missing-vb-wt"; fi
+VB_SF="$VB_ST/applies/$(run_lib sha1_hex "$P_VB")-vf-branch.json"
+printf 'branch fail\n' >"$VB_WT/file.txt"
+git -C "$VB_WT" add -A; git -C "$VB_WT" commit -qm "branch fail work"
+err="$(BOSS_TEST_GIT_FAIL='branch -D' run_boss_fail_state "$VB_ST" \
+  finish vf-branch --project "$P_VB" --discard 2>&1)"
+check_contains "branch removal failure: cleanup_failed" "cleanup_failed" "$err"
+check_eq "branch removal failure: residual branch" "true" \
+  "$(jq -r '.cleanup.residuals.branch_present' "$VB_SF" 2>/dev/null || printf false)"
+check_eq "branch removal failure: state kept" "1" "$([ -f "$VB_SF" ] && printf 1 || printf 0)"
+out="$(run_boss_state "$VB_ST" finish vf-branch --project "$P_VB" --discard)"
+check_eq "branch removal retry: status" "discarded" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "branch removal retry: branch gone" "0" \
+  "$(git -C "$P_VB" branch --list 'boss/vf-branch' | wc -l | tr -d ' ')"
+
+P_VG="$TMP/project-verify-green"
+make_git_project "$P_VG"
+make_change "$P_VG" vf-green '- [ ] 1.1 Code.'
+plan_commit "$P_VG" vf-green >/dev/null
+VG_ST="$TMP/verify-green-state"; mkdir -p "$VG_ST"
+out="$(run_boss_state "$VG_ST" dispatch vf-green --project "$P_VG" --worktree)"
+VG_WT="$(printf '%s' "$out" | jq -r '.worktree // empty')"
+if [ -z "$VG_WT" ] || [ ! -d "$VG_WT" ]; then bad "vf green: no worktree: $out"; VG_WT="$TMP/missing-vg-wt"; fi
+VG_SF="$VG_ST/applies/$(run_lib sha1_hex "$P_VG")-vf-green.json"
+printf 'green fail\n' >"$VG_WT/file.txt"
+git -C "$VG_WT" add -A; git -C "$VG_WT" commit -qm "green fail work"
+err="$(BOSS_TEST_GIT_FAIL='branch -D' run_boss_fail_state "$VG_ST" \
+  finish vf-green --project "$P_VG" 2>&1)"
+check_contains "green cleanup failure: cleanup_failed" "cleanup_failed" "$err"
+check_eq "green cleanup failure: merged recorded" "true" "$(jq -r '.merged' "$VG_SF")"
+check_eq "green cleanup failure: state kept" "1" "$([ -f "$VG_SF" ] && printf 1 || printf 0)"
+out="$(run_boss_state "$VG_ST" finish vf-green --project "$P_VG")"
+check_eq "green cleanup retry: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "green cleanup retry: removed true" "true" "$(printf '%s' "$out" | jq -r '.removed')"
+check_eq "green cleanup retry: state gone" "0" "$([ -f "$VG_SF" ] && printf 1 || printf 0)"
+
+# Failed dispatch rollback uses worktree_cleanup_failed, keeps state/residuals
+# and is retryable by doctor --fix.
+P_FD="$TMP/project-failed-dispatch"; make_git_project "$P_FD"
+make_change "$P_FD" fd-fail '- [ ] 1.1 Code.'
+plan_commit "$P_FD" fd-fail >/dev/null
+FD_ST="$TMP/failed-dispatch-state"; mkdir -p "$FD_ST"
+FD_SF="$FD_ST/applies/$(run_lib sha1_hex "$P_FD")-fd-fail.json"
+err="$(HERDR_AGENT_START_FAIL=1 HERDR_WORKTREE_REMOVE_FAIL=1 \
+  BOSS_TEST_GIT_FAIL='worktree remove' \
+  run_boss_fail_state "$FD_ST" dispatch fd-fail --project "$P_FD" --worktree 2>&1)"
+check_contains "failed dispatch: rollback error" "worktree_cleanup_failed" "$err"
+check_eq "failed dispatch: state kept for retry" "1" "$([ -f "$FD_SF" ] && printf 1 || printf 0)"
+check_eq "failed dispatch: cleanup incomplete" "incomplete" \
+  "$(jq -r '.cleanup.state // empty' "$FD_SF" 2>/dev/null || true)"
+check_eq "failed dispatch: residual worktree" "true" \
+  "$(jq -r '.cleanup.residuals.worktree_present' "$FD_SF" 2>/dev/null || printf false)"
+out="$(run_boss_state "$FD_ST" status fd-fail --project "$P_FD" --json 2>/dev/null)"
+check_eq "status cleanup: reports incomplete cleanup" "incomplete" \
+  "$(printf '%s' "$out" | jq -r '.cleanup.state // empty')"
+doc="$(BOSS_REAP_GRACE_S=0.5 run_boss_state "$FD_ST" doctor --project "$P_FD" --json --fix 2>/dev/null)"
+check_eq "failed dispatch doctor retry: state removed" "0" "$([ -f "$FD_SF" ] && printf 1 || printf 0)"
+check_eq "failed dispatch doctor retry: branch gone" "0" \
+  "$(git -C "$P_FD" branch --list 'boss/fd-fail' | wc -l | tr -d ' ')"
+check_eq "failed dispatch doctor retry: worktree gone" "0" \
+  "$(git -C "$P_FD" worktree list --porcelain | grep -c 'fd-fail' || true)"
+
+# 90e. Status shows a live apply's owned processes without doctor classifying
+# them as orphans; an orphan process with a dead state is reported and reaped.
+P_DOC="$TMP/project-orphan-doc"; make_git_project "$P_DOC"
+DOC_ST="$TMP/orphan-doc-state"; mkdir -p "$DOC_ST/applies"
+DOC_HASH="$(run_lib sha1_hex "$P_DOC")"
+DOC_TOKEN="boss-$(printf '%s' "$DOC_HASH" | cut -c1-12)-live-test"
+jq -n --arg p "$P_DOC" --arg t "$DOC_TOKEN" \
+  '{change:"live-doc",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    agent:"apply-live-doc",pane_id:null,tab_id:null,workspace_id:"ws-1",
+    waiter_pid:null,last_state:"idle",merge_state:"none",merged:false,kept:false,
+    ownership:{token:$t,sessions:[]}}' \
+  >"$DOC_ST/applies/$DOC_HASH-live-doc.json"
+DOC_LIVE_PID="$(python3 - "$DOC_TOKEN" "$TMP/doc-live.pid" <<'PY'
+import os, subprocess, sys
+token, out = sys.argv[1], sys.argv[2]
+env = dict(os.environ); env["BOSS_APPLY_TOKEN"] = token
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                     start_new_session=True, env=env,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(out, "w").write(str(p.pid))
+print(p.pid)
+PY
+)"
+sleep 0.2
+out="$(run_boss_state "$DOC_ST" status live-doc --project "$P_DOC" --json)"
+check_eq "status live: owned process count" "true" \
+  "$(printf '%s' "$out" | jq -r '.processes_owned_count >= 1')"
+check_contains "status live: owns lingering command" "sleep" "$(printf '%s' "$out" | jq -c '.processes_owned')"
+doc="$(run_boss_state "$DOC_ST" doctor --project "$P_DOC" --json 2>/dev/null)"
+check_eq "doctor live: not flagged as orphan" "ok" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .status')"
+check_eq "doctor live: process kept" "1" "$(process_running "$DOC_LIVE_PID" && printf 1 || printf 0)"
+kill -9 "$DOC_LIVE_PID" 2>/dev/null || true
+rm -f "$DOC_ST/applies/$DOC_HASH-live-doc.json"
+DOC_ORPHAN_TOKEN="boss-$(printf '%s' "$DOC_HASH" | cut -c1-12)-orphan-test"
+DOC_ORPHAN_PID="$(python3 - "$DOC_ORPHAN_TOKEN" <<'PY'
+import os, subprocess, sys
+env = dict(os.environ); env["BOSS_APPLY_TOKEN"] = sys.argv[1]
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                     start_new_session=True, env=env,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(p.pid)
+PY
+)"
+sleep 0.2
+doc="$(run_boss_state "$DOC_ST" doctor --project "$P_DOC" --json 2>/dev/null)"
+check_eq "doctor orphan process: warn" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .status')"
+check_contains "doctor orphan process: pid" "$DOC_ORPHAN_PID" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .hint')"
+check_contains "doctor orphan process: evidence" "marker_prefix" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .hint')"
+doc="$(BOSS_REAP_GRACE_S=0.5 run_boss_state "$DOC_ST" doctor --project "$P_DOC" --json --fix 2>/dev/null)"
+check_eq "doctor fix orphan process: killed" "0" "$(process_running "$DOC_ORPHAN_PID" && printf 1 || printf 0)"
+doc="$(run_boss_state "$DOC_ST" doctor --project "$P_DOC" --json 2>/dev/null)"
+check_eq "doctor fix orphan process: idempotent" "ok" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .status')"
+
+# Orphan worktree/branch with dirty WIP is backed up before reaping; another
+# project's worktree and branch stay untouched.
+P_RP="$TMP/project-reap-orphan"; make_git_project "$P_RP"
+P_RP_OTHER="$TMP/project-reap-other"; make_git_project "$P_RP_OTHER"
+RP_ST="$TMP/reap-orphan-state"; mkdir -p "$RP_ST/worktrees"
+RP_HASH="$(run_lib sha1_hex "$P_RP")"
+RP_WT="$RP_ST/worktrees/$RP_HASH/orphan-wip"
+mkdir -p "$(dirname "$RP_WT")"
+git -C "$P_RP" worktree add -q -b boss/orphan-wip "$RP_WT" HEAD
+printf 'dirty wip\n' >"$RP_WT/wip.txt"
+printf 'untracked\n' >"$RP_WT/untracked.txt"
+git -C "$P_RP" branch boss/orphan-branch HEAD
+RP_OTHER_HASH="$(run_lib sha1_hex "$P_RP_OTHER")"
+RP_OTHER_WT="$RP_ST/worktrees/$RP_OTHER_HASH/other-change"
+mkdir -p "$(dirname "$RP_OTHER_WT")"
+git -C "$P_RP_OTHER" worktree add -q -b boss/other-change "$RP_OTHER_WT" HEAD
+doc="$(run_boss_state "$RP_ST" doctor --project "$P_RP" --json 2>/dev/null)"
+check_eq "doctor orphan worktree: warn" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .status')"
+check_contains "doctor orphan worktree: names worktree" "orphan-wip" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .hint')"
+doc="$(run_boss_state "$RP_ST" doctor --project "$P_RP" --json --fix 2>/dev/null)"
+check_eq "doctor fix orphan worktree: removed" "0" "$([ -d "$RP_WT" ] && printf 1 || printf 0)"
+check_eq "doctor fix orphan worktree: branch removed" "0" \
+  "$(git -C "$P_RP" branch --list 'boss/orphan-wip' | wc -l | tr -d ' ')"
+RP_BACKUP="$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="apply_leftovers") | .hint' | grep -o 'park/orphan-wip-reaped-[0-9A-Za-z-]*' | head -n 1)"
+check_eq "doctor fix orphan worktree: backup branch exists" "1" \
+  "$([ -n "$RP_BACKUP" ] && git -C "$P_RP" rev-parse --verify --quiet "refs/heads/$RP_BACKUP" >/dev/null 2>&1 && printf 1 || printf 0)"
+check_eq "doctor fix orphan worktree: dirty WIP preserved" "dirty wip" \
+  "$(git -C "$P_RP" show "$RP_BACKUP:wip.txt" 2>/dev/null || true)"
+check_eq "doctor fix orphan worktree: untracked preserved" "untracked" \
+  "$(git -C "$P_RP" show "$RP_BACKUP:untracked.txt" 2>/dev/null || true)"
+check_eq "doctor fix orphan branch: removed" "0" \
+  "$(git -C "$P_RP" branch --list 'boss/orphan-branch' | wc -l | tr -d ' ')"
+check_eq "doctor fix orphan branch: backup exists" "1" \
+  "$(git -C "$P_RP" for-each-ref --format='%(refname:short)' refs/heads | grep -c '^park/orphan-branch-reaped-' || true)"
+check_eq "doctor fix orphan: other project worktree untouched" "1" "$([ -d "$RP_OTHER_WT" ] && printf 1 || printf 0)"
+check_eq "doctor fix orphan: other project branch untouched" "1" \
+  "$(git -C "$P_RP_OTHER" branch --list 'boss/other-change' | wc -l | tr -d ' ')"
+run_boss_state "$RP_ST" doctor --project "$P_RP" --json --fix >/dev/null 2>&1
+backup_count_before="$(git -C "$P_RP" for-each-ref --format='%(refname:short)' refs/heads | grep -c '^park/orphan-wip-reaped-' || true)"
+doc3="$(run_boss_state "$RP_ST" doctor --project "$P_RP" --json --fix 2>/dev/null)"
+backup_count_after="$(git -C "$P_RP" for-each-ref --format='%(refname:short)' refs/heads | grep -c '^park/orphan-wip-reaped-' || true)"
+check_eq "doctor fix orphan: second fix idempotent" "$backup_count_before" "$backup_count_after"
+
+# Kept unmerged worktrees are untouched; stale git worktree registrations are
+# removed narrowly; zero-byte acp temp files remain delegated to hygiene.
+mkdir -p "$RP_ST/applies"
+RP_KEPT_WT="$RP_ST/worktrees/$RP_HASH/kept-one"
+mkdir -p "$(dirname "$RP_KEPT_WT")"
+git -C "$P_RP" worktree add -q -b boss/kept-one "$RP_KEPT_WT" HEAD
+jq -n --arg p "$P_RP" --arg w "$RP_KEPT_WT" \
+  '{change:"kept-one",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    pane_id:null,tab_id:null,waiter_pid:null,worktree:$w,branch:"boss/kept-one",
+    merge_state:"none",merged:false,kept:true,last_state:"detached",
+    ownership:{token:"boss-kept-one",sessions:[]}}' \
+  >"$RP_ST/applies/$RP_HASH-kept-one.json"
+RP_STALE_WT="$RP_ST/worktrees/$RP_HASH/stale-reg"
+mkdir -p "$(dirname "$RP_STALE_WT")"
+git -C "$P_RP" worktree add -q -b boss/stale-reg "$RP_STALE_WT" HEAD
+rm -rf "$RP_STALE_WT"
+RP_TMPFILE="$RP_ST/applies/keep-me.acp.1234.tmp"
+: >"$RP_TMPFILE"
+run_boss_state "$RP_ST" doctor --project "$P_RP" --json --fix >/dev/null 2>&1
+check_eq "doctor fix kept: unmerged kept worktree untouched" "1" \
+  "$([ -d "$RP_KEPT_WT" ] && printf 1 || printf 0)"
+check_eq "doctor fix kept: kept branch untouched" "1" \
+  "$(git -C "$P_RP" branch --list 'boss/kept-one' | wc -l | tr -d ' ')"
+check_eq "doctor fix stale registration: removed from list" "0" \
+  "$(git -C "$P_RP" worktree list --porcelain | grep -c 'stale-reg' || true)"
+check_eq "doctor fix stale registration: kept admin untouched" "1" \
+  "$([ -d "$RP_KEPT_WT" ] && git -C "$P_RP" worktree list --porcelain | grep -q 'kept-one' && printf 1 || printf 0)"
+check_eq "doctor fix hygiene: temp file left in place" "1" \
+  "$([ -f "$RP_TMPFILE" ] && printf 1 || printf 0)"
+
+# Ghost OpenCode sessions: missing worktree ghost detected and deleted; live,
+# base-project and other-project sessions preserved; delete failure stays.
+P_GH="$TMP/project-ghost"; make_git_project "$P_GH"
+GH_ST="$TMP/ghost-state"; mkdir -p "$GH_ST"
+GH_HASH="$(run_lib sha1_hex "$P_GH")"
+GH_LIVE_WT="$GH_ST/worktrees/$GH_HASH/live-change"
+mkdir -p "$GH_LIVE_WT" "$GH_ST/applies"
+jq -n --arg p "$P_GH" \
+  '{change:"live-change",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    pane_id:null,tab_id:null,waiter_pid:null,last_state:"idle",merge_state:"none",
+    merged:false,kept:false,acp:{session_id:"ses-live"},
+    ownership:{token:"boss-live-ghost",sessions:[{id:"ses-live",role:"apply"}]}}' \
+  >"$GH_ST/applies/$GH_HASH-live-change.json"
+GH_STORE="$TMP/ghost-sessions.json"
+GH_MISSING_DIR="$GH_ST/worktrees/$GH_HASH/ghost-change"
+GH_OTHER_DIR="$GH_ST/worktrees/0000000000000000/other-change"
+jq -n --arg miss "$GH_MISSING_DIR" --arg live "$GH_LIVE_WT" --arg base "$P_GH" --arg other "$GH_OTHER_DIR" '[
+  {id:"ses-ghost",title:"ghost change",directory:$miss,projectId:"p1"},
+  {id:"ses-live",title:"live change",directory:$live,projectId:"p1"},
+  {id:"ses-base",title:"my user session",directory:$base,projectId:"p1"},
+  {id:"ses-other",title:"other project",directory:$other,projectId:"p2"}
+]' >"$GH_STORE"
+doc="$(OPENCODE_STUB_SESSION_STORE="$GH_STORE" run_boss_state "$GH_ST" doctor --project "$P_GH" --json 2>/dev/null)"
+check_eq "doctor ghost: warn" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .status')"
+check_contains "doctor ghost: reports missing worktree" "ses-ghost" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .hint')"
+check_contains "doctor ghost: reason missing" "missing_worktree" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .hint')"
+doc="$(OPENCODE_STUB_SESSION_STORE="$GH_STORE" run_boss_state "$GH_ST" doctor --project "$P_GH" --json --fix 2>/dev/null)"
+check_eq "doctor fix ghost: deleted" "0" \
+  "$(jq -r --arg id ses-ghost '[.[] | select(.id==$id)] | length' "$GH_STORE")"
+check_eq "doctor fix ghost: live preserved" "1" \
+  "$(jq -r --arg id ses-live '[.[] | select(.id==$id)] | length' "$GH_STORE")"
+check_eq "doctor fix ghost: base session preserved" "1" \
+  "$(jq -r --arg id ses-base '[.[] | select(.id==$id)] | length' "$GH_STORE")"
+check_eq "doctor fix ghost: other project preserved" "1" \
+  "$(jq -r --arg id ses-other '[.[] | select(.id==$id)] | length' "$GH_STORE")"
+
+# Delete failure stays visible across doctor runs.
+jq -n --arg miss "$GH_ST/worktrees/$GH_HASH/ghost-fail" '[
+  {id:"ses-fail",title:"fail delete",directory:$miss,projectId:"p1"},
+  {id:"ses-base",title:"my user session",directory:"'"$P_GH"'",projectId:"p1"}
+]' >"$GH_STORE"
+doc="$(OPENCODE_STUB_SESSION_STORE="$GH_STORE" OPENCODE_STUB_SESSION_DELETE_FAIL_IDS=ses-fail \
+  run_boss_state "$GH_ST" doctor --project "$P_GH" --json --fix 2>/dev/null)"
+check_eq "doctor fix ghost failure: warn" "warn" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .status')"
+check_contains "doctor fix ghost failure: names session" "ses-fail" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .hint')"
+check_eq "doctor fix ghost failure: still stored" "1" \
+  "$(jq -r --arg id ses-fail '[.[] | select(.id==$id)] | length' "$GH_STORE")"
+doc="$(OPENCODE_STUB_SESSION_STORE="$GH_STORE" run_boss_state "$GH_ST" doctor --project "$P_GH" --json --fix 2>/dev/null)"
+check_eq "doctor fix ghost retry: deleted" "0" \
+  "$(jq -r --arg id ses-fail '[.[] | select(.id==$id)] | length' "$GH_STORE")"
+
+# Finish/discard deletes recorded sessions and keeps state on deletion failure.
+P_FS="$TMP/project-finish-session"; make_git_project "$P_FS"
+FS_ST="$TMP/finish-session-state"; mkdir -p "$FS_ST/applies"
+FS_HASH="$(run_lib sha1_hex "$P_FS")"
+FS_SF="$FS_ST/applies/$FS_HASH-finish-sess.json"
+jq -n --arg p "$P_FS" \
+  '{change:"finish-sess",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    pane_id:null,tab_id:null,workspace_id:"ws-1",waiter_pid:null,last_state:"idle",
+    merge_state:"none",merged:false,kept:false,
+    ownership:{token:"boss-finalsess",sessions:[{id:"ses-fin",role:"apply"}]}}' >"$FS_SF"
+FS_STORE="$TMP/finish-sess-sessions.json"
+printf '[{"id":"ses-fin","title":"fin","directory":"%s","projectId":"p1"}]\n' "$P_FS" >"$FS_STORE"
+FS_LOG="$TMP/finish-sess-log.txt"; : >"$FS_LOG"
+out="$(BOSS_TEST_GIT_FAIL='' OPENCODE_STUB_SESSION_STORE="$FS_STORE" OPENCODE_STUB_SESSION_LOG="$FS_LOG" \
+  run_boss_state "$FS_ST" finish finish-sess --project "$P_FS")"
+check_eq "finish session: status" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "finish session: deleted" "0" "$(jq 'length' "$FS_STORE")"
+check_contains "finish session: abort called" "abort /api/session/ses-fin/abort" "$(cat "$FS_LOG")"
+check_contains "finish session: delete called" "delete ses-fin" "$(cat "$FS_LOG")"
+
+FS_FAIL_SF="$FS_ST/applies/$FS_HASH-finish-sess-fail.json"
+jq -n --arg p "$P_FS" \
+  '{change:"finish-sess-fail",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    pane_id:null,tab_id:null,workspace_id:"ws-1",waiter_pid:null,last_state:"idle",
+    merge_state:"none",merged:false,kept:false,
+    ownership:{token:"boss-finalsess2",sessions:[{id:"ses-fin-fail",role:"apply"}]}}' >"$FS_FAIL_SF"
+printf '[{"id":"ses-fin-fail","title":"fin fail","directory":"%s","projectId":"p1"}]\n' "$P_FS" >"$FS_STORE"
+err="$(OPENCODE_STUB_SESSION_STORE="$FS_STORE" OPENCODE_STUB_SESSION_DELETE_FAIL_IDS=ses-fin-fail \
+  run_boss_fail_state "$FS_ST" finish finish-sess-fail --project "$P_FS" 2>&1)"
+check_contains "finish session failure: cleanup_failed" "cleanup_failed" "$err"
+check_eq "finish session failure: state kept" "1" "$([ -f "$FS_FAIL_SF" ] && printf 1 || printf 0)"
+check_eq "finish session failure: session still stored" "1" \
+  "$(jq -r --arg id ses-fin-fail '[.[] | select(.id==$id)] | length' "$FS_STORE")"
+out="$(OPENCODE_STUB_SESSION_STORE="$FS_STORE" run_boss_state "$FS_ST" finish finish-sess-fail --project "$P_FS")"
+check_eq "finish session retry: finished" "finished" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "finish session retry: deleted" "0" "$(jq 'length' "$FS_STORE")"
+
+# Review sidecar removal deletes its session; failure keeps the sidecar.
+P_RS="$TMP/project-review-session"; make_project "$P_RS"
+RS_ST="$TMP/review-session-state"; mkdir -p "$RS_ST/reviews"
+RS_SIDE="$RS_ST/reviews/$(run_lib sha1_hex "$P_RS")-review-sess.json"
+jq -n --arg p "$P_RS" \
+  '{role:"review",change:"review-sess",project:$p,agent:"review-review-sess",
+    pane_id:"p-rev-rs",tab_id:"tab-rev-rs",workspace_id:"ws-a",
+    runner:"opencode-review",engine:"opencode",session_id:"ses-review-1"}' >"$RS_SIDE"
+RS_STORE="$TMP/review-sess-sessions.json"
+printf '[{"id":"ses-review-1","title":"review","directory":"%s","projectId":"p1"}]\n' "$P_RS" >"$RS_STORE"
+HERDR_PANE_ID='' HERDR_DEAD_TABS=tab-rev-rs HERDR_TABS_JSON='[]' OPENCODE_STUB_SESSION_STORE="$RS_STORE" \
+  run_lib_state "$RS_ST" herdr_close_review_tab "$P_RS" review-sess >/dev/null 2>&1
+check_eq "review cleanup session: deleted" "0" "$(jq 'length' "$RS_STORE")"
+check_eq "review cleanup session: sidecar removed" "0" "$([ -f "$RS_SIDE" ] && printf 1 || printf 0)"
+
+jq -n --arg p "$P_RS" \
+  '{role:"review",change:"review-sess",project:$p,agent:"review-review-sess",
+    pane_id:"p-rev-rs2",tab_id:"tab-rev-rs2",workspace_id:"ws-a",
+    runner:"opencode-review",engine:"opencode",session_id:"ses-review-2"}' >"$RS_SIDE"
+printf '[{"id":"ses-review-2","title":"review","directory":"%s","projectId":"p1"}]\n' "$P_RS" >"$RS_STORE"
+rc=0
+HERDR_PANE_ID='' HERDR_DEAD_TABS=tab-rev-rs2 HERDR_TABS_JSON='[]' OPENCODE_STUB_SESSION_STORE="$RS_STORE" \
+  OPENCODE_STUB_SESSION_DELETE_FAIL_IDS=ses-review-2 \
+  run_lib_state "$RS_ST" herdr_close_review_tab "$P_RS" review-sess >/dev/null 2>&1 || rc=$?
+check_eq "review cleanup session failure: rc" "1" "$rc"
+check_eq "review cleanup session failure: sidecar kept" "1" "$([ -f "$RS_SIDE" ] && printf 1 || printf 0)"
+check_eq "review cleanup session failure: session kept" "1" \
+  "$(jq -r --arg id ses-review-2 '[.[] | select(.id==$id)] | length' "$RS_STORE")"
+
+# Plan sidecar removal through doctor --fix deletes its session.
+P_PL="$TMP/project-plan-session"; make_project "$P_PL"
+PL_ST="$TMP/plan-session-state"; mkdir -p "$PL_ST/plans"
+PL_SIDE="$PL_ST/plans/$(run_lib sha1_hex "$P_PL")-plan-deepseek--scope.json"
+jq -n --arg p "$P_PL" \
+  '{project:$p,scope:"scope",agent:"plan-plan-deepseek--scope",engine:"opencode",
+    runner:"plan-deepseek",session_id:"ses-plan-1",pane_id:"p-plan-pl",
+    tab_id:"tab-plan-pl",workspace_id:"ws-a"}' >"$PL_SIDE"
+PL_STORE="$TMP/plan-sess-sessions.json"
+printf '[{"id":"ses-plan-1","title":"plan","directory":"%s","projectId":"p1"}]\n' "$P_PL" >"$PL_STORE"
+doc="$(HERDR_DEAD_TABS=tab-plan-pl HERDR_TABS_JSON='[]' OPENCODE_STUB_SESSION_STORE="$PL_STORE" \
+  run_boss_state "$PL_ST" doctor --project "$P_PL" --json --fix 2>/dev/null)"
+check_eq "plan cleanup session: deleted" "0" "$(jq 'length' "$PL_STORE")"
+check_eq "plan cleanup session: sidecar removed" "0" "$([ -f "$PL_SIDE" ] && printf 1 || printf 0)"
+check_contains "plan cleanup session: reported" "ses-plan-1" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .hint')"
+
+# Live apply/review/plan sessions are never deleted by doctor --fix.
+printf '[{"id":"ses-live","title":"live","directory":"%s","projectId":"p1"}]\n' "$GH_LIVE_WT" >"$GH_STORE"
+jq -n --arg p "$P_PL" \
+  '{project:$p,scope:"scope",agent:"plan-plan-deepseek--scope",engine:"opencode",
+    runner:"plan-deepseek",session_id:"ses-plan-live",pane_id:"p-plan-live",
+    tab_id:"tab-plan-live",workspace_id:"ws-a"}' >"$PL_SIDE"
+printf '[{"id":"ses-plan-live","title":"live plan","directory":"%s","projectId":"p1"}]\n' "$P_PL" >"$PL_STORE"
+doc="$(OPENCODE_STUB_SESSION_STORE="$PL_STORE" run_boss_state "$PL_ST" doctor --project "$P_PL" --json --fix 2>/dev/null)"
+check_eq "doctor fix live plan session: preserved" "1" \
+  "$(jq -r --arg id ses-plan-live '[.[] | select(.id==$id)] | length' "$PL_STORE")"
+check_eq "doctor fix live plan sidecar: preserved" "1" "$([ -f "$PL_SIDE" ] && printf 1 || printf 0)"
+
+# 90f. Prompt and shared-skill wording: synchronous tests, no background test
+# processes, and no duplicate suite-lock wording.
+PTEST="$(run_apply_lib apply_test_prompt_block p c)"
+check_contains "prompt: synchronous tests" "synchronously" "$PTEST"
+check_contains "prompt: no background process" "do not leave background test processes" "$PTEST"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md" "$ROOT/README.md"; do
+  nm="$(basename "$f")"
+  check_contains "doc ($nm): synchronous sentence" "Run tests synchronously and do not leave background test processes" "$(cat "$f")"
+done
+check_contains "docs: acp hygiene owner" "remains the owner of test fixtures" "$(cat "$ROOT/README.md")"
+check_contains "docs: suite lock owner" "remains the owner of the shared suite lock" "$(cat "$ROOT/README.md")"
+
+# 90g. P2 fixes: idempotent session cleanup, non-/proc reaper fallback and
+# fail-closed discovery, failed-dispatch stop rollback, rm-fallback common-dir
+# check, Herdr-unknown ghost handling and doctor cleanup-incomplete records.
+
+# 5.1 Session cleanup is idempotent for unknown ids, 404 responses and retries.
+P_OC1="$TMP/project-session-idem"; make_project "$P_OC1"
+OC1_ST="$TMP/session-idem-state"; mkdir -p "$OC1_ST/applies"
+OC1_HASH="$(run_lib sha1_hex "$P_OC1")"
+OC1_SF="$OC1_ST/applies/$OC1_HASH-session-idem.json"
+jq -n --arg p "$P_OC1" \
+  '{change:"session-idem",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    ownership:{token:"boss-oc1",sessions:[{id:"ses-unknown-1",role:"apply"}]}}' >"$OC1_SF"
+OC1_STORE="$TMP/session-idem-store.json"
+printf '[{"id":"ses-other","title":"other","directory":"%s","projectId":"p1"}]\n' "$P_OC1" >"$OC1_STORE"
+OC1_OUT="$(OPENCODE_STUB_SESSION_STORE="$OC1_STORE" run_lib_state "$OC1_ST" opencode_apply_sessions_cleanup "$OC1_SF")"
+check_eq "session cleanup unknown id: ok" "true" "$(printf '%s' "$OC1_OUT" | jq -r '.ok')"
+check_eq "session cleanup unknown id: failed empty" "0" "$(printf '%s' "$OC1_OUT" | jq '.failed | length')"
+check_eq "session cleanup unknown id: unrelated kept" "1" "$(jq 'length' "$OC1_STORE")"
+jq -n --arg p "$P_OC1" \
+  '{change:"session-nf",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    ownership:{token:"boss-oc1b",sessions:[{id:"ses-nf-abort",role:"apply"},{id:"ses-nf-delete",role:"apply"}]}}' >"$OC1_SF"
+printf '[{"id":"ses-nf-abort","directory":"%s"},{"id":"ses-nf-delete","directory":"%s"}]\n' "$P_OC1" "$P_OC1" >"$OC1_STORE"
+OC1_OUT="$(OPENCODE_STUB_SESSION_STORE="$OC1_STORE" OPENCODE_STUB_SESSION_ABORT_NOT_FOUND_IDS=ses-nf-abort \
+  OPENCODE_STUB_SESSION_DELETE_NOT_FOUND_IDS=ses-nf-delete \
+  run_lib_state "$OC1_ST" opencode_apply_sessions_cleanup "$OC1_SF")"
+check_eq "session cleanup 404: ok" "true" "$(printf '%s' "$OC1_OUT" | jq -r '.ok')"
+check_eq "session cleanup 404: store empty" "0" "$(jq 'length' "$OC1_STORE")"
+
+P_SR="$TMP/project-session-retry"; make_git_project "$P_SR"
+make_change "$P_SR" session-retry '- [ ] 1.1 Code.'
+plan_commit "$P_SR" session-retry >/dev/null
+SR_ST="$TMP/session-retry-state"; mkdir -p "$SR_ST"
+out="$(run_boss_state "$SR_ST" dispatch session-retry --project "$P_SR" --worktree)"
+SR_SF="$SR_ST/applies/$(run_lib sha1_hex "$P_SR")-session-retry.json"
+if [ ! -f "$SR_SF" ]; then bad "session cleanup retry: dispatch produced no state: $out"; fi
+tmp_sr="$(mktemp)"
+if jq '.ownership.sessions = [{id:"ses-retry-1",role:"apply"}]' "$SR_SF" >"$tmp_sr" 2>/dev/null; then
+  mv "$tmp_sr" "$SR_SF"
+else
+  rm -f "$tmp_sr"
+fi
+SR_STORE="$TMP/session-retry-store.json"
+printf '[{"id":"ses-retry-1","title":"retry","directory":"%s","projectId":"p1"}]\n' "$P_SR" >"$SR_STORE"
+err="$(BOSS_TEST_GIT_FAIL='branch -D' OPENCODE_STUB_SESSION_STORE="$SR_STORE" \
+  run_boss_fail_state "$SR_ST" finish session-retry --project "$P_SR" --discard 2>&1)"
+check_contains "session cleanup retry: first failure" "cleanup_failed" "$err"
+check_eq "session cleanup retry: session deleted first" "0" "$(jq 'length' "$SR_STORE")"
+check_eq "session cleanup retry: state kept" "1" "$([ -f "$SR_SF" ] && printf 1 || printf 0)"
+out="$(OPENCODE_STUB_SESSION_STORE="$SR_STORE" \
+  run_boss_state "$SR_ST" finish session-retry --project "$P_SR" --discard)"
+check_eq "session cleanup retry: retry status" "discarded" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "session cleanup retry: state removed" "0" "$([ -f "$SR_SF" ] && printf 1 || printf 0)"
+
+# 5.2 Reaper ps fallback lists and stops owned processes; unavailable discovery
+# fails closed instead of reporting success.
+REAP_PS_TOKEN="boss-reap-ps-$$-$(date +%s)"
+spawn_detached "$REAP_PS_TOKEN" "$REAP_DIR/ps.pid" normal
+sleep 0.2
+REAP_PS_PID="$(cat "$REAP_DIR/ps.pid")"
+REAP_PIDS="$REAP_PIDS $REAP_PS_PID"
+out="$(BOSS_PROC_ROOT=/nonexistent/none run_lib boss_process_list_raw --token "$REAP_PS_TOKEN")"
+check_eq "reaper ps fallback: lists owned" "1" \
+  "$(printf '%s' "$out" | jq --argjson p "$REAP_PS_PID" '[.owned[]? | select(.pid == $p)] | length')"
+check_eq "reaper ps fallback: marker evidence" "marker" \
+  "$(printf '%s' "$out" | jq -r --argjson p "$REAP_PS_PID" '.owned[]? | select(.pid == $p) | .evidence')"
+out="$(BOSS_PROC_ROOT=/nonexistent/none run_lib boss_process_reap_raw --token "$REAP_PS_TOKEN" --grace 0.4)"
+check_eq "reaper ps fallback: stopped" "0" "$(process_running "$REAP_PS_PID" && printf 1 || printf 0)"
+check_eq "reaper ps fallback: survivors empty" "0" "$(printf '%s' "$out" | jq '.survivors | length')"
+rc=0
+out="$(BOSS_PROC_ROOT=/nonexistent/none BOSS_PS_BIN=/bin/false \
+  run_lib boss_process_list_raw --token "$REAP_PS_TOKEN" 2>/dev/null)" || rc=$?
+check_eq "reaper discovery failure: list rc" "1" "$rc"
+check_eq "reaper discovery failure: list ok false" "false" "$(printf '%s' "$out" | jq -r '.ok')"
+rc=0
+out="$(BOSS_PROC_ROOT=/nonexistent/none BOSS_PS_BIN=/bin/false \
+  run_lib boss_process_reap_raw --token "$REAP_PS_TOKEN" --grace 0.1 2>/dev/null)" || rc=$?
+check_eq "reaper discovery failure: reap rc" "1" "$rc"
+check_eq "reaper discovery failure: survivor reported" "true" \
+  "$(printf '%s' "$out" | jq '(.survivors // []) | length >= 1')"
+check_contains "reaper discovery failure: evidence" "discovery" \
+  "$(printf '%s' "$out" | jq -r '.survivors[0].evidence // ""')"
+
+# 5.3 Failed dispatch keeps state and reports cleanup_failed when owned
+# processes survive, for base-checkout and existing-worktree dispatches.
+for fst_kind in base existing; do
+  FST_TOK="boss-failstop-$fst_kind-$$-$(date +%s)"
+  FST_STATE="$TMP/failstop-$fst_kind.json"
+  FST_WT=""
+  if [ "$fst_kind" = "existing" ]; then
+    FST_WT="$TMP/failstop-existing-wt"; mkdir -p "$FST_WT"
+  fi
+  jq -n --arg p "$TMP/failstop-project" --arg t "$FST_TOK" --arg w "$FST_WT" --arg k "$fst_kind" \
+    '{change:("failstop-" + $k), project:$p,
+      worktree:(if $w == "" then null else $w end),
+      ownership:{token:$t,sessions:[]}}' >"$FST_STATE"
+  spawn_detached "$FST_TOK" "$TMP/failstop-$fst_kind.pid" normal
+  sleep 0.2
+  FST_CHILD="$(cat "$TMP/failstop-$fst_kind.pid")"
+  REAP_PIDS="$REAP_PIDS $FST_CHILD"
+  rc=0
+  err="$(BOSS_FAILED_STATE="$FST_STATE" BOSS_FAILED_ACP_PID=999999 \
+    BOSS_REAP_PROTECT_PIDS="$FST_CHILD" BOSS_REAP_GRACE_S=0.2 \
+    run_lib die_json dispatch_failed "boom" 2>&1)" || rc=$?
+  check_eq "failed dispatch $fst_kind stop: rc" "1" "$rc"
+  check_contains "failed dispatch $fst_kind stop: cleanup_failed" "cleanup_failed" "$err"
+  check_eq "failed dispatch $fst_kind stop: state kept" "1" \
+    "$([ -f "$FST_STATE" ] && printf 1 || printf 0)"
+  check_eq "failed dispatch $fst_kind stop: cleanup incomplete" "incomplete" \
+    "$(jq -r '.cleanup.state // empty' "$FST_STATE" 2>/dev/null || true)"
+  check_eq "failed dispatch $fst_kind stop: survivor residual" "$FST_CHILD" \
+    "$(jq -r '.cleanup.residuals.survivors[0].pid // empty' "$FST_STATE" 2>/dev/null || true)"
+  if [ "$fst_kind" = "existing" ]; then
+    check_eq "failed dispatch existing worktree: kept" "1" \
+      "$([ -d "$FST_WT" ] && printf 1 || printf 0)"
+  fi
+done
+
+# 5.4 The rm -rf fallback requires non-empty equal project and worktree git
+# common dirs; empty or mismatched values keep the directory.
+P_RM1="$TMP/project-rm-nogit"; make_project "$P_RM1"
+RM1_HASH="$(run_lib sha1_hex "$P_RM1")"
+RM1_ST="$TMP/rm-nogit-state"
+RM1_WT="$RM1_ST/worktrees/$RM1_HASH/rm-wt"
+mkdir -p "$RM1_WT"; git -C "$RM1_WT" init -q
+printf 'keep\n' >"$RM1_WT/keep.txt"
+rc=0
+out="$(BOSS_TEST_GIT_SKIP='worktree remove' \
+  run_lib_state "$RM1_ST" boss_worktree_remove_verified "$P_RM1" "$RM1_WT" boss/rm-wt "" "" 2>/dev/null)" || rc=$?
+check_eq "rm fallback project common empty: rc" "1" "$rc"
+check_contains "rm fallback project common empty: mismatch" "worktree_common_dir_mismatch" \
+  "$(printf '%s' "$out" | jq -r '.detail // ""')"
+check_eq "rm fallback project common empty: dir kept" "1" \
+  "$([ -d "$RM1_WT" ] && printf 1 || printf 0)"
+P_RM2="$TMP/project-rm-git"; make_git_project "$P_RM2"
+RM2_HASH="$(run_lib sha1_hex "$P_RM2")"
+RM2_ST="$TMP/rm-git-state"
+RM2_WT="$RM2_ST/worktrees/$RM2_HASH/rm-wt2"
+mkdir -p "$RM2_WT"
+printf 'keep\n' >"$RM2_WT/keep.txt"
+rc=0
+out="$(BOSS_TEST_GIT_SKIP='worktree remove' \
+  run_lib_state "$RM2_ST" boss_worktree_remove_verified "$P_RM2" "$RM2_WT" boss/rm-wt2 "" "" 2>/dev/null)" || rc=$?
+check_eq "rm fallback worktree common empty: rc" "1" "$rc"
+check_contains "rm fallback worktree common empty: mismatch" "worktree_common_dir_mismatch" \
+  "$(printf '%s' "$out" | jq -r '.detail // ""')"
+check_eq "rm fallback worktree common empty: dir kept" "1" \
+  "$([ -d "$RM2_WT" ] && printf 1 || printf 0)"
+
+# 5.5 Unavailable Herdr makes sidecar tab liveness unknown: keep the session,
+# the sidecar and its processes instead of reaping on a transient failure.
+P_GH2="$TMP/project-ghost-unknown"; make_git_project "$P_GH2"
+GH2_ST="$TMP/ghost-unknown-state"; mkdir -p "$GH2_ST/plans"
+GH2_SIDE="$GH2_ST/plans/$(run_lib sha1_hex "$P_GH2")-plan-ghost--scope.json"
+jq -n --arg p "$P_GH2" \
+  '{project:$p,scope:"scope",agent:"plan-ghost",engine:"opencode",
+    runner:"plan-opencode",session_id:"ses-transient",pane_id:"p-transient",
+    tab_id:"tab-transient",workspace_id:"ws-a"}' >"$GH2_SIDE"
+GH2_STORE="$TMP/ghost-unknown-store.json"
+printf '[{"id":"ses-transient","title":"live plan","directory":"%s","projectId":"p1"}]\n' "$P_GH2" >"$GH2_STORE"
+GH2_PID="$(python3 - "$TMP/ghost-unknown.pid" <<'PY'
+import os, subprocess, sys
+env = dict(os.environ)
+env["OPENCODE_SESSION_ID"] = "ses-transient"
+env.pop("BOSS_APPLY_TOKEN", None)
+p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(90)"],
+                     start_new_session=True, env=env,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+open(sys.argv[1], "w").write(str(p.pid))
+print(p.pid)
+PY
+)"
+sleep 0.2
+doc="$(HERDR_TAB_LIST_FAIL=1 HERDR_TAB_GET_FAIL=1 OPENCODE_STUB_SESSION_STORE="$GH2_STORE" \
+  run_boss_state "$GH2_ST" doctor --project "$P_GH2" --json --fix 2>/dev/null)"
+check_eq "ghost transient herdr: session preserved" "1" \
+  "$(jq -r --arg id ses-transient '[.[] | select(.id==$id)] | length' "$GH2_STORE")"
+check_eq "ghost transient herdr: sidecar kept" "1" \
+  "$([ -f "$GH2_SIDE" ] && printf 1 || printf 0)"
+check_eq "ghost transient herdr: process alive" "1" \
+  "$(process_running "$GH2_PID" && printf 1 || printf 0)"
+check_contains "ghost transient herdr: reported unverified" "unavailable" \
+  "$(printf '%s' "$doc" | jq -r '.checks[] | select(.id=="ghost_sessions") | .hint // ""')"
+kill -9 "$GH2_PID" 2>/dev/null || true
+
+# 5.7 Doctor --fix records cleanup.state=incomplete with residuals when stop or
+# session cleanup fails, status reports it and a retry converges.
+P_DI="$TMP/project-doctor-incomplete"; make_git_project "$P_DI"
+DI_ST="$TMP/doctor-incomplete-state"; mkdir -p "$DI_ST/applies"
+DI_HASH="$(run_lib sha1_hex "$P_DI")"
+DI_SF="$DI_ST/applies/$DI_HASH-di-stale.json"
+DI_WT="$DI_ST/worktrees/$DI_HASH/di-stale"
+jq -n --arg p "$P_DI" --arg w "$DI_WT" \
+  '{change:"di-stale",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    pane_id:null,tab_id:null,waiter_pid:null,worktree:$w,branch:"boss/di-stale",
+    merge_state:"none",merged:false,kept:false,last_state:"idle",
+    ownership:{token:"boss-di-stale",sessions:[{id:"ses-di-stale",role:"apply"}]}}' >"$DI_SF"
+DI_STORE="$TMP/doctor-incomplete-store.json"
+printf '[{"id":"ses-di-stale","title":"di","directory":"%s","projectId":"p1"}]\n' "$P_DI" >"$DI_STORE"
+doc="$(OPENCODE_STUB_SESSION_STORE="$DI_STORE" OPENCODE_STUB_SESSION_DELETE_FAIL_IDS=ses-di-stale \
+  run_boss_state "$DI_ST" doctor --project "$P_DI" --json --fix 2>/dev/null)"
+check_eq "doctor fix stale session failure: state kept" "1" \
+  "$([ -f "$DI_SF" ] && printf 1 || printf 0)"
+check_eq "doctor fix stale session failure: cleanup incomplete" "incomplete" \
+  "$(jq -r '.cleanup.state // empty' "$DI_SF")"
+check_contains "doctor fix stale session failure: error recorded" "session cleanup failed" \
+  "$(jq -r '.cleanup.last_error // ""' "$DI_SF")"
+check_eq "doctor fix stale session failure: session residual" "false" \
+  "$(jq -r '.cleanup.residuals.sessions.ok' "$DI_SF")"
+st="$(run_boss_state "$DI_ST" status di-stale --project "$P_DI" --json 2>/dev/null)"
+check_eq "status after stale cleanup failure: incomplete" "incomplete" \
+  "$(printf '%s' "$st" | jq -r '.cleanup.state // empty')"
+out="$(OPENCODE_STUB_SESSION_STORE="$DI_STORE" \
+  run_boss_state "$DI_ST" doctor --project "$P_DI" --json --fix 2>/dev/null)"
+check_eq "doctor fix stale session retry: session deleted" "0" "$(jq 'length' "$DI_STORE")"
+check_eq "doctor fix stale session retry: state removed" "0" \
+  "$([ -f "$DI_SF" ] && printf 1 || printf 0)"
+
+P_DM="$TMP/project-doctor-merged-stop"; make_git_project "$P_DM"
+DM_ST="$TMP/doctor-merged-stop-state"; mkdir -p "$DM_ST/applies"
+DM_HASH="$(run_lib sha1_hex "$P_DM")"
+DM_WT="$DM_ST/worktrees/$DM_HASH/dm-stop"
+mkdir -p "$(dirname "$DM_WT")"
+git -C "$P_DM" worktree add -q -b boss/dm-stop "$DM_WT" HEAD
+DM_SF="$DM_ST/applies/$DM_HASH-dm-stop.json"
+DM_TOK="boss-dm-stop-$$"
+jq -n --arg p "$P_DM" --arg w "$DM_WT" --arg t "$DM_TOK" \
+  '{change:"dm-stop",project:$p,runner:"opencode",kind:"opencode",transport:"herdr",
+    pane_id:null,tab_id:null,workspace_id:"ws-wt-dm-stop",waiter_pid:null,
+    worktree:$w,branch:"boss/dm-stop",worktree_workspace:"ws-wt-dm-stop",
+    merge_state:"done",merged:true,merge_test:"pass",kept:false,last_state:"idle",
+    ownership:{token:$t,sessions:[]}}' >"$DM_SF"
+spawn_detached "$DM_TOK" "$TMP/doctor-merged-stop.pid" normal
+sleep 0.2
+DM_CHILD="$(cat "$TMP/doctor-merged-stop.pid")"
+REAP_PIDS="$REAP_PIDS $DM_CHILD"
+doc="$(BOSS_REAP_PROTECT_PIDS="$DM_CHILD" BOSS_REAP_GRACE_S=0.2 \
+  run_boss_state "$DM_ST" doctor --project "$P_DM" --json --fix 2>/dev/null)"
+check_eq "doctor fix merged stop failure: state kept" "1" \
+  "$([ -f "$DM_SF" ] && printf 1 || printf 0)"
+check_eq "doctor fix merged stop failure: cleanup incomplete" "incomplete" \
+  "$(jq -r '.cleanup.state // empty' "$DM_SF")"
+check_contains "doctor fix merged stop failure: error recorded" "processes" \
+  "$(jq -r '.cleanup.last_error // ""' "$DM_SF")"
+check_eq "doctor fix merged stop failure: survivor residual" "$DM_CHILD" \
+  "$(jq -r '.cleanup.residuals.survivors[0].pid // empty' "$DM_SF")"
+st="$(run_boss_state "$DM_ST" status dm-stop --project "$P_DM" --json 2>/dev/null)"
+check_eq "status after merged stop failure: incomplete" "incomplete" \
+  "$(printf '%s' "$st" | jq -r '.cleanup.state // empty')"
+doc="$(BOSS_REAP_GRACE_S=0.2 run_boss_state "$DM_ST" doctor --project "$P_DM" --json --fix 2>/dev/null)"
+check_eq "doctor fix merged stop retry: state removed" "0" \
+  "$([ -f "$DM_SF" ] && printf 1 || printf 0)"
+check_eq "doctor fix merged stop retry: worktree gone" "0" \
+  "$([ -d "$DM_WT" ] && printf 1 || printf 0)"
+check_eq "doctor fix merged stop retry: branch gone" "0" \
+  "$(git -C "$P_DM" branch --list 'boss/dm-stop' | wc -l | tr -d ' ')"
+check_eq "doctor fix merged stop retry: process dead" "0" \
+  "$(process_running "$DM_CHILD" && printf 1 || printf 0)"
+
+for p in $REAP_PIDS; do kill -9 "$p" 2>/dev/null || true; done
+REAP_PIDS=""
 
 # --------------------------------------------------------------- result ---
 

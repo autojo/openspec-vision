@@ -120,7 +120,7 @@ job_ensure_worktree() {
     return 0
   fi
   mkdir -p "$(dirname "$path")" || die_json "worktree_create_failed" "cannot create the worktree parent for $path"
-  git -C "$project" worktree prune >/dev/null 2>&1 || true
+  boss_git_worktree_admin_remove_target "$project" "$path"
   base="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$base" ] || die_json "git_head" "cannot determine HEAD in $project"
   if git -C "$project" rev-parse --verify --quiet "$branch" >/dev/null 2>&1; then
@@ -628,19 +628,21 @@ cmd_plan_start() {
   start_runner "herdr" "$agent_name" "$pane_id" "$kind" - "${agent_args[@]}"
   await_runner_ready "$agent_name" "$pane_id" "$runner"
   send_prompt "$agent_name" "$prompt"
-  local plan_state
+  local plan_state started_session
+  started_session="$(herdr agent get "$pane_id" 2>/dev/null | jq -r '.result.agent.agent_session.value // .result.agent.agent_session.id // empty' 2>/dev/null || true)"
   plan_state="$(plan_state_file_for "$project" "$scope" "$tag")"
   plan_state_write "$plan_state" "$(jq -nc --arg project "$project" --arg scope "$scope" \
     --arg tag "$tag" --arg profile "$selected_profile" --arg agent "$agent_name" \
     --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg engine "$kind" \
     --arg pane "$pane_id" --arg tab "$tab_id" --arg ws "$workspace_id" \
-    --arg label "$tab_label" \
+    --arg label "$tab_label" --arg sid "$started_session" \
     '{project: $project, scope: $scope,
       tag: (if $tag == "" then null else $tag end),
       profile: (if $profile == "" then null else $profile end),
       agent: $agent, tab_label: $label,
       runner: (if $runner == "" then null else $runner end),
       engine: (if $engine == "" then null else $engine end),
+      session_id: (if $sid == "" then null else $sid end),
       pane_id: $pane, tab_id: $tab, workspace_id: $ws,
       created_at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
   BOSS_FAILED_TAB=""
@@ -653,12 +655,13 @@ cmd_plan_start() {
       --arg agent "$agent_name" --arg pane_id "$pane_id" --arg tab_id "$tab_id" \
       --arg workspace_id "$workspace_id" --arg status "started" \
       --arg tag "$tag" --arg profile "$selected_profile" --arg label "$tab_label" \
-      --arg sidecar "$plan_state" \
+      --arg sidecar "$plan_state" --arg sid "$started_session" \
       '{scope: $scope, project: $project, status: $status, runner: $runner,
         engine: (if $kind == "" then null else $kind end), agent: $agent,
         tag: (if $tag == "" then null else $tag end),
         profile: (if $profile == "" then null else $profile end),
         tab_label: $label, sidecar: $sidecar,
+        session_id: (if $sid == "" then null else $sid end),
         pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id}')"
   else
     printf 'plan tab for %s started: agent %s (runner %s, tab %s)\n' \

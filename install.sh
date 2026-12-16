@@ -26,7 +26,7 @@ boss_skill_marker=".vision-managed"
 runtime_files=(boss boss-lib.sh boss-waiter
   boss-apply.sh boss-status.sh boss-review.sh boss-run.sh boss-doctor.sh boss-mission.sh
   boss-model.sh boss-acp boss-jobs.sh boss-test.sh)
-runtime_lib_files=(boss_acp.py boss_model.py)
+runtime_lib_files=(boss_acp.py boss_model.py boss_process.py)
 opencode_commands_dir="$opencode_dir/commands"
 opencode_agents_dir="$opencode_dir/agents"
 claude_commands_dir="$claude_dir/commands/boss"

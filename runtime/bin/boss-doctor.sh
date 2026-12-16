@@ -38,6 +38,237 @@ doctor_register_project() {
   return 1
 }
 
+# doctor_state_process_owner_live <state-file> -- an open apply state still
+# owns its processes (parked/kept/detached/merged states are finished owners).
+doctor_state_process_owner_live() {
+  jq -e '
+    (.parked // false) != true
+    and (.kept // false) != true
+    and (.last_state // "") != "detached"
+    and (.last_state // "") != "finished"
+    and (.merge_state // "none") != "done"
+  ' "$1" >/dev/null 2>&1
+}
+
+# doctor_state_session_owner_live <state-file> -- a state whose recorded
+# session is still live (parked keeps its resumable session; finished/detached
+# states do not).
+doctor_state_session_owner_live() {
+  jq -e '
+    (.last_state // "") != "detached"
+    and (.last_state // "") != "finished"
+    and (.merge_state // "none") != "done"
+  ' "$1" >/dev/null 2>&1
+}
+
+# doctor_path_in_refs <path> <refs-file> -- 0 when the canonical path appears
+# in the newline-separated canonical reference file.
+doctor_path_in_refs() {
+  local path="$1" refs="$2" canon line
+  canon="$(canonical_path "$path")"
+  [ -f "$refs" ] || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [ "$line" = "$path" ] || [ "$line" = "$canon" ] \
+       || [ "$(canonical_path "$line")" = "$canon" ]; then
+      return 0
+    fi
+  done < "$refs"
+  return 1
+}
+
+# doctor_orphan_backup_name <change> -- unique park/<change>-reaped-<ts> name.
+doctor_orphan_backup_name() {
+  local change="$1" base ts n=1 candidate
+  ts="${BOSS_DOCTOR_BACKUP_TS:-$(date +%Y%m%dT%H%M%S)}"
+  base="park/$(normalize_name "$change")-reaped-$ts"
+  candidate="$base"
+  while git show-ref --verify --quiet "refs/heads/$candidate" 2>/dev/null; do
+    n=$((n + 1))
+    candidate="$base-$n"
+  done
+  printf '%s\n' "$candidate"
+}
+
+# doctor_backup_orphan_work <project> <worktree> <branch> <change> -- create a
+# park/<change>-reaped-<ts> backup branch at the branch head, committing dirty
+# or untracked work onto it first. Prints the backup branch name; returns 1
+# without removing anything when preservation fails.
+doctor_backup_orphan_work() {
+  local project="$1" worktree="$2" branch="$3" change="$4"
+  local head commit tree backup dirty tree_commit
+  head="$(git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" 2>/dev/null || true)"
+  [ -n "$head" ] || return 1
+  commit="$head"
+  dirty="$(git -C "$worktree" status --porcelain 2>/dev/null || true)"
+  if [ -n "$dirty" ]; then
+    git -C "$worktree" add -A >/dev/null 2>&1 || return 1
+    tree="$(git -C "$worktree" write-tree 2>/dev/null || true)"
+    [ -n "$tree" ] || return 1
+    tree_commit="$(GIT_AUTHOR_NAME=boss GIT_AUTHOR_EMAIL=boss@localhost \
+      GIT_COMMITTER_NAME=boss GIT_COMMITTER_EMAIL=boss@localhost \
+      git -C "$worktree" commit-tree "$tree" -p HEAD -m "boss doctor --fix backup of dirty orphan worktree $change" 2>/dev/null || true)"
+    [ -n "$tree_commit" ] || return 1
+    commit="$tree_commit"
+  fi
+  backup="$(doctor_orphan_backup_name "$change")"
+  git -C "$project" branch "$backup" "$commit" >/dev/null 2>&1 || return 1
+  [ "$(git -C "$project" rev-parse --verify --quiet "refs/heads/$backup" 2>/dev/null || true)" = "$commit" ] || return 1
+  printf '%s\n' "$backup"
+}
+
+# doctor_retry_cleanup_state <state-file> <project> -- retry a cleanup
+# incomplete apply state idempotently. Prints JSON {ok, ...}.
+doctor_retry_cleanup_state() {
+  local f="$1" project="$2" change worktree branch workspace mode backup change_norm
+  local cleanup_prev branch_head backup_ok=1 remove_json remove_rc=0 sess_json sess_rc=0
+  change="$(jq -r '.change // empty' "$f" 2>/dev/null || true)"
+  worktree="$(jq -r '.worktree // empty' "$f" 2>/dev/null || true)"
+  branch="$(jq -r '.branch // empty' "$f" 2>/dev/null || true)"
+  workspace="$(jq -r '.worktree_workspace // empty' "$f" 2>/dev/null || true)"
+  mode="$(jq -r '.cleanup.mode // "finish"' "$f" 2>/dev/null || true)"
+  cleanup_prev="$(jq -r '.cleanup.backup_branch // empty' "$f" 2>/dev/null || true)"
+  if ! boss_stop_apply_owned "$f" finish; then
+    local stop_json="${BOSS_STOP_RESULT_JSON:-}"
+    [ -n "$stop_json" ] || stop_json='{}'
+    state_mark_cleanup_incomplete "$f" "$mode" "owned processes survived cleanup retry stop" \
+      "$stop_json" "$cleanup_prev"
+    jq -nc --argjson s "$stop_json" '{ok:false, error:"processes_remaining", residuals:$s}'
+    return 1
+  fi
+  if [ "$mode" = "discard" ]; then
+    branch_head="$(git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" 2>/dev/null || true)"
+    if [ -n "$branch_head" ]; then
+      if [ -n "$cleanup_prev" ] \
+         && [ "$(git -C "$project" rev-parse --verify --quiet "refs/heads/$cleanup_prev" 2>/dev/null || true)" = "$branch_head" ]; then
+        backup="$cleanup_prev"
+      else
+        change_norm="$(normalize_name "$change")"
+        backup="$(doctor_orphan_backup_name "$change_norm")"
+        if ! git -C "$project" branch "$backup" "$branch_head" >/dev/null 2>&1 \
+           || [ "$(git -C "$project" rev-parse --verify --quiet "refs/heads/$backup" 2>/dev/null || true)" != "$branch_head" ]; then
+          backup_ok=0
+        fi
+      fi
+      if [ "$backup_ok" -ne 1 ]; then
+        jq -nc '{ok:false, error:"backup_failed"}'
+        return 1
+      fi
+    fi
+  fi
+  sess_json="$(opencode_apply_sessions_cleanup "$f")" || sess_rc=$?
+  if [ "$sess_rc" -ne 0 ] || [ "$(printf '%s' "$sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+    state_mark_cleanup_incomplete "$f" "$mode" "session cleanup failed during doctor retry" \
+      "$(printf '%s' "$sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')" "$cleanup_prev"
+    jq -nc --argjson s "$sess_json" '{ok:false, error:"session_cleanup_failed", sessions:$s}'
+    return 1
+  fi
+  if [ -n "$worktree" ] || [ -n "$branch" ]; then
+    remove_json="$(boss_worktree_remove_verified "$project" "$worktree" "$branch" "$workspace" "$f")" || remove_rc=$?
+    if [ "$remove_rc" -ne 0 ] \
+       || [ "$(printf '%s' "$remove_json" | jq -r '.worktree_removed == true and .branch_removed == true' 2>/dev/null || printf false)" != "true" ]; then
+      state_mark_cleanup_incomplete "$f" "$mode" "doctor cleanup retry incomplete" "$remove_json" "${backup:-$cleanup_prev}"
+      jq -nc --argjson r "$remove_json" '{ok:false, error:"removal_incomplete", residuals:$r}'
+      return 1
+    fi
+  fi
+  rm -f "$f"
+  inbox_remove "$project" "$change"
+  if [ -n "$worktree" ]; then rmdir "$(dirname "$worktree")" 2>/dev/null || true; fi
+  jq -nc --arg change "$change" --arg backup "${backup:-$cleanup_prev}" \
+    '{ok:true, change:$change, backup_branch:(if $backup == "" then null else $backup end)}'
+}
+
+# doctor_cleanup_orphan_worktree <project> <worktree> -- back up unmerged or
+# dirty work, then verified-remove an orphan boss worktree and branch. Prints
+# JSON {ok, backup_branch, detail}.
+doctor_cleanup_orphan_worktree() {
+  local project="$1" worktree="$2" branch branch_line ws backup remove_json remove_rc=0
+  local change common wt_common
+  if ! boss_worktree_canonical_ok "$project" "$worktree" ""; then
+    jq -nc '{ok:false, detail:"path is not a canonical boss worktree for this project"}'
+    return 1
+  fi
+  branch="$(git -C "$worktree" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+  if [ -z "$branch" ] || [ "$branch" = "HEAD" ]; then
+    branch_line="$(git -C "$project" worktree list --porcelain 2>/dev/null | awk -v p="$worktree" '
+      $0 == "worktree " p { found=1; next }
+      found && /^branch / { sub(/^branch /, ""); print; exit }
+      found && /^$/ { exit }' || true)"
+    branch="${branch_line#refs/heads/}"
+  fi
+  case "$branch" in
+    boss/*) ;;
+    *) jq -nc --arg b "$branch" '{ok:false, detail:("branch is not boss/<change>: " + $b)}'; return 1 ;;
+  esac
+  change="${branch#boss/}"
+  if ! boss_worktree_canonical_ok "$project" "$worktree" "$branch"; then
+    jq -nc '{ok:false, detail:"branch does not match the canonical worktree path"}'
+    return 1
+  fi
+  common="$(boss_git_common_dir "$project" 2>/dev/null || true)"
+  wt_common="$(git -C "$worktree" rev-parse --git-common-dir 2>/dev/null || true)"
+  case "$wt_common" in
+    /*) wt_common="$(canonical_path "$wt_common")" ;;
+    *) wt_common="$(canonical_path "$worktree/$wt_common")" ;;
+  esac
+  if [ -z "$common" ] || [ "$wt_common" != "$common" ]; then
+    jq -nc '{ok:false, detail:"git common dir does not match the project"}'
+    return 1
+  fi
+  # Stop processes working inside the orphan worktree first.
+  local reap_out survivors
+  reap_out="$(boss_process_reap_raw --worktree "$worktree" --grace "${BOSS_REAP_GRACE_S:-2}")"
+  survivors="$(printf '%s' "$reap_out" | jq -r '.survivors // [] | length' 2>/dev/null || printf 1)"
+  if [ "$survivors" != "0" ]; then
+    jq -nc --argjson r "$reap_out" '{ok:false, detail:"processes survived in orphan worktree", process_residuals:$r}'
+    return 1
+  fi
+  if ! backup="$(doctor_backup_orphan_work "$project" "$worktree" "$branch" "$change")"; then
+    jq -nc '{ok:false, detail:"backup of orphan worktree work failed; kept in place"}'
+    return 1
+  fi
+  ws="$(herdr_worktree_list "$project" | jq -r --arg p "$worktree" \
+    'map(select((.path // "") == $p)) | .[0].workspace_id // empty' 2>/dev/null || true)"
+  remove_json="$(boss_worktree_remove_verified "$project" "$worktree" "$branch" "$ws" "")" || remove_rc=$?
+  if [ "$remove_rc" -eq 0 ] \
+     && [ "$(printf '%s' "$remove_json" | jq -r '.worktree_removed == true and .branch_removed == true' 2>/dev/null || printf false)" = "true" ]; then
+    jq -nc --arg backup "$backup" --arg change "$change" \
+      '{ok:true, backup_branch:$backup, change:$change}'
+    return 0
+  fi
+  jq -nc --argjson r "$remove_json" --arg backup "$backup" \
+    '{ok:false, detail:($r.detail // "removal failed"), backup_branch:$backup, residuals:$r}'
+  return 1
+}
+
+# doctor_cleanup_orphan_branch <project> <branch> -- verify boss/<change>
+# naming, back up the branch as park/<change>-reaped-<ts>, delete and verify.
+# Prints JSON {ok, backup_branch, change, detail}.
+doctor_cleanup_orphan_branch() {
+  local project="$1" branch="$2" change head backup out
+  case "$branch" in
+    refs/heads/boss/*) branch="${branch#refs/heads/}"; change="${branch#boss/}" ;;
+    boss/*) change="${branch#boss/}" ;;
+    *) jq -nc '{ok:false, detail:"branch is not boss/<change>"}'; return 1 ;;
+  esac
+  [ -n "$change" ] || { jq -nc '{ok:false, detail:"empty branch change"}'; return 1; }
+  head="$(git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" 2>/dev/null || true)"
+  [ -n "$head" ] || { jq -nc '{ok:false, detail:"branch is gone"}'; return 1; }
+  backup="$(doctor_orphan_backup_name "$change")"
+  if ! git -C "$project" branch "$backup" "$head" >/dev/null 2>&1 \
+     || [ "$(git -C "$project" rev-parse --verify --quiet "refs/heads/$backup" 2>/dev/null || true)" != "$head" ]; then
+    jq -nc '{ok:false, detail:"backup branch could not be created"}'
+    return 1
+  fi
+  out="$(git -C "$project" branch -D "$branch" 2>&1)"
+  if git -C "$project" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null 2>&1; then
+    jq -nc --arg b "$backup" --arg d "$out" '{ok:false, detail:$d, backup_branch:$b}'
+    return 1
+  fi
+  jq -nc --arg backup "$backup" --arg change "$change" '{ok:true, backup_branch:$backup, change:$change}'
+}
+
 # doctor_check_worktrees <project> <have-herdr> <fix> -- the worktree checks of
 # one project: whether dispatch can create a worktree at all, which worktree
 # applies are open, and which worktrees under BOSS_WORKTREES_DIR have no state.
@@ -85,22 +316,45 @@ doctor_check_worktrees() {
         fi
         if [ "$fix" -eq 1 ] && [ -n "$wt_branch" ] && [ "$wt_branch_missing" -eq 1 ]; then
           # Neither the worktree nor its branch exists: nothing can be merged or
-          # restored. Remove the stale state so the change can be dispatched
-          # again, and close a tab that may still point at it.
+          # restored. Stop/reap the owned tree and clean recorded sessions
+          # before deleting the stale state.
+          local stale_stop_ok=1 stale_sess_json stale_sess_rc=0 stale_clean=1
+          local stale_mode stale_err="" stale_res='{}' stale_backup
           wt_tab="$(jq -r '.tab_id // empty' "$wt_f" 2>/dev/null || true)"
           wt_socket="$(jq -r '.acp.control_socket // empty' "$wt_f" 2>/dev/null || true)"
           wt_waiter="$(jq -r '.waiter_pid // empty' "$wt_f" 2>/dev/null || true)"
-          wt_close="$(herdr_close_apply_tabs "$wt_path" "$wt_ch" "$wt_ws" "" "$wt_tab")"
-          [ -n "$wt_close" ] && wt_tabs="$wt_tabs $wt_ch:$(printf '%s' "$wt_close" | paste -sd ',' -)"
-          [ -n "$wt_socket" ] && rm -f "$wt_socket" 2>/dev/null || true
-          if [ -n "$wt_waiter" ] && kill -0 "$wt_waiter" 2>/dev/null; then
-            kill "$wt_waiter" 2>/dev/null || true
+          stale_mode="$(jq -r '.cleanup.mode // "finish"' "$wt_f" 2>/dev/null || true)"
+          [ -n "$stale_mode" ] || stale_mode="finish"
+          stale_backup="$(jq -r '.cleanup.backup_branch // empty' "$wt_f" 2>/dev/null || true)"
+          if ! boss_stop_apply_owned "$wt_f" finish; then
+            stale_stop_ok=0
+            stale_err="doctor stale cleanup: owned processes remain"
+            stale_res="${BOSS_STOP_RESULT_JSON:-}"
+            [ -n "$stale_res" ] || stale_res='{}'
           fi
-          rm -f "$wt_f"
-          inbox_remove "$project" "$wt_ch"
-          rmdir "$(dirname "$wt_path")" 2>/dev/null || true
-          wt_states="$wt_states $wt_ch"
-          log "doctor --fix: removed stale apply state for $wt_ch (worktree and branch $wt_branch are gone)"
+          if [ "$stale_stop_ok" -eq 1 ]; then
+            stale_sess_json="$(opencode_apply_sessions_cleanup "$wt_f")" || stale_sess_rc=$?
+            if [ "$stale_sess_rc" -ne 0 ] || [ "$(printf '%s' "$stale_sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+              stale_clean=0
+              stale_err="doctor stale cleanup: session cleanup failed"
+              stale_res="$(printf '%s' "$stale_sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
+            fi
+          fi
+          if [ "$stale_stop_ok" -eq 1 ] && [ "$stale_clean" -eq 1 ]; then
+            wt_close="$(herdr_close_apply_tabs "$wt_path" "$wt_ch" "$wt_ws" "" "$wt_tab")"
+            [ -n "$wt_close" ] && wt_tabs="$wt_tabs $wt_ch:$(printf '%s' "$wt_close" | paste -sd ',' -)"
+            [ -n "$wt_socket" ] && rm -f "$wt_socket" 2>/dev/null || true
+            kill_waiter "$wt_waiter" >/dev/null 2>&1 || true
+            rm -f "$wt_f"
+            inbox_remove "$project" "$wt_ch"
+            rmdir "$(dirname "$wt_path")" 2>/dev/null || true
+            wt_states="$wt_states $wt_ch"
+            log "doctor --fix: removed stale apply state for $wt_ch (worktree and branch $wt_branch are gone)"
+          else
+            state_mark_cleanup_incomplete "$wt_f" "$stale_mode" \
+              "${stale_err:-doctor stale cleanup incomplete}" "$stale_res" "$stale_backup"
+            wt_warn="$wt_warn $wt_ch:stale state kept (processes or sessions could not be cleaned)"
+          fi
           continue
         fi
         wt_warn="$wt_warn $wt_ch:path missing ($wt_path)"
@@ -116,29 +370,55 @@ doctor_check_worktrees() {
       fi
       if [ "$fix" -eq 1 ] && [ "$wt_merged" = "true" ]; then
         if [ "$wt_kept" = "true" ] || [ "$wt_ms" = "done" ]; then
-          local wt_base_ws wt_closed
+          local wt_base_ws wt_closed wt_stop_ok=1 wt_sess_json wt_sess_rc=0 wt_sess_ok=1 wt_remove_json wt_remove_rc=0
+          local wt_cleanup_err="" wt_cleanup_res='{}'
           wt_tab="$(jq -r '.tab_id // empty' "$wt_f" 2>/dev/null || true)"
           wt_base_ws="$(herdr_workspace_for_path "$project")"
           [ -n "$wt_base_ws" ] || wt_base_ws="$(jq -r '.boss_workspace // empty' "$wt_f" 2>/dev/null || true)"
-          wt_closed="$(herdr_close_apply_tabs "$wt_path" "$wt_ch" "$wt_ws" "$wt_base_ws" "$wt_tab")"
-          if [ -n "$wt_tab" ] && [ "$wt_tab" != "null" ] \
-             && ! printf '%s\n' "$wt_closed" | grep -Fxq "$wt_tab"; then
-            herdr tab close "$wt_tab" >/dev/null 2>&1 || true
+          if ! boss_stop_apply_owned "$wt_f" finish; then
+            wt_stop_ok=0
+            wt_cleanup_err="doctor merged cleanup: owned processes remain"
+            wt_cleanup_res="${BOSS_STOP_RESULT_JSON:-}"
+            [ -n "$wt_cleanup_res" ] || wt_cleanup_res='{}'
           fi
-          if [ -n "$wt_closed" ]; then
-            wt_tabs="$wt_tabs $wt_ch:$(printf '%s' "$wt_closed" | paste -sd ',' -)"
-            log "doctor --fix: closed apply tab(s) $(printf '%s' "$wt_closed" | paste -sd ', ' -) for $wt_ch"
+          if [ "$wt_stop_ok" -eq 1 ]; then
+            wt_sess_json="$(opencode_apply_sessions_cleanup "$wt_f")" || wt_sess_rc=$?
+            if [ "$wt_sess_rc" -ne 0 ] || [ "$(printf '%s' "$wt_sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+              wt_sess_ok=0
+              wt_cleanup_err="doctor merged cleanup: session cleanup failed"
+              wt_cleanup_res="$(printf '%s' "$wt_sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
+            fi
           fi
-          herdr_worktree_remove "$project" "$wt_path" "$wt_ws"
-          git -C "$project" worktree remove --force "$wt_path" >/dev/null 2>&1 || true
-          git -C "$project" worktree prune >/dev/null 2>&1 || true
-          [ -n "$wt_branch" ] && git -C "$project" branch -D "$wt_branch" >/dev/null 2>&1 || true
-          rm -rf "$wt_path" 2>/dev/null || true
-          rmdir "$(dirname "$wt_path")" 2>/dev/null || true
-          rm -f "$wt_f"
-          inbox_remove "$project" "$wt_ch"
-          wt_removed="$wt_removed $wt_ch"
-          log "doctor --fix: removed merged worktree $wt_path for $wt_ch"
+          if [ "$wt_stop_ok" -eq 1 ] && [ "$wt_sess_ok" -eq 1 ]; then
+            wt_remove_json="$(boss_worktree_remove_verified "$project" "$wt_path" "$wt_branch" "$wt_ws" "$wt_f")" || wt_remove_rc=$?
+            if [ "$wt_remove_rc" -eq 0 ] \
+               && [ "$(printf '%s' "$wt_remove_json" | jq -r '.worktree_removed == true and .branch_removed == true' 2>/dev/null || printf false)" = "true" ]; then
+              wt_closed="$(herdr_close_apply_tabs "$wt_path" "$wt_ch" "$wt_ws" "$wt_base_ws" "$wt_tab")"
+              if [ -n "$wt_tab" ] && [ "$wt_tab" != "null" ] \
+                 && ! printf '%s\n' "$wt_closed" | grep -Fxq "$wt_tab"; then
+                herdr tab close "$wt_tab" >/dev/null 2>&1 || true
+              fi
+              if [ -n "$wt_closed" ]; then
+                wt_tabs="$wt_tabs $wt_ch:$(printf '%s' "$wt_closed" | paste -sd ',' -)"
+                log "doctor --fix: closed apply tab(s) $(printf '%s' "$wt_closed" | paste -sd ', ' -) for $wt_ch"
+              fi
+              kill_waiter "$(jq -r '.waiter_pid // empty' "$wt_f" 2>/dev/null || true)" >/dev/null 2>&1 || true
+              rm -f "$wt_f"
+              inbox_remove "$project" "$wt_ch"
+              wt_removed="$wt_removed $wt_ch"
+              log "doctor --fix: removed merged worktree $wt_path for $wt_ch"
+            else
+              local wt_fail_res
+              wt_fail_res="${wt_remove_json:-}"
+              [ -n "$wt_fail_res" ] || wt_fail_res='{}'
+              state_mark_cleanup_incomplete "$wt_f" "finish" "doctor merged cleanup failed" "$wt_fail_res"
+              wt_warn="$wt_warn $wt_ch:merged cleanup incomplete"
+            fi
+          else
+            state_mark_cleanup_incomplete "$wt_f" "finish" \
+              "${wt_cleanup_err:-doctor merged cleanup incomplete}" "$wt_cleanup_res"
+            wt_warn="$wt_warn $wt_ch:merged cleanup skipped (processes or sessions could not be cleaned)"
+          fi
         fi
       fi
     done
@@ -449,6 +729,564 @@ doctor_check_model_runners() {
   done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys[]' 2>/dev/null || true)
 }
 
+# doctor_check_apply_leftovers <project> <fix> -- report and (with --fix)
+# safely reap orphan boss worktrees, branches, processes, stale git worktree
+# registrations and cleanup-incomplete apply states. Never touches live
+# applies, kept unmerged worktrees, other projects or shared daemons.
+doctor_check_apply_leftovers() {
+  local project="$1" fix="$2"
+  local tmp hash_raw hash_canon project_canon root_raw root_canon
+  local refs_wt refs_branch refs_branch_all live_tokens
+  tmp="$(mktemp -d)" || tmp="$TMPDIR/boss-doctor-$$"
+  mkdir -p "$tmp"
+  refs_wt="$tmp/refs_wt"; refs_branch="$tmp/refs_branch"; refs_branch_all="$tmp/refs_branch_all"
+  live_tokens="$tmp/live_tokens"
+  : >"$refs_wt"; : >"$refs_branch"; : >"$refs_branch_all"; : >"$live_tokens"
+  project_canon="$(canonical_path "$project")"
+  hash_raw="$(sha1_hex "$project")"
+  hash_canon="$(sha1_hex "$project_canon")"
+  root_raw="$(canonical_path "$BOSS_WORKTREES_DIR/$hash_raw")"
+  root_canon="$(canonical_path "$BOSS_WORKTREES_DIR/$hash_canon")"
+  local warn="" fixed="" f st_project token st_wt st_br
+  if [ -d "$BOSS_APPLIES_DIR" ]; then
+    for f in "$BOSS_APPLIES_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      st_project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+      token="$(state_ownership_token "$f")"
+      if doctor_state_process_owner_live "$f" && [ -n "$token" ]; then
+        printf '%s\n' "$token" >>"$live_tokens"
+      fi
+      st_wt="$(jq -r '.worktree // empty' "$f" 2>/dev/null || true)"
+      st_br="$(jq -r '.branch // empty' "$f" 2>/dev/null || true)"
+      if [ -n "$st_br" ]; then
+        printf '%s\n' "${st_br#refs/heads/}" >>"$refs_branch_all"
+      fi
+      if [ "$st_project" = "$project" ] || [ "$(canonical_path "$st_project" 2>/dev/null || true)" = "$project_canon" ]; then
+        [ -n "$st_wt" ] && printf '%s\n' "$(canonical_path "$st_wt")" >>"$refs_wt"
+        [ -n "$st_br" ] && printf '%s\n' "${st_br#refs/heads/}" >>"$refs_branch"
+      fi
+    done
+  fi
+
+  # 1) Cleanup-incomplete apply states: retry safely with --fix.
+  if [ -d "$BOSS_APPLIES_DIR" ]; then
+    for f in "$BOSS_APPLIES_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      st_project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+      [ "$st_project" = "$project" ] || [ "$(canonical_path "$st_project" 2>/dev/null || true)" = "$project_canon" ] || continue
+      [ "$(jq -r '.cleanup.state // empty' "$f" 2>/dev/null || true)" = "incomplete" ] || continue
+      local ci_change ci_mode ci_out ci_rc=0
+      ci_change="$(jq -r '.change // "unknown"' "$f" 2>/dev/null || true)"
+      ci_mode="$(jq -r '.cleanup.mode // "finish"' "$f" 2>/dev/null || true)"
+      if [ "$fix" -eq 1 ]; then
+        ci_out="$(doctor_retry_cleanup_state "$f" "$project")" || ci_rc=$?
+        if [ "$ci_rc" -eq 0 ] && [ "$(printf '%s' "$ci_out" | jq -r '.ok // false' 2>/dev/null || printf false)" = "true" ]; then
+          fixed="$fixed cleanup_state:$ci_change"
+          log "doctor --fix: retried incomplete $ci_mode cleanup for $ci_change"
+        else
+          warn="$warn cleanup incomplete for $ci_change ($(printf '%s' "$ci_out" | jq -r '.error // .detail // "failed"' 2>/dev/null || printf failed))"
+        fi
+      else
+        warn="$warn cleanup incomplete ($ci_mode) for $ci_change"
+      fi
+    done
+  fi
+
+  # 2) Orphan worktrees under this project's boss worktree root.
+  local base dir wt_branch wt_clean
+  local seen_wt=" "
+  for base in "$BOSS_WORKTREES_DIR/$hash_raw" "$BOSS_WORKTREES_DIR/$hash_canon"; do
+    [ -d "$base" ] || continue
+    for dir in "$base"/*; do
+      [ -d "$dir" ] || continue
+      local dir_canon
+      dir_canon="$(canonical_path "$dir")"
+      case "$seen_wt" in *" $dir_canon "*) continue ;; esac
+      seen_wt="$seen_wt$dir_canon "
+      # A state file (even kept/unmerged or cleanup-incomplete) claims it.
+      if doctor_path_in_refs "$dir" "$refs_wt"; then continue; fi
+      if [ -f "$BOSS_APPLIES_DIR/$hash_raw-$(basename "$dir").json" ] \
+         || [ -f "$BOSS_APPLIES_DIR/$hash_canon-$(basename "$dir").json" ]; then
+        continue
+      fi
+      wt_branch="$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
+      if [ -z "$wt_branch" ] || [ "$wt_branch" = "HEAD" ]; then
+        wt_branch="$(git -C "$project" worktree list --porcelain 2>/dev/null | awk -v p="$dir" -v pc="$dir_canon" '
+          /^worktree / { cur=substr($0, 10); hit=(cur==p || cur==pc); next }
+          hit && /^branch / { sub(/^branch /, ""); print; exit }
+          hit && /^$/ { hit=0 }' || true)"
+        wt_branch="${wt_branch#refs/heads/}"
+      fi
+      case "$wt_branch" in
+        boss/*) ;;
+        *)
+          warn="$warn orphan worktree $dir has no boss/<change> branch (${wt_branch:-unknown}); left untouched"
+          continue
+          ;;
+      esac
+      if ! boss_worktree_canonical_ok "$project" "$dir" "$wt_branch"; then
+        warn="$warn orphan worktree $dir is not a canonical boss worktree of this project; left untouched"
+        continue
+      fi
+      if [ "$fix" -eq 1 ]; then
+        local ow_out ow_rc=0
+        ow_out="$(doctor_cleanup_orphan_worktree "$project" "$dir")" || ow_rc=$?
+        if [ "$ow_rc" -eq 0 ] && [ "$(printf '%s' "$ow_out" | jq -r '.ok // false' 2>/dev/null || printf false)" = "true" ]; then
+          wt_clean="$wt_branch"
+          fixed="$fixed orphan_worktree:$dir(backup=$(printf '%s' "$ow_out" | jq -r '.backup_branch // ""'))"
+          log "doctor --fix: removed orphan worktree $dir (branch $wt_clean) after backup"
+        else
+          warn="$warn orphan worktree $dir kept ($(printf '%s' "$ow_out" | jq -r '.detail // "backup/removal failed"' 2>/dev/null || printf 'backup/removal failed'))"
+        fi
+      else
+        warn="$warn orphan worktree $dir (branch $wt_branch)"
+      fi
+    done
+  done
+
+  # 3) Stale git worktree registrations pointing into this project's boss root.
+  local stale_regs="$tmp/stale_regs"
+  : >"$stale_regs"
+  local reg_wt="" line
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*)
+        reg_wt="${line#worktree }"
+        if [ ! -d "$reg_wt" ]; then
+          local reg_canon
+          reg_canon="$(canonical_path "$reg_wt")"
+          case "$reg_canon/" in
+            "$root_raw/"*|"$root_canon/"*)
+              printf '%s\n' "$reg_wt" >>"$stale_regs"
+              ;;
+          esac
+        fi
+        ;;
+    esac
+  done < <(git -C "$project" worktree list --porcelain 2>/dev/null || true)
+  local common admin gitdir reg_target
+  common="$(boss_git_common_dir "$project" 2>/dev/null || true)"
+  if [ -n "$common" ] && [ -d "$common/worktrees" ]; then
+    for admin in "$common/worktrees"/*; do
+      [ -d "$admin" ] && [ -f "$admin/gitdir" ] || continue
+      gitdir="$(head -n 1 "$admin/gitdir" 2>/dev/null | sed -e 's/^gitdir:[[:space:]]*//' -e 's/[[:space:]]*$//')"
+      [ -n "$gitdir" ] || continue
+      reg_target="$(dirname "$(canonical_path "$gitdir")")"
+      if [ ! -d "$reg_target" ]; then
+        case "$reg_target/" in
+          "$root_raw/"*|"$root_canon/"*) printf '%s\n' "$reg_target" >>"$stale_regs" ;;
+        esac
+      fi
+    done
+  fi
+  if [ -s "$stale_regs" ]; then
+    while IFS= read -r reg_target; do
+      [ -n "$reg_target" ] || continue
+      if [ "$fix" -eq 1 ]; then
+        boss_git_worktree_admin_remove_target "$project" "$reg_target"
+        if boss_git_worktree_registered "$project" "$reg_target"; then
+          warn="$warn stale worktree registration $reg_target could not be removed"
+        else
+          fixed="$fixed stale_registration:$reg_target"
+          log "doctor --fix: removed stale worktree registration for $reg_target"
+        fi
+      else
+        warn="$warn stale worktree registration for missing path $reg_target"
+      fi
+    done < <(sort -u "$stale_regs")
+  fi
+
+  # 4) Orphan boss/<change> branches not owned by a state or checked out.
+  local branch br_change checked
+  while IFS= read -r branch; do
+    [ -n "$branch" ] || continue
+    case "$branch" in boss/*) ;; *) continue ;; esac
+    if grep -Fxq "$branch" "$refs_branch_all" 2>/dev/null; then continue; fi
+    checked=0
+    if git -C "$project" worktree list --porcelain 2>/dev/null | grep -Fxq "branch refs/heads/$branch"; then
+      checked=1
+    fi
+    [ "$checked" -eq 1 ] && continue
+    br_change="${branch#boss/}"
+    [ -n "$br_change" ] || continue
+    if [ "$fix" -eq 1 ]; then
+      local ob_out ob_rc=0
+      ob_out="$(doctor_cleanup_orphan_branch "$project" "$branch")" || ob_rc=$?
+      if [ "$ob_rc" -eq 0 ] && [ "$(printf '%s' "$ob_out" | jq -r '.ok // false' 2>/dev/null || printf false)" = "true" ]; then
+        fixed="$fixed orphan_branch:$branch(backup=$(printf '%s' "$ob_out" | jq -r '.backup_branch // ""'))"
+        log "doctor --fix: removed orphan branch $branch after backup"
+      else
+        warn="$warn orphan branch $branch kept ($(printf '%s' "$ob_out" | jq -r '.detail // "backup/deletion failed"' 2>/dev/null || printf 'backup/deletion failed'))"
+      fi
+    else
+      warn="$warn orphan branch $branch"
+    fi
+  done < <(git -C "$project" for-each-ref --format='%(refname:short)' refs/heads/boss 2>/dev/null || true)
+
+  # 5) Orphaned owned processes: marker prefix of this project without a live
+  # state token, or legacy processes with cwd inside this project's boss root.
+  local -a proc_list_args=("--token-prefix" "boss-$(printf '%s' "$hash_canon" | cut -c1-12)-")
+  [ "$hash_raw" != "$hash_canon" ] && proc_list_args+=("--token-prefix" "boss-$(printf '%s' "$hash_raw" | cut -c1-12)-")
+  proc_list_args+=("--cwd-prefix" "$BOSS_WORKTREES_DIR/$hash_raw" "--cwd-prefix" "$BOSS_WORKTREES_DIR/$hash_canon")
+  local tok
+  while IFS= read -r tok; do
+    [ -n "$tok" ] && proc_list_args+=("--exclude-token" "$tok")
+  done <"$live_tokens"
+  local proc_list proc_rows="$tmp/proc_rows"
+  : >"$proc_rows"
+  proc_list="$(boss_process_list_raw "${proc_list_args[@]}")"
+  if [ "$(printf '%s' "$proc_list" | jq -r '.ok // true' 2>/dev/null || printf true)" = "false" ]; then
+    warn="$warn process discovery unavailable: $(printf '%s' "$proc_list" | jq -r '.discovery_error // "unknown"' 2>/dev/null || printf unknown)"
+  fi
+  local pid pcmd pcwd pev skip_cwd ref_line
+  while IFS=$'\t' read -r pid pcmd pcwd pev; do
+    [ -n "$pid" ] || continue
+    skip_cwd=0
+    if [ -n "$pcwd" ]; then
+      while IFS= read -r ref_line; do
+        [ -n "$ref_line" ] || continue
+        case "$pcwd/" in
+          "$ref_line/"*) skip_cwd=1; break ;;
+        esac
+      done <"$refs_wt"
+    fi
+    [ "$skip_cwd" -eq 1 ] && continue
+    printf '%s\t%s\t%s\t%s\n' "$pid" "$pcmd" "$pcwd" "$pev" >>"$proc_rows"
+  done < <(printf '%s' "$proc_list" | jq -r '.owned[]? | [.pid, (.cmd // ""), (.cwd // ""), (.evidence // "")] | @tsv' 2>/dev/null || true)
+  if [ -s "$proc_rows" ]; then
+    local proc_desc="" proc_pids="" proc_surv=""
+    while IFS=$'\t' read -r pid pcmd pcwd pev; do
+      [ -n "$pid" ] || continue
+      proc_desc="$proc_desc pid=$pid cmd=$pcmd evidence=$pev;"
+      proc_pids="${proc_pids:+$proc_pids,}$pid"
+    done <"$proc_rows"
+    if [ "$fix" -eq 1 ]; then
+      local -a reap_args=("--pids" "$proc_pids" "--grace" "${BOSS_REAP_GRACE_S:-2}")
+      while IFS= read -r tok; do
+        [ -n "$tok" ] && reap_args+=("--exclude-token" "$tok")
+      done <"$live_tokens"
+      local proc_reap proc_survivors
+      proc_reap="$(boss_process_reap_raw "${reap_args[@]}")"
+      proc_survivors="$(printf '%s' "$proc_reap" | jq -r '.survivors // [] | length' 2>/dev/null || printf 1)"
+      if [ "$proc_survivors" != "0" ]; then
+        proc_surv="$(printf '%s' "$proc_reap" | jq -c '.survivors // []' 2>/dev/null || printf '[]')"
+        warn="$warn orphan process(es) survived:$proc_desc survivors=$proc_surv"
+      else
+        fixed="$fixed orphan_processes:$proc_pids"
+        log "doctor --fix: terminated orphaned owned process(es): $proc_pids"
+      fi
+    else
+      warn="$warn orphan process(es):$proc_desc"
+    fi
+  fi
+
+  local hint=""
+  [ -n "$fixed" ] && hint="reaped leftovers:$fixed"
+  [ -n "$warn" ] && hint="${hint:+$hint; }apply leftovers need attention:$warn"
+  if [ -n "$warn" ]; then
+    doctor_add apply_leftovers warn "$hint"
+  else
+    doctor_add apply_leftovers ok "$hint"
+  fi
+  rm -rf "$tmp" 2>/dev/null || true
+}
+
+# doctor_sidecar_tab_live <sidecar-file> -- 0 when the tab or pane recorded by
+# a review/plan sidecar is live, 1 when a readable Herdr tab list proves the
+# recorded tab is gone, 2 when Herdr is unavailable and liveness is unknown.
+doctor_sidecar_tab_live() {
+  local f="$1" tab pane list rc=0 list_ok=0
+  tab="$(jq -r '.tab_id // empty' "$f" 2>/dev/null || true)"
+  pane="$(jq -r '.pane_id // empty' "$f" 2>/dev/null || true)"
+  list="$(herdr tab list 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$list" ] \
+     && printf '%s' "$list" | jq -e '((.result.tabs // .tabs) | type) == "array"' >/dev/null 2>&1; then
+    list_ok=1
+    if [ -n "$tab" ] && [ "$tab" != "null" ] \
+       && printf '%s' "$list" | jq -e --arg t "$tab" \
+          '((.result.tabs // .tabs) | map(.tab_id) | index($t) != null)' >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  # A live tab/agent query is still positive evidence; absence from a readable
+  # tab list is required before declaring a recorded tab permanently gone.
+  if [ -n "$tab" ] && [ "$tab" != "null" ] && herdr tab get "$tab" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -n "$pane" ] && [ "$pane" != "null" ] && herdr agent get "$pane" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$list_ok" -eq 1 ] && [ -n "$tab" ] && [ "$tab" != "null" ]; then
+    return 1
+  fi
+  return 2
+}
+
+# doctor_check_ghost_sessions <project> <fix> -- detect ghost OpenCode
+# sessions (missing boss worktree, stale/finished owning state or sidecar, or
+# permanently gone tab), and with --fix stop their session processes, abort,
+# delete and verify absence only when no live owner remains.
+doctor_check_ghost_sessions() {
+  local project="$1" fix="$2"
+  local sessions list_ok=1
+  sessions="$(opencode_session_list_json "$project" 2>/dev/null)" || list_ok=0
+  if [ "$list_ok" -ne 1 ]; then
+    doctor_add ghost_sessions warn "cannot list OpenCode sessions ('opencode session list --format json' failed); no sessions deleted"
+    return 0
+  fi
+  local tmp hash_raw hash_canon project_canon root_raw root_canon
+  tmp="$(mktemp -d)" || tmp="$TMPDIR/boss-ghost-$$"
+  mkdir -p "$tmp"
+  local live_ids="$tmp/live_ids" stale_recs="$tmp/stale_recs" stale_no_sess="$tmp/stale_no_sess"
+  local unknown_sidecars="$tmp/unknown_sidecars"
+  : >"$live_ids"; : >"$stale_recs"; : >"$stale_no_sess"; : >"$unknown_sidecars"
+  project_canon="$(canonical_path "$project")"
+  hash_raw="$(sha1_hex "$project")"
+  hash_canon="$(sha1_hex "$project_canon")"
+  root_raw="$(canonical_path "$BOSS_WORKTREES_DIR/$hash_raw")"
+  root_canon="$(canonical_path "$BOSS_WORKTREES_DIR/$hash_canon")"
+
+  local caller_sid="${OPENCODE_SESSION_ID:-}"
+  [ -n "$caller_sid" ] || caller_sid="$(boss_caller_session_id 2>/dev/null || true)"
+  [ -n "$caller_sid" ] && printf '%s\n' "$caller_sid" >>"$live_ids"
+
+  local f st_project sid
+  if [ -d "$BOSS_APPLIES_DIR" ]; then
+    for f in "$BOSS_APPLIES_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      st_project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+      if doctor_state_session_owner_live "$f"; then
+        while IFS= read -r sid; do
+          [ -n "$sid" ] && printf '%s\n' "$sid" >>"$live_ids"
+        done < <(state_sessions_cleanup_ids "$f")
+      else
+        if [ "$st_project" = "$project" ] || [ "$(canonical_path "$st_project" 2>/dev/null || true)" = "$project_canon" ]; then
+          while IFS= read -r sid; do
+            [ -n "$sid" ] || continue
+            printf '%s\t%s\tstate\tstale_state\n' "$sid" "$f" >>"$stale_recs"
+          done < <(state_sessions_cleanup_ids "$f")
+        fi
+      fi
+    done
+  fi
+
+  local sidecar
+  # Review sidecars of this project.
+  if [ -d "$BOSS_REVIEWS_DIR" ]; then
+    for sidecar in "$BOSS_REVIEWS_DIR/$(sha1_hex "$project")-"*.json \
+                    "$BOSS_REVIEWS_DIR/$(sha1_hex "$project_canon")-"*.json; do
+      [ -f "$sidecar" ] || continue
+      [ "$(jq -r '.project // ""' "$sidecar" 2>/dev/null || true)" = "$project" ] \
+        || [ "$(canonical_path "$(jq -r '.project // ""' "$sidecar" 2>/dev/null || true)" 2>/dev/null || true)" = "$project_canon" ] \
+        || continue
+      sid="$(jq -r '.session_id // empty' "$sidecar" 2>/dev/null || true)"
+      local review_tab_state=0
+      doctor_sidecar_tab_live "$sidecar" || review_tab_state=$?
+      case "$review_tab_state" in
+        0)
+          [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+          ;;
+        2)
+          # Herdr could not be queried: treat as unknown/live and never reap.
+          [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+          printf '%s\n' "$sidecar" >>"$unknown_sidecars"
+          ;;
+        *)
+          if [ -n "$sid" ] && [ "$sid" != "null" ]; then
+            printf '%s\t%s\tsidecar\ttab_gone\n' "$sid" "$sidecar" >>"$stale_recs"
+          else
+            printf '%s\n' "$sidecar" >>"$stale_no_sess"
+          fi
+          ;;
+      esac
+    done
+  fi
+  # Plan sidecars of this project.
+  while IFS= read -r sidecar; do
+    [ -n "$sidecar" ] || continue
+    sid="$(jq -r '.session_id // empty' "$sidecar" 2>/dev/null || true)"
+    local plan_tab_state=0
+    doctor_sidecar_tab_live "$sidecar" || plan_tab_state=$?
+    case "$plan_tab_state" in
+      0)
+        [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+        ;;
+      2)
+        # Herdr could not be queried: treat as unknown/live and never reap.
+        [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+        printf '%s\n' "$sidecar" >>"$unknown_sidecars"
+        ;;
+      *)
+        if [ -n "$sid" ] && [ "$sid" != "null" ]; then
+          printf '%s\t%s\tsidecar\ttab_gone\n' "$sid" "$sidecar" >>"$stale_recs"
+        else
+          printf '%s\n' "$sidecar" >>"$stale_no_sess"
+        fi
+        ;;
+    esac
+  done < <(plan_state_files_for "$project" 2>/dev/null || true)
+
+  # Persist current project worktree paths for directory ownership checks.
+  local st_wt_file="$tmp/state_wt"
+  : >"$st_wt_file"
+  if [ -d "$BOSS_APPLIES_DIR" ]; then
+    for f in "$BOSS_APPLIES_DIR"/*.json; do
+      [ -f "$f" ] || continue
+      st_project="$(jq -r '.project // empty' "$f" 2>/dev/null || true)"
+      [ "$st_project" = "$project" ] || [ "$(canonical_path "$st_project" 2>/dev/null || true)" = "$project_canon" ] || continue
+      jq -r '.worktree // empty' "$f" 2>/dev/null | while IFS= read -r line; do
+        [ -n "$line" ] && canonical_path "$line" >>"$st_wt_file"
+      done
+    done
+  fi
+
+  local candidates="$tmp/candidates" seen="$tmp/seen"
+  : >"$candidates"; : >"$seen"
+  local sess_id sess_title sess_dir dir_under=0 dir_other=0 reason
+  local rec_file rec_kind2 rec_reason
+  # List-based candidates.
+  while IFS=$'\t' read -r sess_id sess_title sess_dir; do
+    [ -n "$sess_id" ] || continue
+    if grep -Fxq "$sess_id" "$live_ids" >/dev/null 2>&1; then continue; fi
+    dir_under=0; dir_other=0
+    case "$sess_dir/" in
+      "$root_raw/"*|"$root_canon/"*) dir_under=1 ;;
+    esac
+    if [ "$dir_under" -eq 0 ] && [ -n "$sess_dir" ]; then
+      local wtroot_upper
+      wtroot_upper="$(canonical_path "$BOSS_WORKTREES_DIR")"
+      case "$sess_dir/" in
+        "$wtroot_upper/"*) dir_other=1 ;;
+      esac
+    fi
+    [ "$dir_other" -eq 1 ] && continue
+    reason=""
+    rec_file="$(awk -F '\t' -v id="$sess_id" '$1 == id { print $2 "\t" $3 "\t" $4; exit }' "$stale_recs" 2>/dev/null || true)"
+    if [ -n "$rec_file" ]; then
+      reason="$(printf '%s' "$rec_file" | cut -f3)"
+    elif [ "$dir_under" -eq 1 ]; then
+      if [ ! -d "$sess_dir" ]; then
+        reason="missing_worktree"
+      else
+        # Existing boss-worktree directory: only a ghost when no state claims
+        # the directory as its worktree.
+        if ! awk -v d="$(canonical_path "$sess_dir")" '
+            BEGIN { found = 0 }
+            { p = $0; if (p == d || index(d, p "/") == 1) { found = 1; exit } }
+            END { exit(found ? 0 : 1) }' "$st_wt_file" 2>/dev/null; then
+          reason="no_owner_state"
+        fi
+      fi
+    fi
+    [ -n "$reason" ] || continue
+    if ! grep -Fxq "$sess_id" "$seen" >/dev/null 2>&1; then
+      printf '%s\t%s\t%s\t%s\n' "$sess_id" "$sess_title" "$sess_dir" "$reason" >>"$candidates"
+      printf '%s\n' "$sess_id" >>"$seen"
+    fi
+  done < <(printf '%s' "$sessions" | jq -r '.[]? | [(.id // ""), (.title // ""), (.directory // "")] | @tsv' 2>/dev/null || true)
+
+  # A stale recorded id may already be absent from the session list; still
+  # clean it so the state/sidecar record and retry converge.
+  while IFS=$'\t' read -r sess_id rec_file rec_kind2 rec_reason; do
+    [ -n "$sess_id" ] || continue
+    if grep -Fxq "$sess_id" "$live_ids" >/dev/null 2>&1; then continue; fi
+    grep -Fxq "$sess_id" "$seen" >/dev/null 2>&1 && continue
+    local rec_dir="" rec_title=""
+    if [ -f "$rec_file" ]; then
+      rec_dir="$(jq -r '.worktree // .review_root // .project // ""' "$rec_file" 2>/dev/null || true)"
+      rec_title="$(jq -r '.title // .scope // .change // ""' "$rec_file" 2>/dev/null || true)"
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$sess_id" "$rec_title" "$rec_dir" "$rec_reason" >>"$candidates"
+    printf '%s\n' "$sess_id" >>"$seen"
+  done <"$stale_recs"
+
+  local cand_count=0
+  [ -s "$candidates" ] && cand_count="$(wc -l <"$candidates" | tr -d ' ')"
+  local stale_no_count=0
+  [ -s "$stale_no_sess" ] && stale_no_count="$(wc -l <"$stale_no_sess" | tr -d ' ')"
+  local unknown_count=0
+  [ -s "$unknown_sidecars" ] && unknown_count="$(wc -l <"$unknown_sidecars" | tr -d ' ')"
+
+  if [ "$fix" -ne 1 ]; then
+    if [ "$cand_count" -eq 0 ] && [ "$stale_no_count" -eq 0 ] && [ "$unknown_count" -eq 0 ]; then
+      doctor_add ghost_sessions ok ""
+    else
+      local desc=""
+      while IFS=$'\t' read -r sess_id sess_title sess_dir reason; do
+        [ -n "$sess_id" ] || continue
+        desc="$desc id=$sess_id title=\"$sess_title\" directory=$sess_dir reason=$reason;"
+      done <"$candidates"
+      if [ "$stale_no_count" -gt 0 ]; then
+        desc="$desc stale sidecar(s) without session id: $(paste -sd ', ' "$stale_no_sess" 2>/dev/null || cat "$stale_no_sess");"
+      fi
+      if [ "$unknown_count" -gt 0 ]; then
+        desc="$desc sidecar tab state unknown (Herdr unavailable), kept: $(paste -sd ', ' "$unknown_sidecars" 2>/dev/null || cat "$unknown_sidecars");"
+      fi
+      doctor_add ghost_sessions warn "ghost OpenCode session(s):$desc"
+    fi
+    rm -rf "$tmp" 2>/dev/null || true
+    return 0
+  fi
+
+  local deleted="" failed="" survivors_any=""
+  local cleanup_out cleanup_rc=0
+  while IFS=$'\t' read -r sess_id sess_title sess_dir reason; do
+    [ -n "$sess_id" ] || continue
+    if grep -Fxq "$sess_id" "$live_ids" >/dev/null 2>&1; then continue; fi
+    # Stop orphaned session processes before touching the session store.
+    local reap_out reap_survivors
+    reap_out="$(boss_process_reap_raw --session-ids "$sess_id" --grace "${BOSS_REAP_GRACE_S:-2}")"
+    reap_survivors="$(printf '%s' "$reap_out" | jq -r '.survivors // [] | length' 2>/dev/null || printf 1)"
+    if [ "$reap_survivors" != "0" ]; then
+      failed="$failed $sess_id:processes_survived"
+      survivors_any="$survivors_any $(printf '%s' "$reap_out" | jq -c '.survivors // []' 2>/dev/null || printf '[]')"
+      continue
+    fi
+    cleanup_rc=0
+    cleanup_out="$(opencode_sessions_cleanup_ids "$project" "$sess_id")" || cleanup_rc=$?
+    if [ "$cleanup_rc" -ne 0 ] || [ "$(printf '%s' "$cleanup_out" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
+      failed="$failed $sess_id:delete_or_abort_failed"
+      continue
+    fi
+    # Clear the stale record only after verified deletion.
+    rec_file="$(awk -F '\t' -v id="$sess_id" '$1 == id { print $2; exit }' "$stale_recs" 2>/dev/null || true)"
+    rec_kind2="$(awk -F '\t' -v id="$sess_id" '$1 == id { print $3; exit }' "$stale_recs" 2>/dev/null || true)"
+    if [ -n "$rec_file" ] && [ -f "$rec_file" ]; then
+      if [ "$rec_kind2" = "sidecar" ]; then
+        rm -f "$rec_file" 2>/dev/null || true
+      elif [ "$rec_kind2" = "state" ]; then
+        acp_update_state "$rec_file" '
+          .ownership.sessions = ((.ownership.sessions // []) | map(select((.id // "") != $id)))
+          | (if (.acp.session_id // "") == $id then .acp.session_id = null else . end)
+        ' --arg id "$sess_id"
+      fi
+    fi
+    deleted="$deleted $sess_id"
+    log "doctor --fix: aborted, deleted and verified ghost OpenCode session $sess_id (reason=$reason)"
+  done <"$candidates"
+
+  while IFS= read -r sidecar; do
+    [ -n "$sidecar" ] || continue
+    if sidecar_remove_after_session_cleanup "$sidecar"; then
+      deleted="$deleted sidecar:$(basename "$sidecar")"
+      log "doctor --fix: removed stale sidecar $sidecar"
+    else
+      failed="$failed sidecar:$(basename "$sidecar"):session_cleanup_failed"
+    fi
+  done <"$stale_no_sess"
+
+  if [ -n "$failed" ]; then
+    doctor_add ghost_sessions warn "ghost OpenCode session cleanup failed:$failed${survivors_any:+; survivors:$survivors_any}${deleted:+; deleted:$deleted}${unknown_count:+; unverified Herdr sidecars kept:$unknown_count}"
+  elif [ "$unknown_count" -gt 0 ]; then
+    doctor_add ghost_sessions warn "could not verify Herdr tab state (Herdr unavailable); kept sidecar(s): $(paste -sd ', ' "$unknown_sidecars" 2>/dev/null || cat "$unknown_sidecars")${deleted:+; deleted:$deleted}"
+  elif [ -n "$deleted" ]; then
+    doctor_add ghost_sessions ok "deleted ghost OpenCode session(s):$deleted"
+  else
+    doctor_add ghost_sessions ok ""
+  fi
+  rm -rf "$tmp" 2>/dev/null || true
+}
+
 # cmd_doctor [--project <name|path>] [--json] [--fix] -- preflight the
 # permissions and prerequisites of a run. Read-only by default; --fix performs
 # only safe, reversible repairs. Never blocks: it reports, and exits 0.
@@ -575,6 +1413,8 @@ cmd_doctor() {
   doctor_add suite_lock ok "$suite_lock_desc"
 
   doctor_check_worktrees "$project" "$have_herdr" "$fix"
+  doctor_check_apply_leftovers "$project" "$fix"
+  doctor_check_ghost_sessions "$project" "$fix"
 
   # The registry must only name living panes that are still in their workspace.
   local reg_warn="" reg_removed="" reg_nameless="" reg_f reg_pane reg_ws reg_meta reg_mws reg_name reg_real

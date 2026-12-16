@@ -826,22 +826,35 @@ start_herdr_agent() {
 }
 
 # start_acp_supervisor <state-file> -- launch the detached ACP supervisor for
-# an apply whose state is already on disk. The supervisor owns the child and
-# the turn; it writes its pid, session and readiness itself.
+# an apply whose state is already on disk. The supervisor runs in its own
+# session (so its process group/session is entirely owned) and inherits the
+# apply's ownership marker; it writes its pid, session and readiness itself.
 start_acp_supervisor() {
-  local state_file="$1" bin="${BIN_DIR:-}" change logfile socket
+  local state_file="$1" bin="${BIN_DIR:-}" change logfile socket token
   [ -n "$bin" ] || bin="$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")"
   change="$(jq -r '.change // "acp"' "$state_file" 2>/dev/null || printf acp)"
   logfile="$BOSS_LOGS_DIR/$change-acp.log"
   mkdir -p "$BOSS_LOGS_DIR" "${BOSS_STATE_DIR}/acp" "${BOSS_STATE_DIR}/transcripts" 2>/dev/null || true
   socket="$(jq -r '.acp.control_socket // empty' "$state_file" 2>/dev/null || true)"
   [ -n "$socket" ] && rm -f "$socket" 2>/dev/null || true
-  if command -v nohup >/dev/null 2>&1; then
-    BOSS_LOG_FILE="$logfile" nohup "$bin/boss-acp" "$state_file" >/dev/null 2>&1 &
-  else
-    BOSS_LOG_FILE="$logfile" "$bin/boss-acp" "$state_file" >/dev/null 2>&1 &
-    disown 2>/dev/null || true
+  token="$(state_ownership_token "$state_file")"
+  if [ -z "$token" ]; then
+    token="$(new_apply_token "$(jq -r '.project // empty' "$state_file" 2>/dev/null || true)")"
+    acp_update_state "$state_file" \
+      '.ownership = ((.ownership // {}) + {token: $t}) | .ownership.sessions = (.ownership.sessions // [])' \
+      --arg t "$token"
   fi
+  # Python starts the supervisor in its own session before exec, so the pid
+  # recorded below is the supervisor itself (not a wrapper) and its session is
+  # exclusive to the apply tree.
+  BOSS_LOG_FILE="$logfile" BOSS_APPLY_TOKEN="$token" \
+    python3 -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    pass
+os.execv(sys.argv[1], sys.argv[1:])' \
+    "$bin/boss-acp" "$state_file" >/dev/null 2>&1 &
   local pid=$!
   BOSS_FAILED_ACP_PID="$pid"
   acp_update_state "$state_file" '.acp.supervisor_pid = $pid' --argjson pid "$pid"
@@ -1033,6 +1046,7 @@ dispatch_change() {
   state_file="$(state_file_for "$project" "$change")"
   local existing_worktree="" existing_branch="" existing_base=""
   local existing_touches="[]" existing_declared="false"
+  local existing_ownership_token="" existing_sessions="[]" existing_acp_session=""
   local touches_json="${6:-[]}" declared="${7:-false}"
   if [ -f "$state_file" ]; then
     existing_worktree="$(jq -r '.worktree // empty' "$state_file" 2>/dev/null || true)"
@@ -1040,12 +1054,27 @@ dispatch_change() {
     existing_base="$(jq -r '.base_head // empty' "$state_file" 2>/dev/null || true)"
     existing_touches="$(jq -c '.touches // []' "$state_file" 2>/dev/null || printf '[]')"
     existing_declared="$(jq -r '.declared // false' "$state_file" 2>/dev/null || printf false)"
+    existing_ownership_token="$(state_ownership_token "$state_file")"
+    existing_sessions="$(jq -c 'if (.ownership.sessions | type) == "array" then .ownership.sessions else [] end' "$state_file" 2>/dev/null || printf '[]')"
+    existing_acp_session="$(jq -r '.acp.session_id // empty' "$state_file" 2>/dev/null || true)"
     # A resumed or retriggered apply keeps the declarations it started with;
     # an old state without them stays exclusive.
     touches_json="$existing_touches"
     declared="$existing_declared"
   fi
   [ -n "$existing_worktree" ] && want_worktree=1
+  local apply_token sessions_json
+  if [ -n "$existing_ownership_token" ]; then
+    apply_token="$existing_ownership_token"
+  else
+    apply_token="$(new_apply_token "$project")"
+  fi
+  sessions_json="$existing_sessions"
+  if [ -n "$existing_acp_session" ]; then
+    sessions_json="$(printf '%s' "$sessions_json" | jq -c --arg id "$existing_acp_session" \
+      'if any(.[]?; (.id // "") == $id) then . else . + [{id: $id, role: "apply", recorded_at: null}] end' \
+      2>/dev/null || printf '%s' "$sessions_json")"
+  fi
 
   local max_parallel
   max_parallel="$(mission_max_parallel)" || exit 1
@@ -1230,6 +1259,13 @@ dispatch_change() {
 
   local -a env_args=()
   while IFS= read -r e; do [ -n "$e" ] && env_args+=(--env "$e"); done < <(runner_env_of "$runner")
+  # The native agent (and everything it spawns, including PTY daemons and
+  # detached test shells) inherits the per-apply ownership marker. It is added
+  # after the runner env so a runner env entry cannot override it. The ACP
+  # supervisor gets the same marker directly in its environment below.
+  if [ "$start" != "acp" ]; then
+    env_args+=(--env "BOSS_APPLY_TOKEN=$apply_token")
+  fi
 
   local created
   if [ "${#env_args[@]}" -gt 0 ]; then
@@ -1320,8 +1356,10 @@ dispatch_change() {
     --arg acp_mode "$acp_mode" --arg acp_policy "$acp_policy" --arg acp_transcript "$acp_transcript" \
     --arg acp_socket "$acp_socket" --arg acp_events "$acp_events" --arg acp_boss_bin "$acp_boss_bin" \
     --arg acp_heartbeat "$acp_heartbeat" --arg acp_root "$apply_root" --argjson acp_deny "${acp_deny:-[]}" \
+    --arg ownership_token "$apply_token" --argjson ownership_sessions "$sessions_json" \
     --argjson mode "$mode_json" --argjson model "$model_json" \
     '{change: $change, project: $project, runner: $runner, kind: $kind, transport: $start, apply_cmd: $apply_cmd, note: $note, lessons: $lessons, external_block: $external_block, commit_block: $commit_block, test_block: $test_block, commit_policy: $commit_policy, yield: $yield, agent: $agent, pane_id: $pane_id, tab_id: $tab_id, workspace_id: $workspace_id, worktree: (if $worktree == "" then null else $worktree end), branch: (if $branch == "" then null else $branch end), worktree_workspace: (if $worktree_workspace == "" then null else $worktree_workspace end), touches: $touches, declared: $declared, merge_state: "none", merged: false, merge_test: "not_run", kept: false, boss: $boss, boss_pane: (if $boss_pane == "" then null else $boss_pane end), boss_workspace: (if $boss_workspace == "" then null else $boss_workspace end), boss_cwd: (if $boss_cwd == "" then null else $boss_cwd end), boss_cross_workspace: $boss_cross, boss_cross_project: $boss_cross_project, base_head: (if $base_head == "" then null else $base_head end), waiter_pid: null, started_at: $started_at, last_state: $last_state, last_state_at: $last_state_at, opencode_version: $mode.opencode_version, permission_mode: $mode.permission_mode, model: $model,
+     ownership: {token: $ownership_token, sessions: $ownership_sessions},
      acp: (if $start == "acp" then {
        command: $acp_command, apply_root: $acp_root, prompt: $acp_prompt,
        model: (if $acp_model == "" then null else $acp_model end),
@@ -1358,6 +1396,9 @@ dispatch_change() {
   else
     # Wait until the agent TUI can take input before prompting.
     await_runner_ready "$agent_name" "$pane_id" "$runner"
+    local native_session
+    native_session="$(herdr agent get "$pane_id" 2>/dev/null | jq -r '.result.agent.agent_session.value // .result.agent.agent_session.id // empty' 2>/dev/null || true)"
+    [ -n "$native_session" ] && state_record_session "$state_file" "$native_session" apply
     send_prompt "$agent_name" "$(compose_apply_prompt "$apply_cmd" "$note" "$lessons_block" "$external_block" "$commit_block" "$runner_yield" "$test_block")"
     herdr_raw "pane.report_metadata" "$(jq -nc --arg p "$pane_id" --arg c "$change" \
       '{pane_id: $p, source: "openspec", tokens: {os_change: $c, os_phase: "apply"}}')" >/dev/null || exit 1
