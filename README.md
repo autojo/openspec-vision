@@ -840,6 +840,79 @@ apply tab in that worktree workspace, reports each closed tab, and leaves
 unrelated tabs in the base workspace untouched. Doctor never runs
 `openspec init`; it only reports the command.
 
+### Ownership, verified cleanup and orphan reaping
+
+Every apply records a unique ownership marker (`ownership.token`) in its state
+and exports it as `BOSS_APPLY_TOKEN` to the ACP supervisor and to a native
+apply's Herdr tab, so the agent, PTY daemons, detached `setsid` test shells and
+all their descendants remain attributable to that apply. The marker stays
+stable across retrigger and resume; a new dispatch gets a new marker. The state
+also records the session id history (`ownership.sessions`; ACP sessions are
+appended on every new or restarted session, and native/review/plan tabs record
+their session ids alongside it). Stopping an apply, its supervisor, its waiter
+or a stale dispatch reaps the whole owned process tree: SIGTERM, a bounded
+wait, SIGKILL escalation and a final verification. A process group or session
+is signalled only when every member is owned; shared daemons and other applies
+survive, and unkillable survivors are reported. `acp_stop_supervisor` waits for
+the supervisor to exit, verifies it is gone and reaps remaining marker
+processes instead of returning on the first signal.
+
+Finish cleanup no longer swallows errors. `boss finish` (green cleanup,
+`--discard`, `--keep-worktree`, `--no-merge` and the base-checkout path),
+failed-dispatch rollback and merged `boss doctor --fix` cleanup stop the owned
+tree first, clean recorded OpenCode sessions, then use one verified
+worktree/branch helper. `--discard` creates and verifies its
+`park/<change>-<timestamp>` backup branch before deleting anything. The helper
+captures Herdr/git errors, uses `rm -rf` only on the canonical
+`$BOSS_WORKTREES_DIR/<project-hash>/<change>` path after checking the project's
+git common dir, removes only the targeted stale admin directory (never a global
+`git worktree prune`), deletes the branch only after path and registration are
+gone, and reports `{worktree_removed, branch_removed, worktree_present,
+branch_present, herdr_removed, detail}`. Any incomplete removal keeps the state
+with a `cleanup` record (`cleanup.state = "incomplete"` plus residuals) and
+returns `cleanup_failed` (failed dispatch rollback uses
+`worktree_cleanup_failed`); it never logs or returns `removed: true` until
+removal is verified, and a retry converges.
+
+`boss status` reports an open apply's lingering owned processes
+(`processes_owned` and `processes_owned_count`) and any incomplete `cleanup`
+record without side effects. `boss doctor` adds an `apply_leftovers` check for
+lingering owned processes, orphan worktrees/branches, stale boss worktree
+registrations and cleanup-incomplete states, with pid, command, cwd and
+ownership evidence; a process owned by a live apply is not flagged as an
+orphan. `boss doctor --fix` is safe and idempotent: it verifies the canonical
+path, project hash/common dir and `boss/<change>` naming, backs up unmerged or
+dirty orphan work first (a `park/<change>-reaped-<timestamp>` backup branch,
+including a commit of dirty/untracked work, or keeps the worktree and reports
+why preservation failed), removes only this project's boss-owned worktrees,
+branches and targeted stale admin dirs, terminates only orphaned process trees
+and retries incomplete cleanup. Live applies, kept unmerged worktrees and
+other projects are never touched.
+
+Ghost OpenCode sessions are detected by the `ghost_sessions` doctor check: a
+session whose directory is a missing boss worktree, whose owning state/sidecar
+is stale/finished/discarded, or whose tab is permanently gone is reported with
+id, title, directory and reason. `boss doctor --fix` builds a live-owner index
+(open states, live tabs/sidecars, the caller session), stops orphaned session
+processes by `OPENCODE_SESSION_ID`, then aborts and deletes only unowned
+boss-owned ghosts and verifies absence; live/current sessions, unrecorded
+base-project sessions and other projects are preserved. A failed abort/delete
+keeps the state/sidecar record and stays visible on later doctor runs. Finish,
+discard and permanent review/plan sidecar removal abort and delete recorded
+sessions and keep the record on failure; park and interrupt preserve the
+recorded session for resume. The helper calls `opencode session list --format
+json`, `opencode api post /api/session/<id>/abort` and `opencode session delete
+<id>` from the owning project directory.
+
+Apply prompts tell agents to run tests synchronously through `boss test` and
+not to leave background test processes behind. The runtime reaps owned test
+shells on failed, cancelled or timed-out ACP turns and on stop, finish,
+discard, park and rollback. `boss-acp-hygiene` remains the owner of test fixtures,
+orphaned test supervisors and zero-byte `applies/*.acp.*.tmp` cleanup;
+`boss-suite-lock` remains the owner of the shared suite lock and `boss test`
+serialisation. This change adds no second suite lock and does not duplicate
+those cleanups.
+
 ## OpenCode jobs
 
 `boss` also has an additive OpenCode-only path that needs no Herdr, ACP
@@ -992,6 +1065,9 @@ for `[missions] max_parallel` and appears in `boss status` as
 `merge: test_timeout (... test: timeout)`.
 
 ### Shared suite lock and `boss test`
+
+Run tests synchronously and do not leave background test processes behind;
+stop any test process before ending the turn.
 
 All boss-managed test runs share one host-wide `flock` file at
 `$BOSS_STATE_DIR/locks/suite.lock`:

@@ -2,13 +2,13 @@
 
 ## 1. Ownership marker and process-tree teardown
 
-- [ ] 1.1 Add a per-apply ownership token and session history to dispatch,
+- [x] 1.1 Add a per-apply ownership token and session history to dispatch,
       retrigger and resume state (ACP `.acp.session_id` plus native/review/plan
       session ids), export `BOSS_APPLY_TOKEN` to the supervisor env and Herdr
       tab env, and launch the ACP supervisor in its own session; verify the
       token is stable across retrigger/resume, a new dispatch gets a new token,
       and a spawned child sees the marker in its environment
-- [ ] 1.2 Add a shared process reaper (Python helper plus shell wrapper) that
+- [x] 1.2 Add a shared process reaper (Python helper plus shell wrapper) that
       lists marker-owned processes and recorded descendants, finds detached
       setsid/PTY children, signals TERM then KILL after a bounded grace, only
       kills a process group/session when every member is owned, never kills
@@ -16,7 +16,7 @@
       survivor results; verify with tests for a detached child, a shared daemon
       left alive, a simulated unkillable survivor and an unrelated project
       process
-- [ ] 1.3 Integrate the reaper with `boss_acp.py` (spawn child with
+- [x] 1.3 Integrate the reaper with `boss_acp.py` (spawn child with
       `start_new_session`, `stop_child`, `request_stop`, `cleanup`, and
       failed/cancelled/timed-out turn cleanup), `acp_stop_supervisor`
       (wait/verify/TERM/KILL), `kill_waiter` (wait/escalate), failed-dispatch
@@ -24,13 +24,13 @@
       park and native interrupt; verify supervisor shutdown stops a detached
       test/PTY child within the budget, survivors are reported as a failure,
       failed dispatch leaves no owned process and live/other applies survive
-- [ ] 1.4 Keep the ownership and stop behavior out of `boss-acp-hygiene`'s
+- [x] 1.4 Keep the ownership and stop behavior out of `boss-acp-hygiene`'s
       test-fixture/temp-file scope; verify no test fixture assumes the old
       single-pid kill and no `.acp.*.tmp` cleanup is duplicated in this change
 
 ## 2. Verified finish cleanup and reporting
 
-- [ ] 2.1 Add a verified worktree/branch removal helper in `boss-lib.sh`:
+- [x] 2.1 Add a verified worktree/branch removal helper in `boss-lib.sh`:
       stop owned processes first, capture Herdr/git errors, use only canonical
       boss worktree paths for any `rm -rf`, remove only targeted stale git
       worktree metadata (never a global prune), verify directory absence,
@@ -38,13 +38,13 @@
       `{worktree_removed, branch_removed, worktree_present, branch_present,
       detail}`; verify a fake Herdr/git removal failure returns the residual
       facts instead of success
-- [ ] 2.2 Make `--discard` verify its `park/<change>-<ts>` backup branch exists
+- [x] 2.2 Make `--discard` verify its `park/<change>-<ts>` backup branch exists
       before deleting anything; on backup/removal/verification failure keep the
       state, write `.cleanup` residuals, return `cleanup_failed`, and never
       emit `removed: true` or the "removed" log; verify discard backup failure
       deletes nothing, worktree failure keeps state, branch failure keeps state,
       and retry converges; keep the existing discard happy-path assertions green
-- [ ] 2.3 Route green finish cleanup, failed-dispatch rollback
+- [x] 2.3 Route green finish cleanup, failed-dispatch rollback
       (`worktree_cleanup_failed`) and `doctor --fix` merged cleanup through the
       verified helper, keeping state on failure; verify merged green cleanup
       removes path, registration and branch only after verified success and a
@@ -52,13 +52,13 @@
 
 ## 3. Safe orphan reaping and leftover visibility
 
-- [ ] 3.1 Add an apply-leftovers doctor check and status fields reporting
+- [x] 3.1 Add an apply-leftovers doctor check and status fields reporting
       lingering owned processes, orphan worktrees/branches/processes, stale
       boss worktree registrations and cleanup-incomplete states; verify a live
       apply with a lingering suite shows under status and is not flagged as an
       orphan, while a process whose state is gone is reported with pid, command
       and ownership evidence
-- [ ] 3.2 Implement safe `boss doctor --fix` reaping: verify canonical path,
+- [x] 3.2 Implement safe `boss doctor --fix` reaping: verify canonical path,
       project hash/common dir and `boss/<change>` naming, back up unmerged/dirty
       orphan work before removal (or keep and report when backup fails), remove
       only this project's boss-owned worktrees/branches/stale admin dirs,
@@ -71,7 +71,7 @@
 
 ## 4. Ghost OpenCode session cleanup
 
-- [ ] 4.1 Record session ids for ACP and native applies (including session
+- [x] 4.1 Record session ids for ACP and native applies (including session
       restart history), review tabs and plan tabs; add an OpenCode session
       helper that lists sessions (`opencode session list --format json`), aborts
       (`opencode api post /api/session/<id>/abort`) and deletes
@@ -82,7 +82,7 @@
       and plan sidecar removal deletes its session, deletion failure keeps the
       state/sidecar record and reports it, and a live apply/review/plan session
       is never deleted
-- [ ] 4.2 Add doctor ghost detection and `--fix` cleanup: list sessions once,
+- [x] 4.2 Add doctor ghost detection and `--fix` cleanup: list sessions once,
       flag sessions whose directory is a missing boss worktree or whose owning
       state/sidecar is stale/discarded/finished or whose tab is permanently
       gone, build a live-owner index (open states, live tabs/sidecars, caller
@@ -95,20 +95,20 @@
 
 ## 5. Background tests, prompt, docs and verification
 
-- [ ] 5.1 Add the synchronous-tests/no-background-processes sentence to the
+- [x] 5.1 Add the synchronous-tests/no-background-processes sentence to the
       ACP and native apply prompts and, coordinated with `boss-suite-lock`'s
       shared-procedure edit (no duplicated lock wording), the shared skill
       block; reap owned background test shells on failed/cancelled turns and at
       stop/finish/discard/park/rollback; verify prompt tests, the skill drift
       check and a seeded background suite are killed at finish without adding a
       second suite lock
-- [ ] 5.2 Document the ownership/cleanup behavior, verified removal errors,
+- [x] 5.2 Document the ownership/cleanup behavior, verified removal errors,
       doctor/status leftovers, safe `--fix` rules and ghost session cleanup in
       `README.md` and `CHANGELOG.md`, explicitly noting `boss-acp-hygiene`
       remains the owner of test fixtures/stale temp files and `boss-suite-lock`
       the owner of the suite lock; verify the documented behavior matches the
       implemented error names and options
-- [ ] 5.3 Regenerate `runtime/MANIFEST.sha256`, bump the runtime version/changelog
+- [x] 5.3 Regenerate `runtime/MANIFEST.sha256`, bump the runtime version/changelog
       if required by the release convention, and run the final gate:
       `bash -n` on changed runtime scripts, `python3 -m py_compile` on changed
       Python files, `shellcheck -S warning` on changed runtime files,

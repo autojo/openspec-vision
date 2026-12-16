@@ -586,7 +586,9 @@ removes, reports each closed tab, and leaves unrelated base tabs untouched.
 
 Apply agents run the project tests through `boss test <change> --project <p>`
 instead of `./tests/run.sh` or another raw test command; the apply prompt says
-the same. The Explorer uses `boss test <change> --project <p>` for its own
+the same. Run tests synchronously and do not leave background test processes
+behind; stop any test process before ending the turn. The Explorer uses
+`boss test <change> --project <p>` for its own
 suite runs so it shares the lock with apply agents, `boss review` and `boss
 finish`. One host-wide `flock` suite lock guards boss-managed test runs
 (`boss finish` takes it before the merge and holds it through the base test,

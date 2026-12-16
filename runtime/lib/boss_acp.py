@@ -27,6 +27,12 @@ import signal
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import boss_process  # type: ignore
+except Exception:  # pragma: no cover - only when the helper is absent
+    boss_process = None
+
 PROTOCOL_VERSION = 1
 
 # Requests of one permission burst arrive in separate messages. A blocked wake
@@ -104,11 +110,12 @@ def line_limit() -> int:
     return value
 
 
-async def spawn_agent_process(*argv, cwd=None, env=None):
+async def spawn_agent_process(*argv, cwd=None, env=None, start_new_session=False):
     """Start an ACP child with the configured stream limit.
 
     The supervisor and the doctor probe use this one entry point so both read
-    the protocol with the same bound.
+    the protocol with the same bound. The apply child gets its own session, so
+    a process group can be signalled only while its members are all owned.
     """
     return await asyncio.create_subprocess_exec(
         *argv,
@@ -118,6 +125,7 @@ async def spawn_agent_process(*argv, cwd=None, env=None):
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         limit=line_limit(),
+        start_new_session=bool(start_new_session),
     )
 
 
@@ -633,6 +641,9 @@ class Supervisor:
         self.load_session = self.acp.get("load_session")
         self.resume = bool(self.acp.get("resume"))
         self.phase = str(self.acp.get("phase") or "starting")
+        own = data.get("ownership") if isinstance(data.get("ownership"), dict) else {}
+        self.owner_token = str(os.environ.get("BOSS_APPLY_TOKEN") or own.get("token") or "")
+        self.stop_task = None
         self.usage = None
         # Pending permissions are independent and keyed by tool-call id. A
         # second request must never replace the first one's future.
@@ -678,6 +689,105 @@ class Supervisor:
         self.stall_task = None
 
     # ------------------------------------------------------------- state ---
+    def record_ownership_session(self, session_id=None, role: str = "apply") -> None:
+        """Append every created or resumed session id to the apply history."""
+        sid = session_id or self.session_id
+        if not sid:
+            return
+        at = now_iso()
+
+        def mutate(data):
+            ownership = data.setdefault("ownership", {})
+            if not isinstance(ownership, dict):
+                ownership = {}
+                data["ownership"] = ownership
+            sessions = ownership.get("sessions")
+            if not isinstance(sessions, list):
+                sessions = []
+                ownership["sessions"] = sessions
+            if not any(
+                isinstance(item, dict)
+                and str(item.get("id") or "") == str(sid)
+                and str(item.get("role") or "") == role
+                for item in sessions
+            ):
+                sessions.append({"id": str(sid), "role": role, "recorded_at": at})
+
+        self.state.update(mutate)
+        ownership = self.data.setdefault("ownership", {})
+        if not isinstance(ownership, dict):
+            ownership = {}
+            self.data["ownership"] = ownership
+        sessions = ownership.setdefault("sessions", [])
+        if isinstance(sessions, list) and not any(
+            isinstance(item, dict)
+            and str(item.get("id") or "") == str(sid)
+            and str(item.get("role") or "") == role
+            for item in sessions
+        ):
+            sessions.append({"id": str(sid), "role": role, "recorded_at": at})
+
+    def reap_spec(self, exclude_pids=None, pids=None) -> dict:
+        recorded = []
+        for value in (self.acp.get("supervisor_pid"), self.acp.get("child_pid"), os.getpid()):
+            try:
+                pid = int(value)
+            except (TypeError, ValueError):
+                continue
+            if pid and pid not in recorded:
+                recorded.append(pid)
+        for pid in pids or []:
+            try:
+                pid = int(pid)
+            except (TypeError, ValueError):
+                continue
+            if pid and pid not in recorded:
+                recorded.append(pid)
+        spec = {
+            "token": self.owner_token,
+            "pids": recorded,
+            "exclude_pids": [int(p) for p in (exclude_pids or []) if str(p).isdigit()],
+            "protect_pids": [],
+        }
+        if not self.owner_token:
+            # Legacy state without a marker: recorded pids (checked for an ACP
+            # command line) and the recorded boss worktree path are the
+            # fallback; never match generic process names or the base project.
+            spec["pid_match"] = "acp"
+            wt = self.data.get("worktree") if isinstance(self.data, dict) else None
+            spec["worktrees"] = [str(wt)] if wt else []
+        return spec
+
+    def reap_owned_now(self, exclude_pids=None, pids=None, grace=None) -> dict:
+        if boss_process is None:
+            return {"stopped": [], "survivors": [{"pid": 0, "cmd": "boss_process.py missing"}],
+                    "skipped_shared": [], "owned_count": 0}
+        if grace is None:
+            raw = os.environ.get("BOSS_REAP_GRACE_S", "2") or "2"
+            try:
+                grace = float(raw)
+            except ValueError:
+                grace = 2.0
+        grace = max(0.05, float(grace))
+        spec = self.reap_spec(exclude_pids=exclude_pids, pids=pids)
+        spec["grace"] = grace
+        spec["kill_grace"] = min(2.0, max(0.15, grace))
+        try:
+            return boss_process.reap_owned(spec)
+        except Exception as exc:
+            log(f"acp: process reaper failed: {exc!r}")
+            return {"stopped": [], "survivors": [{"pid": 0, "cmd": "reaper_failed"}],
+                    "skipped_shared": [], "owned_count": 0}
+
+    def record_survivors(self, result: dict, phase: str) -> None:
+        survivors = (result or {}).get("survivors") or []
+        if not survivors:
+            return
+        self.acp_set(survivors=survivors, survivors_recorded_at=now_iso())
+        log(f"acp: {len(survivors)} owned process(es) survived {phase}: "
+            + ", ".join(f"{item.get('pid')} {item.get('cmd', '')}" for item in survivors[:5]))
+        self.event("acp_survivors", {"phase": phase, "survivors": survivors})
+
     def acp_set(self, **fields) -> None:
         def mutate(data):
             acp = data.setdefault("acp", {})
@@ -818,6 +928,10 @@ class Supervisor:
             log(f"warning: cannot append the transcript: {exc}")
 
     async def wake(self, event: str, state: str, text: str) -> None:
+        # The wake helper is supervisor infrastructure, not apply-owned work;
+        # never let the marker reaper kill a wake that is still delivering.
+        wake_env = os.environ.copy()
+        wake_env.pop("BOSS_APPLY_TOKEN", None)
         try:
             proc = await asyncio.create_subprocess_exec(
                 self.boss_bin,
@@ -828,6 +942,7 @@ class Supervisor:
                 text,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                env=wake_env,
             )
         except OSError as exc:
             log(f"warning: cannot run the wake path: {exc}")
@@ -1086,6 +1201,7 @@ class Supervisor:
         if not self.session_id:
             raise AcpError("session_new_failed", "session/new returned no session id")
         self.acp_set(session_id=self.session_id)
+        self.record_ownership_session(self.session_id, "apply")
         self.event("acp_session", {"session_id": self.session_id, "cwd": self.root})
         await self.apply_config(result)
 
@@ -1095,6 +1211,7 @@ class Supervisor:
                 "load_unsupported",
                 "the agent does not support session/load; use 'boss retrigger' for an explicit new session",
             )
+        self.record_ownership_session(self.session_id, "apply")
         self.transcript_append(
             {"type": "boundary", "reason": "session_load", "session_id": self.session_id}
         )
@@ -1940,6 +2057,30 @@ class Supervisor:
         self.transcript_append(stop_record, progress=not transport_stop)
         last_state = "idle" if stop_reason in ("end_turn", "unknown") else stop_reason
         self.set_phase("idle", last_state)
+        # Failed, cancelled or timed-out turns may leave detached test shells
+        # or PTY children behind. Reap them now, excluding the ACP child itself
+        # so a healthy session can continue; if something survives, record it
+        # and stop/restart the child on the next prompt.
+        if stop_reason in ("failed", "cancelled", "turn_timeout", "transport_lost"):
+            child_pid = None
+            if self.proc is not None and self.proc.returncode is None:
+                child_pid = self.proc.pid
+            elif self.acp.get("child_pid"):
+                try:
+                    child_pid = int(self.acp.get("child_pid"))
+                except (TypeError, ValueError):
+                    child_pid = None
+            remaining = max(0.2, min(2.0, shutdown_budget() / 3.0))
+            result = self.reap_owned_now(
+                exclude_pids=[child_pid] if child_pid else None,
+                grace=remaining,
+            )
+            if result.get("survivors"):
+                self.record_survivors(result, f"turn:{stop_reason}")
+                if self.proc is not None and self.proc.returncode is None:
+                    await self.stop_child(grace=max(0.2, min(2.0, shutdown_budget() / 3.0)))
+            else:
+                self.acp_set(survivors=[])
         # Write the stop reason last: it is the marker every waiter polls, so
         # the phase must already be settled when it appears.
         self.acp_set(last_stop_reason=stop_reason)
@@ -2194,7 +2335,12 @@ class Supervisor:
             self.closed_event.set()
 
     def request_stop(self) -> None:
-        """Signal handler path: no turn may keep the process alive."""
+        """Signal handler path: no turn may keep the process alive.
+
+        The cleanup is asynchronous so stop_child can wait, escalate to KILL,
+        reap marker-owned descendants and record survivors without blocking
+        the signal handler.
+        """
         log("acp: stop signal received")
         self.stop_event.set()
         self.control_event.set()
@@ -2203,11 +2349,19 @@ class Supervisor:
             self.client.fail_pending(
                 AcpError("cancelled", "the supervisor is stopping")
             )
-        if self.proc is not None and self.proc.returncode is None:
-            try:
-                self.proc.terminate()
-            except ProcessLookupError:
-                pass
+        try:
+            loop = asyncio.get_running_loop()
+            if self.stop_task is None or self.stop_task.done():
+                self.stop_task = loop.create_task(self._stop_from_signal())
+        except RuntimeError:
+            if self.proc is not None and self.proc.returncode is None:
+                try:
+                    self.proc.terminate()
+                except ProcessLookupError:
+                    pass
+
+    async def _stop_from_signal(self) -> None:
+        await self.stop_child(grace=max(0.2, min(shutdown_budget(), 5.0)))
 
     # -------------------------------------------------------------- startup ---
     async def start_control_server(self) -> None:
@@ -2329,8 +2483,12 @@ class Supervisor:
             raise AcpError("command_missing", "the apply state carries no ACP command")
         argv = shlex.split(command) + ["acp"]
         env = os.environ.copy()
+        if self.owner_token:
+            env["BOSS_APPLY_TOKEN"] = self.owner_token
         try:
-            self.proc = await spawn_agent_process(*argv, cwd=self.root or None, env=env)
+            self.proc = await spawn_agent_process(
+                *argv, cwd=self.root or None, env=env, start_new_session=True
+            )
         except FileNotFoundError:
             raise AcpError("command_missing", f"the ACP command '{argv[0]}' was not found")
         except OSError as exc:
@@ -2366,28 +2524,56 @@ class Supervisor:
         )
 
     async def stop_child(self, grace: float = 5.0) -> None:
-        """Terminate the current child and forget its client."""
+        """Terminate the current child, its process group and detached
+        descendants, then verify them gone and record survivors."""
         proc = self.proc
+        child_pid = None
+        loop = asyncio.get_running_loop()
+        grace = max(0.05, float(grace))
+        deadline = loop.time() + grace
         if proc is not None:
+            child_pid = proc.pid
             if proc.returncode is None:
+                # The child runs in its own session, so killpg reaches its
+                # immediate workers without touching the supervisor or the
+                # shared OpenCode/PTY daemon of another apply.
                 try:
-                    proc.terminate()
-                except ProcessLookupError:
-                    pass
-                try:
-                    await asyncio.wait_for(proc.wait(), grace)
-                except asyncio.TimeoutError:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
                     try:
-                        proc.kill()
+                        proc.terminate()
                     except ProcessLookupError:
                         pass
+                try:
+                    await asyncio.wait_for(
+                        proc.wait(), max(0.05, min(grace * 0.6, deadline - loop.time()))
+                    )
+                except asyncio.TimeoutError:
                     try:
-                        await asyncio.wait_for(proc.wait(), grace)
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        await asyncio.wait_for(
+                            proc.wait(), max(0.05, min(1.0, deadline - loop.time()))
+                        )
                     except asyncio.TimeoutError:
                         pass
             self.acp_set(child_alive=False)
         self.proc = None
         self.client = None
+        # Detached setsid/PTY children escaped the process group; the marker
+        # reaper finds them by environment even after reparenting to init.
+        remaining = max(0.05, min(1.0, deadline - loop.time()))
+        result = self.reap_owned_now(
+            pids=[child_pid] if child_pid else None,
+            grace=remaining,
+        )
+        if result.get("survivors"):
+            self.record_survivors(result, "stop_child")
 
     async def child_closed(self) -> None:
         # Pending requests were already failed with transport_lost by the
@@ -2546,8 +2732,18 @@ class Supervisor:
                 log(f"acp: session close failed: {exc!r}")
         if self.proc is not None and self.proc.returncode is None:
             log("acp: terminating the child")
-            await self.stop_child(grace=max(0.5, min(5.0, deadline - loop.time())))
+            await self.stop_child(
+                grace=max(0.2, min(5.0, (deadline - loop.time()) / 2.0))
+            )
         log("acp: child stopped")
+        # Final marker reaper: detached PTY daemons and test shells may have
+        # outlived the child itself. Keep within the shutdown budget.
+        remaining = max(0.1, min(1.0, deadline - loop.time()))
+        reap_result = self.reap_owned_now(grace=remaining)
+        if reap_result.get("survivors"):
+            self.record_survivors(reap_result, "cleanup")
+        else:
+            self.acp_set(survivors=[])
         if self.server is not None:
             self.server.close()
         # Release the control handler that is waiting for this close before

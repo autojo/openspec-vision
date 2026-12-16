@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.11.0
+
+### Added
+
+- Per-apply ownership markers (`ownership.token`, exported as
+  `BOSS_APPLY_TOKEN` to the ACP supervisor and native Herdr tab), session id
+  history (`ownership.sessions`) and a shared process reaper
+  (`runtime/lib/boss_process.py`) that finds detached `setsid`/PTY/test
+  descendants, signals TERM then KILL with a bounded grace, only signals a
+  process group/session whose members are all owned and returns structured
+  survivor results.
+- Verified worktree/branch removal (`boss_worktree_remove_verified`) used by
+  green finish, `--discard`, failed-dispatch rollback and merged
+  `boss doctor --fix` cleanup. It captures Herdr/git errors, verifies the
+  canonical boss worktree path and project git common dir, removes only
+  targeted stale git admin metadata (never a global prune), verifies path,
+  registration and branch absence, and reports residual facts.
+- `--discard` verifies its `park/<change>-<timestamp>` backup branch exists
+  before deleting anything; failed cleanup keeps the state with a `cleanup`
+  record and returns `cleanup_failed` (failed-dispatch rollback reports
+  `worktree_cleanup_failed`) instead of `removed: true`.
+- `boss doctor` adds `apply_leftovers` (orphan worktrees, branches, processes,
+  stale registrations, cleanup-incomplete states) and `ghost_sessions` (ghost
+  OpenCode sessions). `boss doctor --fix` reaps only provably boss-owned
+  leftovers, backs up unmerged/dirty orphan work as
+  `park/<change>-reaped-<timestamp>`, never touches live applies, kept
+  unmerged worktrees or other projects, and is idempotent.
+- `boss status` reports an open apply's lingering owned processes
+  (`processes_owned`, `processes_owned_count`) and `cleanup` failure details;
+  `boss doctor` does not classify a live apply's processes as orphans.
+- OpenCode session cleanup: finish/discard and permanent review/plan sidecar
+  removal abort, delete and verify recorded session ids via `opencode session
+  list --format json`, `opencode api post /api/session/<id>/abort` and
+  `opencode session delete <id>`; failures keep the state/sidecar record.
+  Park and interrupt preserve sessions for resume.
+- Apply prompts and the shared skill block tell agents to run tests
+  synchronously and not leave background test processes; the runtime reaps
+  owned test shells on failed/cancelled/timed-out turns and on
+  stop/finish/discard/park/rollback. No second suite lock is added;
+  `boss-acp-hygiene` remains owner of test fixtures/stale temp files and
+  `boss-suite-lock` remains owner of the suite lock and `boss test`.
+
+### Fixed
+
+- `acp_stop_supervisor` and `kill_waiter` wait, escalate TERM -> KILL and
+  verify exit instead of returning after one signal.
+- ACP children run in their own session; supervisor shutdown stops detached
+  PTY/test descendants and records unkillable survivors instead of claiming
+  success.
+- Failed dispatch stops and reaps the failed apply tree before removing state
+  and worktree; an incomplete rollback keeps the state and residuals.
+
+### Rollout
+
+- Install the new runtime (`./install.sh`); `runtime/lib/boss_process.py` is
+  added to the installed runtime libraries. Existing legacy states without a
+  marker fall back to their recorded pids and worktree path. Run `boss doctor`
+  to review leftovers; `boss doctor --fix` performs the safe reaping.
+
 ## 1.10.0
 
 ### Added
