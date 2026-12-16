@@ -24,9 +24,23 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
+import subprocess
 import sys
 import time
+
+
+class DiscoveryError(RuntimeError):
+    """Process discovery is unavailable; callers must fail closed."""
+
+
+def _proc_root() -> str:
+    return os.environ.get("BOSS_PROC_ROOT") or "/proc"
+
+
+def _ps_bin() -> str:
+    return os.environ.get("BOSS_PS_BIN") or "ps"
 
 
 def _read_text(path: str) -> str:
@@ -37,18 +51,18 @@ def _read_text(path: str) -> str:
         return ""
 
 
-def _read_cmdline(pid: int) -> str:
+def _read_cmdline(pid: int, proc_root: str) -> str:
     try:
-        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+        with open(os.path.join(proc_root, str(pid), "cmdline"), "rb") as handle:
             raw = handle.read()
     except OSError:
         return ""
     return " ".join(part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part)
 
 
-def _read_environ(pid: int) -> dict[str, str]:
+def _read_environ(pid: int, proc_root: str) -> dict[str, str]:
     try:
-        with open(f"/proc/{pid}/environ", "rb") as handle:
+        with open(os.path.join(proc_root, str(pid), "environ"), "rb") as handle:
             raw = handle.read()
     except OSError:
         return {}
@@ -66,9 +80,9 @@ def _read_environ(pid: int) -> dict[str, str]:
     return env
 
 
-def _read_cwd(pid: int) -> str:
+def _read_cwd(pid: int, proc_root: str) -> str:
     try:
-        target = os.readlink(f"/proc/{pid}/cwd")
+        target = os.readlink(os.path.join(proc_root, str(pid), "cwd"))
     except OSError:
         return ""
     if target.endswith(" (deleted)"):
@@ -76,38 +90,31 @@ def _read_cwd(pid: int) -> str:
     return target
 
 
-def _ancestors(pid: int) -> set[int]:
+def _ancestors(pid: int, procs: dict[int, dict]) -> set[int]:
     out: set[int] = set()
     current = pid
     seen: set[int] = set()
     while current and current not in seen:
         seen.add(current)
         out.add(current)
-        stat = _read_text(f"/proc/{current}/stat")
-        rparen = stat.rfind(")")
-        if rparen < 0:
+        proc = procs.get(current)
+        if not proc:
             break
-        fields = stat[rparen + 2:].split()
-        if len(fields) < 2:
-            break
-        try:
-            current = int(fields[1])
-        except ValueError:
-            break
+        current = int(proc.get("ppid", 0) or 0)
     return out
 
 
-def scan() -> dict[int, dict]:
+def _scan_proc(proc_root: str) -> dict[int, dict]:
     procs: dict[int, dict] = {}
     try:
-        entries = os.listdir("/proc")
+        entries = os.listdir(proc_root)
     except OSError:
-        entries = []
+        return procs
     for name in entries:
         if not name.isdigit():
             continue
         pid = int(name)
-        stat = _read_text(f"/proc/{pid}/stat")
+        stat = _read_text(os.path.join(proc_root, str(pid), "stat"))
         rparen = stat.rfind(")")
         if rparen < 0:
             continue
@@ -121,19 +128,191 @@ def scan() -> dict[int, dict]:
             sid = int(fields[3])
         except ValueError:
             continue
-        env = _read_environ(pid)
+        env = _read_environ(pid, proc_root)
         procs[pid] = {
             "pid": pid,
             "ppid": ppid,
             "pgrp": pgrp,
             "sid": sid,
             "state": state,
-            "cmd": _read_cmdline(pid),
-            "cwd": _read_cwd(pid),
+            "cmd": _read_cmdline(pid, proc_root),
+            "cwd": _read_cwd(pid, proc_root),
             "token": env.get("BOSS_APPLY_TOKEN", ""),
             "opencode_session_id": env.get("OPENCODE_SESSION_ID", ""),
         }
     return procs
+
+
+def _run_ps(args: list[str], timeout: float = 15.0) -> str | None:
+    try:
+        done = subprocess.run(
+            [_ps_bin()] + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    return done.stdout.decode("utf-8", errors="replace")
+
+
+def _ps_process_table() -> dict[int, dict]:
+    # Try the Linux procps and BSD/macOS keyword spellings. The session
+    # keyword differs between them (sid vs sess); without a session column,
+    # use the process group as the conservative session boundary.
+    specs = [
+        (["-axo", "pid=,ppid=,pgid=,sid=,stat=,command="], True),
+        (["-axo", "pid=,ppid=,pgid=,sess=,stat=,command="], True),
+        (["-axo", "pid=,ppid=,pgid=,state=,command="], False),
+    ]
+    for args, has_sid in specs:
+        out = _run_ps(args)
+        if not out:
+            continue
+        procs: dict[int, dict] = {}
+        count = 6 if has_sid else 5
+        for line in out.splitlines():
+            if not line.strip():
+                continue
+            parts = line.strip().split(None, count - 1)
+            if len(parts) < count:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+                pgrp = int(parts[2])
+                if has_sid:
+                    sid = int(parts[3])
+                    stat = parts[4]
+                    cmd = parts[5]
+                else:
+                    sid = pgrp
+                    stat = parts[3]
+                    cmd = parts[4]
+            except ValueError:
+                continue
+            if pid <= 0:
+                continue
+            procs[pid] = {
+                "pid": pid,
+                "ppid": ppid,
+                "pgrp": pgrp,
+                "sid": sid,
+                "state": stat[:1] or "?",
+                "cmd": cmd,
+                "cwd": "",
+                "token": "",
+                "opencode_session_id": "",
+            }
+        if procs:
+            return procs
+    return {}
+
+
+def _parse_ps_env(text: str) -> tuple[str, str]:
+    token = ""
+    session_id = ""
+    for match in re.finditer(r"(?:^|\s)BOSS_APPLY_TOKEN=(\S+)", text):
+        token = match.group(1)
+    for match in re.finditer(r"(?:^|\s)OPENCODE_SESSION_ID=(\S+)", text):
+        session_id = match.group(1)
+    return token, session_id
+
+
+def _ps_env_map(procs: dict[int, dict]) -> dict[int, tuple[str, str]]:
+    # ps eww is the procps spelling, ps -E the BSD/macOS spelling; ordering
+    # matters on procps where eww must precede the format options.
+    batch_args = [
+        ["axeww", "-o", "pid=,command="],
+        ["-E", "-ww", "-axo", "pid=,command="],
+        ["eww", "-ww", "-axo", "pid=,command="],
+    ]
+    for args in batch_args:
+        out = _run_ps(args)
+        if not out or not out.strip():
+            continue
+        envs: dict[int, tuple[str, str]] = {}
+        parsed_any = False
+        for line in out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            parsed_any = True
+            envs[pid] = _parse_ps_env(parts[1])
+        if parsed_any:
+            return envs
+    envs = {}
+    for pid in sorted(procs):
+        for args in (
+            ["eww", "-ww", "-p", str(pid), "-o", "command="],
+            ["-E", "-ww", "-p", str(pid), "-o", "command="],
+        ):
+            out = _run_ps(args, timeout=5.0)
+            if out is not None:
+                envs[pid] = _parse_ps_env(out)
+                break
+    return envs
+
+
+def _ps_cwds() -> dict[int, str]:
+    if not any(
+        os.access(os.path.join(d, "lsof"), os.X_OK)
+        for d in os.environ.get("PATH", "").split(os.pathsep)
+        if d
+    ):
+        return {}
+    try:
+        done = subprocess.run(
+            ["lsof", "-a", "-d", "cwd", "-Fn"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    cwds: dict[int, str] = {}
+    current = 0
+    for line in done.stdout.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("p"):
+            try:
+                current = int(line[1:])
+            except ValueError:
+                current = 0
+        elif line.startswith("n") and current:
+            cwds[current] = line[1:]
+    return cwds
+
+
+def _scan_ps() -> dict[int, dict]:
+    procs = _ps_process_table()
+    if not procs:
+        raise DiscoveryError("ps process table unavailable")
+    envs = _ps_env_map(procs)
+    if not envs:
+        raise DiscoveryError("ps environment listing unavailable (ps eww/ps -E)")
+    cwds = _ps_cwds()
+    for pid, proc in procs.items():
+        token, session_id = envs.get(pid, ("", ""))
+        proc["token"] = token
+        proc["opencode_session_id"] = session_id
+        proc["cwd"] = cwds.get(pid, "")
+    return procs
+
+
+def scan() -> dict[int, dict]:
+    procs = _scan_proc(_proc_root())
+    if procs:
+        return procs
+    return _scan_ps()
 
 
 def _children_map(procs: dict[int, dict]) -> dict[int, list[int]]:
@@ -187,7 +366,8 @@ def select(spec: dict) -> tuple[dict[int, dict], dict[int, str], set[int]]:
     procs = scan()
     children = _children_map(procs)
     self_pid = os.getpid()
-    excluded = _ancestors(self_pid)
+    excluded = _ancestors(self_pid, procs)
+    excluded.add(self_pid)
     for source in spec.get("exclude_pids") or []:
         try:
             excluded.add(int(source))
@@ -289,7 +469,7 @@ def list_owned(spec: dict) -> dict:
             "cwd": proc["cwd"],
             "evidence": owned[pid],
         })
-    return {"owned_count": len(rows), "owned": rows, "skipped_shared": []}
+    return {"ok": True, "owned_count": len(rows), "owned": rows, "skipped_shared": []}
 
 
 def _protected_pids() -> set[int]:
@@ -436,6 +616,7 @@ def reap_owned(spec: dict) -> dict:
             survivors.append({"pid": pid, "cmd": procs[pid].get("cmd", ""), "evidence": evidence})
 
     return {
+        "ok": True,
         "stopped": sorted(stopped),
         "survivors": survivors,
         "skipped_shared": sorted(skipped_shared),
@@ -481,10 +662,35 @@ def main() -> int:
             p.add_argument("--kill-grace", type=float, default=None)
             p.add_argument("--protect-pid", action="append", default=[])
     args = parser.parse_args()
-    if args.command == "list":
-        print(json.dumps(list_owned(_build_spec(args, include_grace=False)), separators=(",", ":")))
-        return 0
-    result = reap_owned(_build_spec(args, include_grace=True))
+    try:
+        if args.command == "list":
+            print(json.dumps(list_owned(_build_spec(args, include_grace=False)), separators=(",", ":")))
+            return 0
+        result = reap_owned(_build_spec(args, include_grace=True))
+    except DiscoveryError as exc:
+        message = str(exc)
+        if args.command == "list":
+            print(json.dumps({
+                "ok": False,
+                "discovery_error": message,
+                "owned_count": 0,
+                "owned": [],
+                "skipped_shared": [],
+            }, separators=(",", ":")))
+        else:
+            print(json.dumps({
+                "ok": False,
+                "discovery_error": message,
+                "stopped": [],
+                "survivors": [{
+                    "pid": 0,
+                    "cmd": "process discovery unavailable: " + message,
+                    "evidence": "discovery_error",
+                }],
+                "skipped_shared": [],
+                "owned_count": 0,
+            }, separators=(",", ":")))
+        return 1
     print(json.dumps(result, separators=(",", ":")))
     return 0
 

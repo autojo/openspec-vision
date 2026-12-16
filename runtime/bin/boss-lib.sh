@@ -569,7 +569,8 @@ herdr_error_extra() {
 die_json() {
   local code="$1" msg="$2" extra="${3:-}" tail_json="null" keep_failed="${BOSS_KEEP_FAILED_TAB:-0}"
   local pane_text="" pane_tail="" dialog_json="" remedy_text=""
-  local original_code="$code" rollback_failed=0 cleanup_json=""
+  local original_code="$code" rollback_failed=0 cleanup_json="" cleanup_code="cleanup_failed"
+  local stop_failed=0 stop_json="" fail_res
   BOSS_FAILED_CLEANUP_JSON=""
   # Read pane evidence before cleanup can close the tab or remove the worktree.
   if [ -n "${BOSS_FAILED_TAB:-}" ] || [ -n "${BOSS_FAILED_PANE:-}" ]; then
@@ -595,7 +596,10 @@ die_json() {
     # exists the reaper uses the apply's marker and recorded pids; the old
     # supervisor-pid escalation remains as a legacy fallback.
     if [ -n "${BOSS_FAILED_ACP_PID:-}" ] && [ -n "${BOSS_FAILED_STATE:-}" ] && [ -f "$BOSS_FAILED_STATE" ]; then
-      boss_stop_apply_owned "$BOSS_FAILED_STATE" finish || true
+      if ! boss_stop_apply_owned "$BOSS_FAILED_STATE" finish; then
+        stop_failed=1
+        stop_json="${BOSS_STOP_RESULT_JSON:-}"
+      fi
       BOSS_FAILED_ACP_PID=""
     fi
     if [ -n "${BOSS_FAILED_ACP_PID:-}" ]; then
@@ -620,7 +624,25 @@ die_json() {
       if ! worktree_cleanup_failed; then
         rollback_failed=1
         cleanup_json="$BOSS_FAILED_CLEANUP_JSON"
+        cleanup_code="worktree_cleanup_failed"
+        if [ "$stop_failed" -eq 1 ] && [ -n "$stop_json" ]; then
+          cleanup_json="$(printf '%s' "$cleanup_json" | jq -c --argjson p "$stop_json" \
+            '. + {processes: $p}' 2>/dev/null || printf '%s' "$cleanup_json")"
+        fi
       fi
+    fi
+    # A stop failure keeps the state for base-checkout and existing-worktree
+    # dispatches too, not only the newly created worktree rollback path.
+    if [ "$stop_failed" -eq 1 ] && [ "$rollback_failed" -eq 0 ]; then
+      rollback_failed=1
+      cleanup_json="${stop_json:-}"
+      cleanup_code="cleanup_failed"
+    fi
+    if [ "$rollback_failed" -eq 1 ] && [ -n "${BOSS_FAILED_STATE:-}" ] && [ -f "$BOSS_FAILED_STATE" ]; then
+      fail_res="${cleanup_json:-}"
+      [ -n "$fail_res" ] || fail_res='{}'
+      state_mark_cleanup_incomplete "$BOSS_FAILED_STATE" "dispatch" \
+        "failed dispatch rollback incomplete" "$fail_res"
     fi
     if [ "$rollback_failed" -eq 0 ] && [ -n "${BOSS_FAILED_STATE:-}" ]; then
       local failed_socket
@@ -630,11 +652,15 @@ die_json() {
       BOSS_FAILED_STATE=""
     fi
     if [ "$rollback_failed" -eq 1 ]; then
-      code="worktree_cleanup_failed"
+      code="$cleanup_code"
       local cleanup_detail cleanup_arg
       cleanup_arg="${cleanup_json:-}"
       [ -n "$cleanup_arg" ] || cleanup_arg='{}'
-      cleanup_detail="$(printf '%s' "$cleanup_arg" | jq -r '.detail // "incomplete"' 2>/dev/null || printf incomplete)"
+      cleanup_detail="$(printf '%s' "$cleanup_arg" | jq -r '
+        if (.detail // "") != "" then .detail
+        elif ((.survivors // []) | length) > 0 then
+          "owned processes survived: " + ((.survivors // []) | map(((.pid // 0) | tostring) + ":" + (.cmd // "?")) | join(", "))
+        else "incomplete" end' 2>/dev/null || printf incomplete)"
       msg="dispatch failed ($original_code: $msg) and the failed-dispatch rollback could not finish ($cleanup_detail); state and residuals kept for doctor --fix or a retry"
       if [ -n "$extra" ] && printf '%s' "$extra" | jq -e . >/dev/null 2>&1; then
         extra="$(printf '%s' "$extra" | jq -c --argjson c "$cleanup_arg" --arg o "$original_code" \
@@ -4619,23 +4645,41 @@ state_owned_pids_csv() {
 }
 
 boss_process_list_raw() {
-  local py
+  local py out rc=0
   py="$(boss_process_py)"
   if [ -z "$py" ] || [ ! -f "$py" ]; then
-    printf '{"owned_count":0,"owned":[],"skipped_shared":[]}\n'
-    return 0
+    printf '{"ok":false,"discovery_error":"boss_process.py missing","owned_count":0,"owned":[],"skipped_shared":[]}\n'
+    return 1
   fi
-  python3 "$py" list "$@" 2>/dev/null || printf '{"owned_count":0,"owned":[],"skipped_shared":[]}\n'
+  out="$(python3 "$py" list "$@" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$out" ] || ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | jq -e '.ok == false' >/dev/null 2>&1; then
+      printf '%s\n' "$out"
+    else
+      printf '{"ok":false,"discovery_error":"process discovery unavailable","owned_count":0,"owned":[],"skipped_shared":[]}\n'
+    fi
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
 boss_process_reap_raw() {
-  local py
+  local py out rc=0
   py="$(boss_process_py)"
   if [ -z "$py" ] || [ ! -f "$py" ]; then
-    printf '{"stopped":[],"survivors":[{"pid":0,"cmd":"boss_process.py missing"}],"skipped_shared":[],"owned_count":0}\n'
+    printf '{"ok":false,"discovery_error":"boss_process.py missing","stopped":[],"survivors":[{"pid":0,"cmd":"boss_process.py missing","evidence":"reaper_missing"}],"skipped_shared":[],"owned_count":0}\n'
     return 1
   fi
-  python3 "$py" reap "$@" 2>/dev/null || printf '{"stopped":[],"survivors":[{"pid":0,"cmd":"reaper_failed"}],"skipped_shared":[],"owned_count":0}\n'
+  out="$(python3 "$py" reap "$@" 2>/dev/null)" || rc=$?
+  if [ "$rc" -ne 0 ] || [ -z "$out" ] || ! printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+    if [ "$rc" -ne 0 ] && printf '%s' "$out" | jq -e '.ok == false' >/dev/null 2>&1; then
+      printf '%s\n' "$out"
+    else
+      printf '{"ok":false,"discovery_error":"process discovery unavailable","stopped":[],"survivors":[{"pid":0,"cmd":"process discovery unavailable","evidence":"discovery_error"}],"skipped_shared":[],"owned_count":0}\n'
+    fi
+    return 1
+  fi
+  printf '%s\n' "$out"
 }
 
 # state_reap_list_json <state-file> -- list processes owned by an apply.
@@ -4888,7 +4932,8 @@ boss_worktree_remove_verified() {
         *) wt_common="$(canonical_path "$worktree/$wt_common")" ;;
       esac
     fi
-    if [ "$canonical_ok" -eq 1 ] && { [ -z "$common" ] || [ -z "$wt_common" ] || [ "$wt_common" = "$common" ]; }; then
+    if [ "$canonical_ok" -eq 1 ] && [ -n "$common" ] && [ -n "$wt_common" ] \
+       && [ "$wt_common" = "$common" ]; then
       # rm -rf is only allowed once the canonical path and project hash and
       # basename have all been verified above.
       rm -rf -- "$wt_canon" 2>/dev/null || detail="${detail:+$detail; }rm_rf_failed"
@@ -4975,35 +5020,54 @@ opencode_session_list_json() {
   return 1
 }
 
+# opencode_session_error_not_found <text> -- 0 when an OpenCode API/CLI error
+# means the session is already absent (404 / SessionNotFoundError). Cleanup
+# treats that as already cleaned so retries converge.
+opencode_session_error_not_found() {
+  printf '%s' "$1" | grep -Eiq 'sessionnotfound|404|not[[:space:]_-]*found|no such session|does not exist'
+}
+
 # opencode_session_abort <id> [<cwd>] -- abort one session in the shared server.
+# A not-found/404 response means the session is already gone and succeeds.
 opencode_session_abort() {
-  local id="$1" cwd="${2:-}" dir timeout rc=0
+  local id="$1" cwd="${2:-}" dir timeout rc=0 out
   dir="${cwd:-$PWD}"
   [ -d "$dir" ] || dir="${HOME:-/}"
   timeout="${BOSS_OPENCODE_SESSION_TIMEOUT_S:-30}"
-  ( cd "$dir" 2>/dev/null || exit 1
-    run_with_deadline "$timeout" opencode api post "/api/session/$id/abort" >/dev/null 2>&1 ) || rc=$?
+  out="$( cd "$dir" 2>/dev/null || exit 1
+    run_with_deadline "$timeout" opencode api post "/api/session/$id/abort" 2>&1 )" || rc=$?
+  OPENCODE_SESSION_LAST_OUTPUT="$out"
+  if [ "$rc" -ne 0 ] && opencode_session_error_not_found "$out"; then
+    return 0
+  fi
   return "$rc"
 }
 
 # opencode_session_delete <id> [<cwd>] -- delete one session from the store.
+# A not-found/404 response means the session is already gone and succeeds.
 opencode_session_delete() {
-  local id="$1" cwd="${2:-}" dir timeout rc=0
+  local id="$1" cwd="${2:-}" dir timeout rc=0 out
   dir="${cwd:-$PWD}"
   [ -d "$dir" ] || dir="${HOME:-/}"
   timeout="${BOSS_OPENCODE_SESSION_TIMEOUT_S:-30}"
-  ( cd "$dir" 2>/dev/null || exit 1
-    run_with_deadline "$timeout" opencode session delete "$id" >/dev/null 2>&1 ) || rc=$?
+  out="$( cd "$dir" 2>/dev/null || exit 1
+    run_with_deadline "$timeout" opencode session delete "$id" 2>&1 )" || rc=$?
+  OPENCODE_SESSION_LAST_OUTPUT="$out"
+  if [ "$rc" -ne 0 ] && opencode_session_error_not_found "$out"; then
+    return 0
+  fi
   return "$rc"
 }
 
 # opencode_sessions_cleanup_ids <cwd> <id>... -- stop processes carrying a
-# recorded session id, abort and delete each id, then verify absence with one
-# fresh list. Prints a structured result and returns 1 on any failure.
+# recorded session id, skip ids already absent from a fresh session list,
+# abort and delete the rest (treating not-found/404 as already cleaned), then
+# verify absence with a final list. Prints a structured result and returns 1
+# on any failure.
 opencode_sessions_cleanup_ids() {
   local cwd="$1"; shift
   local ids_csv="" id abort_ok delete_ok cleaned='[]' failed='[]' remaining='[]'
-  local reap_out reap_survivors list_out list_rc=0 error_text="" timeout
+  local reap_out reap_survivors list_out list_rc=0 initial_list initial_rc=0 error_text="" timeout
   if [ "$#" -eq 0 ]; then
     printf '{"ok":true,"cleaned":[],"failed":[],"remaining":[]}\n'
     return 0
@@ -5017,8 +5081,20 @@ opencode_sessions_cleanup_ids() {
       || printf '{"ok":false,"cleaned":[],"failed":[{"id":"","error":"session processes survived"}],"remaining":[]}\n'
     return 1
   fi
+  # The initial list also detects sessions that were already deleted (for
+  # example by a previous cleanup whose worktree removal then failed).
+  initial_list="$(opencode_session_list_json "$cwd")" || initial_rc=$?
+  if [ "$initial_rc" -ne 0 ]; then
+    printf '{"ok":false,"cleaned":[],"failed":[{"id":"","error":"session_list_failed"}],"remaining":[]}\n'
+    return 1
+  fi
   for id in "$@"; do
     [ -n "$id" ] || continue
+    if ! printf '%s' "$initial_list" | jq -e --arg id "$id" \
+        '[.[]? | select((.id // "") == $id)] | length > 0' >/dev/null 2>&1; then
+      cleaned="$(printf '%s' "$cleaned" | jq -c --arg id "$id" '. + [$id]')"
+      continue
+    fi
     abort_ok=1
     delete_ok=1
     if ! opencode_session_abort "$id" "$cwd"; then

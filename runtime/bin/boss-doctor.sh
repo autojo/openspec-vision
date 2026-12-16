@@ -131,6 +131,8 @@ doctor_retry_cleanup_state() {
   if ! boss_stop_apply_owned "$f" finish; then
     local stop_json="${BOSS_STOP_RESULT_JSON:-}"
     [ -n "$stop_json" ] || stop_json='{}'
+    state_mark_cleanup_incomplete "$f" "$mode" "owned processes survived cleanup retry stop" \
+      "$stop_json" "$cleanup_prev"
     jq -nc --argjson s "$stop_json" '{ok:false, error:"processes_remaining", residuals:$s}'
     return 1
   fi
@@ -317,14 +319,25 @@ doctor_check_worktrees() {
           # restored. Stop/reap the owned tree and clean recorded sessions
           # before deleting the stale state.
           local stale_stop_ok=1 stale_sess_json stale_sess_rc=0 stale_clean=1
+          local stale_mode stale_err="" stale_res='{}' stale_backup
           wt_tab="$(jq -r '.tab_id // empty' "$wt_f" 2>/dev/null || true)"
           wt_socket="$(jq -r '.acp.control_socket // empty' "$wt_f" 2>/dev/null || true)"
           wt_waiter="$(jq -r '.waiter_pid // empty' "$wt_f" 2>/dev/null || true)"
-          if ! boss_stop_apply_owned "$wt_f" finish; then stale_stop_ok=0; fi
+          stale_mode="$(jq -r '.cleanup.mode // "finish"' "$wt_f" 2>/dev/null || true)"
+          [ -n "$stale_mode" ] || stale_mode="finish"
+          stale_backup="$(jq -r '.cleanup.backup_branch // empty' "$wt_f" 2>/dev/null || true)"
+          if ! boss_stop_apply_owned "$wt_f" finish; then
+            stale_stop_ok=0
+            stale_err="doctor stale cleanup: owned processes remain"
+            stale_res="${BOSS_STOP_RESULT_JSON:-}"
+            [ -n "$stale_res" ] || stale_res='{}'
+          fi
           if [ "$stale_stop_ok" -eq 1 ]; then
             stale_sess_json="$(opencode_apply_sessions_cleanup "$wt_f")" || stale_sess_rc=$?
             if [ "$stale_sess_rc" -ne 0 ] || [ "$(printf '%s' "$stale_sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
               stale_clean=0
+              stale_err="doctor stale cleanup: session cleanup failed"
+              stale_res="$(printf '%s' "$stale_sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
             fi
           fi
           if [ "$stale_stop_ok" -eq 1 ] && [ "$stale_clean" -eq 1 ]; then
@@ -338,6 +351,8 @@ doctor_check_worktrees() {
             wt_states="$wt_states $wt_ch"
             log "doctor --fix: removed stale apply state for $wt_ch (worktree and branch $wt_branch are gone)"
           else
+            state_mark_cleanup_incomplete "$wt_f" "$stale_mode" \
+              "${stale_err:-doctor stale cleanup incomplete}" "$stale_res" "$stale_backup"
             wt_warn="$wt_warn $wt_ch:stale state kept (processes or sessions could not be cleaned)"
           fi
           continue
@@ -356,14 +371,22 @@ doctor_check_worktrees() {
       if [ "$fix" -eq 1 ] && [ "$wt_merged" = "true" ]; then
         if [ "$wt_kept" = "true" ] || [ "$wt_ms" = "done" ]; then
           local wt_base_ws wt_closed wt_stop_ok=1 wt_sess_json wt_sess_rc=0 wt_sess_ok=1 wt_remove_json wt_remove_rc=0
+          local wt_cleanup_err="" wt_cleanup_res='{}'
           wt_tab="$(jq -r '.tab_id // empty' "$wt_f" 2>/dev/null || true)"
           wt_base_ws="$(herdr_workspace_for_path "$project")"
           [ -n "$wt_base_ws" ] || wt_base_ws="$(jq -r '.boss_workspace // empty' "$wt_f" 2>/dev/null || true)"
-          if ! boss_stop_apply_owned "$wt_f" finish; then wt_stop_ok=0; fi
+          if ! boss_stop_apply_owned "$wt_f" finish; then
+            wt_stop_ok=0
+            wt_cleanup_err="doctor merged cleanup: owned processes remain"
+            wt_cleanup_res="${BOSS_STOP_RESULT_JSON:-}"
+            [ -n "$wt_cleanup_res" ] || wt_cleanup_res='{}'
+          fi
           if [ "$wt_stop_ok" -eq 1 ]; then
             wt_sess_json="$(opencode_apply_sessions_cleanup "$wt_f")" || wt_sess_rc=$?
             if [ "$wt_sess_rc" -ne 0 ] || [ "$(printf '%s' "$wt_sess_json" | jq -r '.ok // false' 2>/dev/null || printf false)" != "true" ]; then
               wt_sess_ok=0
+              wt_cleanup_err="doctor merged cleanup: session cleanup failed"
+              wt_cleanup_res="$(printf '%s' "$wt_sess_json" | jq -c '{sessions: .}' 2>/dev/null || printf '{}')"
             fi
           fi
           if [ "$wt_stop_ok" -eq 1 ] && [ "$wt_sess_ok" -eq 1 ]; then
@@ -392,6 +415,8 @@ doctor_check_worktrees() {
               wt_warn="$wt_warn $wt_ch:merged cleanup incomplete"
             fi
           else
+            state_mark_cleanup_incomplete "$wt_f" "finish" \
+              "${wt_cleanup_err:-doctor merged cleanup incomplete}" "$wt_cleanup_res"
             wt_warn="$wt_warn $wt_ch:merged cleanup skipped (processes or sessions could not be cleaned)"
           fi
         fi
@@ -910,6 +935,9 @@ doctor_check_apply_leftovers() {
   local proc_list proc_rows="$tmp/proc_rows"
   : >"$proc_rows"
   proc_list="$(boss_process_list_raw "${proc_list_args[@]}")"
+  if [ "$(printf '%s' "$proc_list" | jq -r '.ok // true' 2>/dev/null || printf true)" = "false" ]; then
+    warn="$warn process discovery unavailable: $(printf '%s' "$proc_list" | jq -r '.discovery_error // "unknown"' 2>/dev/null || printf unknown)"
+  fi
   local pid pcmd pcwd pev skip_cwd ref_line
   while IFS=$'\t' read -r pid pcmd pcwd pev; do
     [ -n "$pid" ] || continue
@@ -964,18 +992,34 @@ doctor_check_apply_leftovers() {
 }
 
 # doctor_sidecar_tab_live <sidecar-file> -- 0 when the tab or pane recorded by
-# a review/plan sidecar still exists in Herdr.
+# a review/plan sidecar is live, 1 when a readable Herdr tab list proves the
+# recorded tab is gone, 2 when Herdr is unavailable and liveness is unknown.
 doctor_sidecar_tab_live() {
-  local f="$1" tab pane
+  local f="$1" tab pane list rc=0 list_ok=0
   tab="$(jq -r '.tab_id // empty' "$f" 2>/dev/null || true)"
   pane="$(jq -r '.pane_id // empty' "$f" 2>/dev/null || true)"
+  list="$(herdr tab list 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$list" ] \
+     && printf '%s' "$list" | jq -e '((.result.tabs // .tabs) | type) == "array"' >/dev/null 2>&1; then
+    list_ok=1
+    if [ -n "$tab" ] && [ "$tab" != "null" ] \
+       && printf '%s' "$list" | jq -e --arg t "$tab" \
+          '((.result.tabs // .tabs) | map(.tab_id) | index($t) != null)' >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  # A live tab/agent query is still positive evidence; absence from a readable
+  # tab list is required before declaring a recorded tab permanently gone.
   if [ -n "$tab" ] && [ "$tab" != "null" ] && herdr tab get "$tab" >/dev/null 2>&1; then
     return 0
   fi
   if [ -n "$pane" ] && [ "$pane" != "null" ] && herdr agent get "$pane" >/dev/null 2>&1; then
     return 0
   fi
-  return 1
+  if [ "$list_ok" -eq 1 ] && [ -n "$tab" ] && [ "$tab" != "null" ]; then
+    return 1
+  fi
+  return 2
 }
 
 # doctor_check_ghost_sessions <project> <fix> -- detect ghost OpenCode
@@ -994,7 +1038,8 @@ doctor_check_ghost_sessions() {
   tmp="$(mktemp -d)" || tmp="$TMPDIR/boss-ghost-$$"
   mkdir -p "$tmp"
   local live_ids="$tmp/live_ids" stale_recs="$tmp/stale_recs" stale_no_sess="$tmp/stale_no_sess"
-  : >"$live_ids"; : >"$stale_recs"; : >"$stale_no_sess"
+  local unknown_sidecars="$tmp/unknown_sidecars"
+  : >"$live_ids"; : >"$stale_recs"; : >"$stale_no_sess"; : >"$unknown_sidecars"
   project_canon="$(canonical_path "$project")"
   hash_raw="$(sha1_hex "$project")"
   hash_canon="$(sha1_hex "$project_canon")"
@@ -1035,30 +1080,50 @@ doctor_check_ghost_sessions() {
         || [ "$(canonical_path "$(jq -r '.project // ""' "$sidecar" 2>/dev/null || true)" 2>/dev/null || true)" = "$project_canon" ] \
         || continue
       sid="$(jq -r '.session_id // empty' "$sidecar" 2>/dev/null || true)"
-      if doctor_sidecar_tab_live "$sidecar"; then
-        [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
-      else
-        if [ -n "$sid" ] && [ "$sid" != "null" ]; then
-          printf '%s\t%s\tsidecar\ttab_gone\n' "$sid" "$sidecar" >>"$stale_recs"
-        else
-          printf '%s\n' "$sidecar" >>"$stale_no_sess"
-        fi
-      fi
+      local review_tab_state=0
+      doctor_sidecar_tab_live "$sidecar" || review_tab_state=$?
+      case "$review_tab_state" in
+        0)
+          [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+          ;;
+        2)
+          # Herdr could not be queried: treat as unknown/live and never reap.
+          [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+          printf '%s\n' "$sidecar" >>"$unknown_sidecars"
+          ;;
+        *)
+          if [ -n "$sid" ] && [ "$sid" != "null" ]; then
+            printf '%s\t%s\tsidecar\ttab_gone\n' "$sid" "$sidecar" >>"$stale_recs"
+          else
+            printf '%s\n' "$sidecar" >>"$stale_no_sess"
+          fi
+          ;;
+      esac
     done
   fi
   # Plan sidecars of this project.
   while IFS= read -r sidecar; do
     [ -n "$sidecar" ] || continue
     sid="$(jq -r '.session_id // empty' "$sidecar" 2>/dev/null || true)"
-    if doctor_sidecar_tab_live "$sidecar"; then
-      [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
-    else
-      if [ -n "$sid" ] && [ "$sid" != "null" ]; then
-        printf '%s\t%s\tsidecar\ttab_gone\n' "$sid" "$sidecar" >>"$stale_recs"
-      else
-        printf '%s\n' "$sidecar" >>"$stale_no_sess"
-      fi
-    fi
+    local plan_tab_state=0
+    doctor_sidecar_tab_live "$sidecar" || plan_tab_state=$?
+    case "$plan_tab_state" in
+      0)
+        [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+        ;;
+      2)
+        # Herdr could not be queried: treat as unknown/live and never reap.
+        [ -n "$sid" ] && [ "$sid" != "null" ] && printf '%s\n' "$sid" >>"$live_ids"
+        printf '%s\n' "$sidecar" >>"$unknown_sidecars"
+        ;;
+      *)
+        if [ -n "$sid" ] && [ "$sid" != "null" ]; then
+          printf '%s\t%s\tsidecar\ttab_gone\n' "$sid" "$sidecar" >>"$stale_recs"
+        else
+          printf '%s\n' "$sidecar" >>"$stale_no_sess"
+        fi
+        ;;
+    esac
   done < <(plan_state_files_for "$project" 2>/dev/null || true)
 
   # Persist current project worktree paths for directory ownership checks.
@@ -1139,9 +1204,11 @@ doctor_check_ghost_sessions() {
   [ -s "$candidates" ] && cand_count="$(wc -l <"$candidates" | tr -d ' ')"
   local stale_no_count=0
   [ -s "$stale_no_sess" ] && stale_no_count="$(wc -l <"$stale_no_sess" | tr -d ' ')"
+  local unknown_count=0
+  [ -s "$unknown_sidecars" ] && unknown_count="$(wc -l <"$unknown_sidecars" | tr -d ' ')"
 
   if [ "$fix" -ne 1 ]; then
-    if [ "$cand_count" -eq 0 ] && [ "$stale_no_count" -eq 0 ]; then
+    if [ "$cand_count" -eq 0 ] && [ "$stale_no_count" -eq 0 ] && [ "$unknown_count" -eq 0 ]; then
       doctor_add ghost_sessions ok ""
     else
       local desc=""
@@ -1151,6 +1218,9 @@ doctor_check_ghost_sessions() {
       done <"$candidates"
       if [ "$stale_no_count" -gt 0 ]; then
         desc="$desc stale sidecar(s) without session id: $(paste -sd ', ' "$stale_no_sess" 2>/dev/null || cat "$stale_no_sess");"
+      fi
+      if [ "$unknown_count" -gt 0 ]; then
+        desc="$desc sidecar tab state unknown (Herdr unavailable), kept: $(paste -sd ', ' "$unknown_sidecars" 2>/dev/null || cat "$unknown_sidecars");"
       fi
       doctor_add ghost_sessions warn "ghost OpenCode session(s):$desc"
     fi
@@ -1206,7 +1276,9 @@ doctor_check_ghost_sessions() {
   done <"$stale_no_sess"
 
   if [ -n "$failed" ]; then
-    doctor_add ghost_sessions warn "ghost OpenCode session cleanup failed:$failed${survivors_any:+; survivors:$survivors_any}${deleted:+; deleted:$deleted}"
+    doctor_add ghost_sessions warn "ghost OpenCode session cleanup failed:$failed${survivors_any:+; survivors:$survivors_any}${deleted:+; deleted:$deleted}${unknown_count:+; unverified Herdr sidecars kept:$unknown_count}"
+  elif [ "$unknown_count" -gt 0 ]; then
+    doctor_add ghost_sessions warn "could not verify Herdr tab state (Herdr unavailable); kept sidecar(s): $(paste -sd ', ' "$unknown_sidecars" 2>/dev/null || cat "$unknown_sidecars")${deleted:+; deleted:$deleted}"
   elif [ -n "$deleted" ]; then
     doctor_add ghost_sessions ok "deleted ghost OpenCode session(s):$deleted"
   else

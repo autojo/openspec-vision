@@ -119,3 +119,41 @@
 
 - After implementation and review, archive the change once no later change
   depends on the spec deltas.
+
+## 6. Review findings (P2 only)
+
+- [x] 6.1 P2: make OpenCode session cleanup idempotent: treat not-found/404 from
+      abort or delete as already cleaned, check the session list, and verify
+      abort/delete/verify converge on retry; add an unknown-id/retry test
+- [x] 6.2 P2: add the documented `ps eww`/`ps -E` fallback to the process reaper
+      or fail closed when process discovery is unavailable; never report
+      success while killing nothing
+- [x] 6.3 P2: a failed dispatch must keep state and report cleanup failure
+      whenever `boss_stop_apply_owned` fails, including base-checkout and
+      existing-worktree dispatches, not only newly created worktrees
+- [x] 6.4 P2: the `rm -rf` fallback must require a non-empty project and worktree
+      git common dir that are equal; otherwise keep the directory and report the
+      mismatch
+- [x] 6.5 P2: ghost-session cleanup must treat an unavailable Herdr as unknown,
+      verify tab absence from a readable Herdr list, and never kill/delete a
+      live session on a transient query failure
+- [x] 6.6 P2: fix the failed-dispatch rollback test so the fake ACP agent
+      actually spawns and records the detached child before failing, then assert
+      the child is recorded and dead
+- [x] 6.7 P2: doctor --fix must mark `cleanup.state = incomplete` (with residual
+      and last error) when stop or session cleanup fails so status reports it and
+      a retry converges
+
+## Accepted gaps (P3)
+
+- The post-finish survivor assertion passes vacuously after the state is deleted.
+- `doctor_orphan_backup_name` checks branch uniqueness in the caller's repo, not
+  the project.
+- `state_record_session` leaks the state lock when jq fails.
+- Native interrupt reaps the token-owned tree without a reliable live-agent
+  exclusion.
+- Sidecar session cleanup treats a missing engine/runner as OpenCode-backed.
+- `plan_state_remove` has no caller; plan sidecar cleanup happens only through
+  doctor.
+- README says keep-worktree/no-merge finish paths use the verified
+  worktree/branch helper.
