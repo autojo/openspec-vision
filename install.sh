@@ -112,7 +112,7 @@ check_prereqs() {
 
 install_integrations() {
   local tool status
-  for tool in opencode claude; do
+  for tool in opencode claude codex; do
     if ! herdr integration install "$tool"; then
       fail "cannot install the Herdr integration for $tool"
       return 1
@@ -123,6 +123,13 @@ install_integrations() {
       status="$(herdr integration status 2>/dev/null || true)"
       if ! printf '%s\n' "$status" | grep -q '^opencode: current'; then
         fail "the Herdr opencode integration is not current; update Herdr to a version with opencode integration v13 or newer and run ./install.sh again"
+        return 1
+      fi
+    fi
+    if [ "$tool" = "codex" ]; then
+      status="$(herdr integration status 2>/dev/null || true)"
+      if ! printf '%s\n' "$status" | grep -q '^codex: current'; then
+        fail "the Herdr codex integration is not current; update Herdr to a version with the codex integration, run 'herdr integration install codex' and ./install.sh again"
         return 1
       fi
     fi

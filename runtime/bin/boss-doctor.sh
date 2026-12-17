@@ -642,6 +642,52 @@ doctor_check_claude_runners() {
   done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys[]' 2>/dev/null || true)
 }
 
+# doctor_check_codex_runners <project> <config-json> <have-herdr> -- read-only
+# Codex checks for every configured native codex runner: the CLI on PATH, the
+# Herdr codex integration current/unknown, and the bypass boundary. It never
+# reads or writes ~/.codex/config.toml.
+doctor_check_codex_runners() {
+  local project="$1" cfg="$2" have_herdr="${3:-0}" name runner_json kind start
+  local status_out status_line
+  status_out=""
+  if [ "$have_herdr" -eq 1 ]; then
+    status_out="$(herdr integration status 2>/dev/null || true)"
+  fi
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    runner_json="$(printf '%s' "$cfg" | jq -c --arg n "$name" '.runners[$n] + {name: $n}')"
+    kind="$(printf '%s' "$runner_json" | jq -r '.kind // empty' 2>/dev/null || true)"
+    start="$(runner_start_of "$runner_json")"
+    [ "$kind" = "codex" ] || continue
+    [ "$start" != "acp" ] || continue
+
+    if command -v codex >/dev/null 2>&1; then
+      doctor_add "codex_runner:$name" ok "the codex CLI is on PATH"
+    else
+      doctor_add "codex_runner:$name" fail "put the codex CLI on PATH for runner '$name'"
+    fi
+
+    if [ "$have_herdr" -ne 1 ]; then
+      doctor_add "codex_integration:$name" warn "cannot check the Herdr codex integration without herdr"
+    elif printf '%s\n' "$status_out" | grep -q '^codex: current'; then
+      doctor_add "codex_integration:$name" ok "herdr integration status reports codex: current"
+    else
+      status_line="$(printf '%s\n' "$status_out" | grep '^codex:' | head -n 1 || true)"
+      if [ -n "$status_line" ]; then
+        doctor_add "codex_integration:$name" fail "the Herdr codex integration is not current ($status_line); run 'herdr integration install codex' and update Herdr if needed (boss doctor changed no file)"
+      else
+        doctor_add "codex_integration:$name" fail "herdr integration status reports no codex integration (unknown); run 'herdr integration install codex' (boss doctor changed no file)"
+      fi
+    fi
+
+    if codex_args_have_bypass_control "$runner_json"; then
+      doctor_add "codex_bypass:$name" ok "runner '$name' overrides Codex bypass mode with explicit sandbox/approval flags; Codex has no command-pattern deny list (boss doctor changed no file)"
+    else
+      doctor_add "codex_bypass:$name" warn "runner '$name' starts Codex in bypass mode (--dangerously-bypass-approvals-and-sandbox) and has no command-pattern deny list; only the charter bounds the apply (boss doctor changed no file)"
+    fi
+  done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys[]' 2>/dev/null || true)
+}
+
 # doctor_check_model_runners <project> <config-json> -- the model-selection
 # preflight: unpinned runners and the open mission changes that use them, a
 # missing catalog entry or limit, an invalid or missing trial, a provider that
@@ -1796,6 +1842,9 @@ cmd_doctor() {
   # Native Claude bypass runners: read-only warnings for the bypass warning
   # setting and the project/worktree trust entries.
   doctor_check_claude_runners "$project" "$cfg"
+
+  # Native Codex runners: CLI, Herdr integration and bypass boundary, read-only.
+  doctor_check_codex_runners "$project" "$cfg" "$have_herdr"
 
   # Model selection: pinning, catalog, limits, providers, trials, helpers.
   doctor_check_model_runners "$project" "$cfg"

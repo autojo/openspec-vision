@@ -224,6 +224,43 @@ Without `vendor = "deepseek"` the review vendor lookup reports
 `unknown_vendor`; a DeepSeek review against a DeepSeek apply reports
 `gap: "same_vendor"` rather than an independent review.
 
+### Codex native runners
+
+`kind = "codex"` is a Herdr-native runner for apply, `boss session`, plan and
+review tabs: every start passes `--kind codex` and never uses ACP. The shared
+start builder maps `model` to `--model <value>`, `effort` to
+`--config model_reasoning_effort=<value>` and optional `profile` to
+`--profile <value>`, passes explicit `args`, and adds
+`--dangerously-bypass-approvals-and-sandbox` unless `args` already carries an
+explicit sandbox, approval or bypass flag (`--sandbox`/`-s`,
+`--ask-for-approval`/`-a`, `--approve-for-me` or the bypass flag itself);
+explicit flags win and are never duplicated. Runner validation rejects a
+duplicate `--model`/`-m`, `--effort` or `model_reasoning_effort` in
+`--config`/`-c`, or `--profile`/`-p` flag in `args`.
+
+Codex OpenSpec spellings are `$openspec-explore`, `$openspec-propose` and the
+apply template `$openspec-apply-change {change}`. A Codex plan prompt MUST
+BEGIN with `$openspec-explore`; `/opsx-explore`, `/opsx:explore`,
+`/opsx-propose` and `/opsx:propose` are rejected with `plan_prompt_engine`.
+
+Subscription-backed Codex models use `billing = "quota"`, dispatch without a
+pre-prompt confirmation, and are confirmed from the read-only, bounded Codex
+session/thread record (bound to the Herdr agent session id when available)
+after the first answer. A readable record reports `confirmed` or `mismatch`;
+a missing, unreadable or unknown-shape record reports `unverifiable`, never a
+fabricated `confirmed`, and a quota apply continues with the model labelled
+`unverifiable`. A `billing = "metered"` native Codex model is refused with
+`model_confirmation_late`.
+
+Codex has no `--disallowedTools` equivalent or command-pattern deny list:
+`policy_check` reports an empty deny list as `off` and a non-empty Codex deny
+list as `unavailable` with a hint naming bypass mode and that missing deny
+list, never `enforced`. `boss doctor` checks the Codex CLI on `PATH`, the
+Herdr `codex` integration (`codex: current`) and the bypass boundary read-only,
+and never writes `~/.codex/config.toml`. `./install.sh` installs
+`herdr integration install codex` and fails with an update hint when
+`codex: current` is not reported.
+
 ### OpenCode V1 and V2
 
 Boss detects the installed OpenCode major version and selects the runner mode:
@@ -376,12 +413,12 @@ not depend on it, and hand the decision to the operator at the end.
 | `model_not_offered` | The agent does not offer the declared model; pick a runner whose model it offers, or fix the catalog |
 | `effort_not_offered` | The agent offers no such effort for that model; fix the runner or catalog |
 | `model_mismatch` | The agent reports another model or effort. Review the kept work; do not retrigger with another model without the operator |
-| `model_confirmation_late` | A metered model needs a transport that confirms first; use an ACP runner |
+| `model_confirmation_late` | A metered model needs a transport that confirms first; use an ACP runner, or declare a Codex subscription model as `billing = "quota"` |
 | `model_fallback_configured` | Remove the agent-side fallback flag; a missing model must fail |
 | `model_limit_missing` | Set `limit_usd` or `limit_tokens` for a metered model |
 | `model_untried` | Run the authorized `boss model trial <runner>` first |
 | `provider_not_allowed` | The project does not allow the model's provider; a provider change is a charter decision |
-| `invalid_runner_model` | The runner selects a model twice or names an invalid effort; fix `boss.toml` |
+| `invalid_runner_model` | The runner selects a model, effort or profile twice (including Codex `--config model_reasoning_effort` and `--profile` flags) or names an invalid effort/profile; fix `boss.toml` |
 | wake `mismatch` / `cost_limit` | Review the kept worktree; retrigger only after an explicit decision, never with another model and never by raising the limit without authorization |
 | `provider_credit_exhausted` | Provider credits are exhausted; no automatic retrigger. Decide with the operator and pass `boss retrigger <change> --confirm-provider-credit` only after explicit approval |
 
@@ -472,8 +509,11 @@ sends no prompt and closes the tab.
      the wake. Do not poll.
    - The dispatch result carries `policy`: `enforced` or `verified` means the
      runner denies the destructive commands an apply never needs, `missing`,
-     `unavailable` or `off` means it does not. Journal that once per run and
-     continue - never stop for it, and never treat it as a charter decision.
+     `unavailable` or `off` means it does not (a Codex runner in bypass mode
+     reports `unavailable` for a non-empty deny list because it has no
+     command-pattern deny list, and `off` for an empty list). Journal that once
+     per run and continue - never stop for it, and never treat it as a charter
+     decision.
    - The dispatch result also carries `model`. Read its `status` before you
      report anything: `confirmed` may be named as fact together with runner,
      model, effort and billing class; `pending`, `unpinned`, `unverifiable` and
@@ -680,8 +720,10 @@ self-contained. It is adapted only where a slash command would load another
 skill: plan, propose, apply, archive, sync and update use the real OpenSpec
 commands (`/opsx-explore`, `/opsx-propose`, `/opsx-apply`, `/opsx-archive`,
 `/opsx-sync`, `/opsx-update` – the OpenCode spellings; Claude Code spells them
-`/opsx:explore` … `/opsx:apply`, and a native runner's `apply` template in
-`boss.toml` carries the one for its tool); the direct `openspec` CLI remains for status,
+`/opsx:explore` … `/opsx:apply`, Codex uses the skill spellings
+`$openspec-explore`, `$openspec-propose` and `$openspec-apply-change`, and a
+native runner's `apply` template in `boss.toml` carries the one for its tool);
+the direct `openspec` CLI remains for status,
 gates and validation. All boss command spellings, gates and rules are unchanged.
 
 > **Step 2 (Clarify) is for execution details.** Design questions and the
@@ -724,7 +766,9 @@ apply in the same workspace with `executer_busy`.
    `boss plan start <change> --project <p> --prompt "<the question and
    options>"` opens a `plan-<change>` tab in the Explorer's workspace with the
    plan runner; the prompt MUST BEGIN with the engine's explore command
-   (`/opsx-explore` on OpenCode, `/opsx:explore` on Claude Code). A prose instruction to "run the openspec-explore
+   (`/opsx-explore` on OpenCode, `/opsx:explore` on Claude Code,
+   `$openspec-explore` on Codex, which names `$openspec-propose` for the
+   following step). A prose instruction to "run the openspec-explore
    skill first" is not enough; hand the question over instead of thinking it
    through here. The vision plan phase explores in P2 itself and does not
    dispatch this prompt.

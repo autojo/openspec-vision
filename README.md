@@ -67,7 +67,7 @@ A single run installs, as regular copies and never as symbolic links:
   `boss-doctor.sh`, `boss-mission.sh`, `boss-test.sh`;
 - the 17 opencode `boss-*.md` wrappers into `~/.config/opencode/commands/` and
   the 17 Claude wrappers into `~/.claude/commands/boss/`;
-- the Herdr integration for `opencode` and `claude`.
+- the Herdr integration for `opencode`, `claude` and `codex`.
 
 Any existing symlink at an installed path is replaced by a regular file. Only
 the named files are touched: other executables in `~/.local/bin` and unrelated
@@ -321,8 +321,10 @@ The fields of a runner entry:
 | `kind` | Herdr agent kind for the default `start = "herdr"` |
 | `start` | transport: `herdr` (default) or `acp` |
 | `command` | ACP only: the agent command; boss starts `<command> acp` |
-| `model` | native (`claude`) and ACP: the model pinned to this runner |
-| `effort` | native (`claude`) and ACP: the effort level pinned to this runner |
+| `model` | native (`claude`, `codex`) and ACP: the model pinned to this runner; Codex maps it to `--model <value>` |
+| `effort` | native (`claude`, `codex`) and ACP: the effort level pinned to this runner; Codex maps it to `--config model_reasoning_effort=<value>` |
+| `profile` | native `codex`: optional Codex CLI config profile, passed as `--profile <value>` |
+| `args` (Codex bypass) | native `codex` starts with `--dangerously-bypass-approvals-and-sandbox` unless `args` already contains an explicit sandbox, approval or bypass flag (`--sandbox`/`-s`, `--ask-for-approval`/`-a`, `--approve-for-me` or the bypass flag itself); explicit flags win and nothing is duplicated |
 | `mode` | ACP only: session mode; OpenCode ACP runners use `""` (no session modes) |
 | `policy` | ACP only: `allow` (default) or `ask` for an unmatched permission |
 | `isolate` | ACP only: must be `false`; an OpenCode ACP runner uses the user's global OpenCode configuration |
@@ -505,12 +507,27 @@ no plan or review turn runs. Known dialogs are never confirmed automatically:
   root by setting `projects["<path>"].hasTrustDialogAccepted = true` in
   `~/.claude.json`.
 
-The tab adapters read the runner fields directly: an OpenCode tab uses
+A native Codex runner (`kind = "codex"`) hosts apply, `boss session`, plan and
+review tabs through Herdr with `--kind codex` and no ACP transport. Its start
+arguments come from one shared builder: explicit `args`, then `model` as
+`--model <value>`, `effort` as `--config model_reasoning_effort=<value>`,
+optional `profile` as `--profile <value>`, and the default
+`--dangerously-bypass-approvals-and-sandbox`. Explicit sandbox, approval or
+bypass flags in `args` take precedence and are never duplicated. Duplicate
+`--model`/`-m`, `--effort` or `model_reasoning_effort` in `--config`/`-c`, or
+`--profile`/`-p` flags are refused by runner validation. Codex OpenSpec
+spellings are `$openspec-explore`, `$openspec-propose` and the existing
+`$openspec-apply-change {change}`; a Codex plan prompt MUST BEGIN with
+`$openspec-explore` and `/opsx-explore`, `/opsx:explore`, `/opsx-propose` and
+`/opsx:propose` are rejected with `plan_prompt_engine`.
+
+The other tab adapters read the runner fields directly: an OpenCode tab uses
 `variant` (or a `model#variant` value) and `agent`, and a Claude tab uses
 `permission_mode` and `settings`. Native `args` are for the ACP/Herdr apply
-path and are ignored by the tab adapters. A fresh generated config includes
-`[roles] apply = "opencode-deepseek"` and that ACP runner when `opencode` is on
-`PATH`.
+path and are ignored by the tab adapters for OpenCode and Claude, while the
+Codex tab adapter uses the same shared builder as apply and session. A fresh
+generated config includes `[roles] apply = "opencode-deepseek"` and that ACP
+runner when `opencode` is on `PATH`.
 
 The assignment rule used by the vision skill:
 
@@ -657,16 +674,31 @@ vendor behind it both count as providers.
 | --- | --- | --- | --- |
 | ACP | session config `model`, then `effort` (category `thought_level`) | `currentValue` of the returned configuration | before every prompt, and after `session/load` |
 | native `claude` | `--model`, `--effort` at start | model field in the session transcript, synthetic entries ignored | after the first answer |
+| native `codex` | `--model`, `--config model_reasoning_effort=...`, optional `--profile` at start | model/effort in the Codex session/thread record, read-only and bounded | after the first answer |
 | native `opencode` | not possible | OpenCode session API by session id (detection only) | after the first answer |
 | other native kinds | not possible | none | `unverifiable` |
 
 A `metered` model is only dispatched through a transport that confirms before
 the first prompt; a native metered runner is refused with
-`model_confirmation_late`. A `quota` model may be confirmed after the start.
-Native confirmation waits up to `confirm_timeout_s`; a model that stays
-unreadable is `unverifiable` (and a metered one is stopped). A mismatch stops
-the turn and keeps worktree, state and transcript for review; the declared value
-is never overwritten.
+`model_confirmation_late`. A `quota` model may be confirmed after the start;
+subscription-backed Codex models are declared with `billing = "quota"` and
+dispatch without a pre-prompt confirmation. Native confirmation waits up to
+`confirm_timeout_s`; a model that stays unreadable is `unverifiable` (and a
+metered one is stopped). A quota apply with an unreadable Codex record keeps
+running and reports its model status as `unverifiable`; the runtime never fabricates `confirmed` without a readable session record.
+A mismatch stops the turn and keeps worktree, state and transcript for review;
+the declared value is never overwritten.
+
+For Codex, the adapter binds the record to the Herdr agent session id when
+available and reads either JSONL session rollouts (`~/.codex/sessions`,
+overridable with `BOSS_CODEX_SESSIONS_DIR` for tests) or the local read-only
+Codex thread state database. An unknown format, missing file or unreadable
+record is `unverifiable`. Codex runs in bypass mode without a command-pattern
+deny list: `policy_check` reports an empty deny list as `off` and a non-empty
+Codex deny list as `unavailable` naming bypass mode and the missing
+command-pattern deny list, never `enforced`. `boss doctor` reports the Codex
+CLI on `PATH`, the Herdr `codex: current` integration, and the bypass boundary
+read-only; it never writes `~/.codex/config.toml`.
 
 **Native Claude full-id rule:** Claude records the full model id in its
 transcript (for example `claude-opus-5-5`), not the alias. Declare the full id,
@@ -693,7 +725,7 @@ the runner model changed).
 
 | Code | Meaning |
 | --- | --- |
-| `invalid_runner_model` | the runner declares a model twice, or names an invalid effort |
+| `invalid_runner_model` | the runner declares a model/effort/profile twice (including Codex `--config model_reasoning_effort` and `--profile` flags), or names an invalid effort/profile |
 | `model_fallback_configured` | the runner's args or command enable `--fallback-model` |
 | `model_unpinned` | `strict` policy and the runner pins no usable model |
 | `model_uncataloged` | `strict` policy and the model has no `[models]` entry |
@@ -1043,8 +1075,9 @@ session, worktree and state.
 tagged agent) in the Explorer's workspace with the resolved plan runner; it
 creates no worktree, no apply state file and no waiter, only a plan sidecar at
 `$BOSS_STATE_DIR/plans/<project-hash>-plan-<identity>.json`.
-The prompt begins with the engine's explore command and names the propose
-command only for the step after the exploration. Planning may write
+The prompt begins with the engine's explore command (`/opsx-explore` on
+OpenCode, `/opsx:explore` on Claude Code, `$openspec-explore` on Codex) and
+names the propose command only for the step after the exploration. Planning may write
 `openspec/`, but not code. `boss review start <change>` opens or reuses
 `review-<change>` (or its tagged identity) in the apply or worktree workspace
 with the resolved review runner and keeps that session for the fix round. The
@@ -1411,10 +1444,12 @@ environment check.
 
 The installer runs `herdr integration status` after
 `herdr integration install opencode` and requires the line
-`opencode: current`. If the integration is missing or stale, the install fails
-with a hint to update Herdr to a version that ships opencode integration v13
-or newer. That turns a silent V2 agent-state failure into an install-time
-error.
+`opencode: current`; it also installs `codex` and requires `codex: current`.
+If the opencode integration is missing or stale, the install fails with a hint
+to update Herdr to a version that ships opencode integration v13 or newer; a
+stale or missing codex integration fails with an update hint naming
+`herdr integration install codex`. That turns silent agent-state failures into
+install-time errors. The Claude integration path stays lenient.
 
 ### Migrating an existing `boss.toml`
 

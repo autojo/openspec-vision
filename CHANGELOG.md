@@ -1,5 +1,38 @@
 # Changelog
 
+## 1.13.0
+
+### Added
+
+- Native Codex parity: `kind = "codex"` is a Herdr-native runner for apply,
+  `boss session`, plan and review tabs with `--kind codex` and no ACP.
+  Runner fields map to `--model`, `--config model_reasoning_effort=<level>`
+  and optional `--profile`; Codex starts with
+  `--dangerously-bypass-approvals-and-sandbox` unless explicit sandbox,
+  approval or bypass flags in `args` take precedence. Duplicate model, effort,
+  reasoning or profile flags are refused by runner validation.
+- Codex OpenSpec spellings `$openspec-explore`, `$openspec-propose` and the
+  existing `$openspec-apply-change {change}` apply template; the plan prompt
+  gate accepts `$openspec-explore` for Codex and rejects `/opsx-` and `/opsx:`
+  spellings with `plan_prompt_engine`.
+- Native Codex model pinning and quota billing: `billing = "quota"` Codex
+  models dispatch without a pre-prompt confirmation, metered native Codex
+  stays refused with `model_confirmation_late`, and a bounded read-only Codex
+  session/thread-record adapter reports `confirmed`/`mismatch` or
+  `unverifiable` without fabricating confirmation (bound to the Herdr session
+  id when available; `BOSS_CODEX_SESSIONS_DIR` overrides the session path for
+  tests).
+- Honest Codex policy and doctor reporting: `policy_check` reports an empty
+  deny list as `off` and a non-empty Codex deny list as `unavailable` naming
+  bypass mode and the missing command-pattern deny list (never `enforced`);
+  `boss doctor` checks the Codex CLI on `PATH`, the Herdr `codex: current`
+  integration and the bypass boundary read-only without touching
+  `~/.codex/config.toml`. `install.sh` installs `herdr integration install
+  codex` and fails with an update hint when `codex: current` is not reported.
+- `README.md`, the shared RUN block in `vision/SKILL.md` and `boss/SKILL.md`
+  document Codex runner fields, spellings, bypass mode, quota billing and
+  verification status.
+
 ## 1.12.0
 
 ### Added

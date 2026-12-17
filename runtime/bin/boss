@@ -225,7 +225,7 @@ resolve_runner() {
     name="$(printf '%s' "$cfg" | jq -r '.default // empty')"
     [ -n "$name" ] || die_json "no_default_runner" "no default runner configured in $BOSS_CONFIG"
   fi
-  local runner configured commit start command policy mode model effort arg_flags
+  local runner configured commit start command policy mode model effort profile arg_flags
   local isolate
   runner="$(printf '%s' "$cfg" | jq -c --arg n "$name" '.runners[$n]')"
   if [ "$runner" = "null" ]; then
@@ -244,14 +244,37 @@ resolve_runner() {
   esac
   model="$(printf '%s' "$runner" | jq -r '.model // empty')"
   effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
-  # A runner that declares model/effort must not also select them in args: two
-  # sources would make the effective value depend on argument order.
+  profile="$(printf '%s' "$runner" | jq -r '.profile // empty')"
+  # A runner that declares model/effort/profile must not also select them in
+  # args: two sources would make the effective value depend on argument order.
   arg_flags="$(printf '%s' "$runner" | jq -r '(.args // [])[]?')"
-  if [ -n "$model" ] && printf '%s\n' "$arg_flags" | grep -qxE -- '(--model|-m)'; then
+  if [ -n "$model" ] && printf '%s' "$runner" | jq -e '
+      def has_flag($f): (.args // []) | map(tostring)
+        | any(.[]; . == $f or startswith($f + "="));
+      has_flag("--model") or has_flag("-m")' >/dev/null 2>&1; then
     die_json "invalid_runner_model" "runner '$name' declares model = \"$model\" and also passes a model flag in args"
   fi
-  if [ -n "$effort" ] && printf '%s\n' "$arg_flags" | grep -qxE -- '--effort'; then
-    die_json "invalid_runner_model" "runner '$name' declares effort = \"$effort\" and also passes --effort in args"
+  if [ -n "$effort" ] && printf '%s' "$runner" | jq -e '
+      def has_flag($f): (.args // []) | map(tostring)
+        | any(.[]; . == $f or startswith($f + "="));
+      def config_has($k): (.args // []) | map(tostring) as $a
+        | any(range(0; ($a | length));
+            ($a[.] as $t
+             | (($t == "-c" or $t == "--config")
+                and (($a[. + 1] // "") | tostring | contains($k)))
+               or (($t | startswith("-c=") or startswith("--config="))
+                   and ($t | contains($k)))));
+      has_flag("--effort") or config_has("model_reasoning_effort")' >/dev/null 2>&1; then
+    die_json "invalid_runner_model" "runner '$name' declares effort = \"$effort\" and also passes --effort or model_reasoning_effort in args"
+  fi
+  if [ -n "$profile" ] && printf '%s' "$runner" | jq -e '
+      def has_flag($f): (.args // []) | map(tostring)
+        | any(.[]; . == $f or startswith($f + "="));
+      has_flag("--profile") or has_flag("-p")' >/dev/null 2>&1; then
+    die_json "invalid_runner_model" "runner '$name' declares profile = \"$profile\" and also passes a profile flag in args"
+  fi
+  if [ -n "$profile" ] && ! printf '%s' "$profile" | grep -q '[^[:space:]]'; then
+    die_json "invalid_runner_model" "runner '$name' has an empty profile"
   fi
   # An agent-side fallback would replace the declared model without a warning.
   if printf '%s\n' "$arg_flags" | grep -qE -- '--fallback-model(=|$)'; then

@@ -250,13 +250,16 @@ cat >"$BIN/herdr" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-} ${2:-}" in
   "integration install")
+    if [ -n "${HERDR_INTEGRATION_INSTALL_LOG:-}" ]; then
+      printf '%s\n' "${3:-}" >>"$HERDR_INTEGRATION_INSTALL_LOG"
+    fi
     printf '%s\n' '{"result":{}}'
     ;;
   "integration status")
     if [ -n "${HERDR_INTEGRATION_STATUS:-}" ]; then
       printf '%s\n' "$HERDR_INTEGRATION_STATUS"
     else
-      printf 'claude: current (v11)\nopencode: current (v13)\n'
+      printf 'claude: current (v11)\nopencode: current (v13)\ncodex: current (v1)\n'
     fi
     ;;
   "agent list")
@@ -2742,16 +2745,22 @@ doctor="$(OPENCODE_STUB_VERSION='opencode v1.18.4' OPENCODE_CONFIG_CONTENT="" \
 check_eq "doctor v1: missing env warns" "warn" \
   "$(printf '%s' "$doctor" | jq -r '.checks[] | select(.id=="boss_permission") | .status')"
 
-# 35. The installer verifies the Herdr opencode integration in a temporary
-# HOME: current succeeds, stale fails with the v13 hint, Claude is unchanged.
+# 35. The installer verifies the Herdr opencode and codex integrations in a
+# temporary HOME: current succeeds, stale fails with the update hint, Claude is
+# unchanged.
 IH="$TMP/install-home"
 IH2="$TMP/install-claude-home"
 SH="$TMP/install-stale-home"
-mkdir -p "$IH" "$IH2" "$SH"
-if out="$(HOME="$IH" PATH="$BIN:$PATH" HERDR_INTEGRATION_STATUS='opencode: current (v13)' \
+SX="$TMP/install-stale-codex-home"
+mkdir -p "$IH" "$IH2" "$SH" "$SX"
+IHLOG="$TMP/install-integration.log"; : >"$IHLOG"
+if out="$(HOME="$IH" PATH="$BIN:$PATH" HERDR_INTEGRATION_INSTALL_LOG="$IHLOG" \
+  HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: current (v11)\ncodex: current (v1)' \
   bash "$ROOT/install.sh" 2>&1)"; then ok; else bad "installer current: non-zero exit: $out"; fi
 check_contains "installer current: opencode ready" "Herdr integration ready for opencode" "$out"
 check_contains "installer current: claude ready" "Herdr integration ready for claude" "$out"
+check_contains "installer current: codex ready" "Herdr integration ready for codex" "$out"
+check_contains "installer current: codex install invoked" "codex" "$(cat "$IHLOG")"
 check_eq "installer current: skill copied" "vision" \
   "$(basename "$(dirname "$IH/.config/opencode/skills/vision/SKILL.md")")"
 if [ -x "$IH/.local/bin/boss" ] && [ ! -L "$IH/.local/bin/boss" ]; then
@@ -2765,10 +2774,11 @@ else
   bad "installer current: installed a symlink"
 fi
 if out="$(HOME="$IH2" PATH="$BIN:$PATH" \
-  HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: stale (v1)' \
+  HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: stale (v1)\ncodex: current (v1)' \
   bash "$ROOT/install.sh" 2>&1)"; then ok; else bad "installer claude path: non-zero exit"; fi
 check_contains "installer claude path: still ready" "Herdr integration ready for claude" "$out"
-if out="$(HOME="$SH" PATH="$BIN:$PATH" HERDR_INTEGRATION_STATUS='opencode: stale (v11)' \
+check_contains "installer claude path: codex still ready" "Herdr integration ready for codex" "$out"
+if out="$(HOME="$SH" PATH="$BIN:$PATH" HERDR_INTEGRATION_STATUS=$'opencode: stale (v11)\nclaude: current (v11)\ncodex: current (v1)' \
   bash "$ROOT/install.sh" 2>&1)"; then
   bad "installer stale: unexpectedly succeeded"
 else
@@ -2776,6 +2786,15 @@ else
 fi
 check_contains "installer stale: names v13" "v13" "$out"
 check_not_contains "installer stale: no opencode ready" "Herdr integration ready for opencode" "$out"
+if out="$(HOME="$SX" PATH="$BIN:$PATH" HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: current (v11)\ncodex: stale (v1)' \
+  bash "$ROOT/install.sh" 2>&1)"; then
+  bad "installer stale codex: unexpectedly succeeded"
+else
+  ok
+fi
+check_contains "installer stale codex: names codex" "codex integration is not current" "$out"
+check_contains "installer stale codex: names update hint" "herdr integration install codex" "$out"
+check_not_contains "installer stale codex: no codex ready" "Herdr integration ready for codex" "$out"
 
 # 36. Documentation names the V1/V2 behavior and the migration knobs.
 skill="$(cat "$ROOT/vision/SKILL.md")"
@@ -7012,7 +7031,7 @@ acp_boss "$AS20" finish acp-wake-dedupe --project acp-test >/dev/null 2>&1
 # The version is part of the contract: an installed copy must name its source.
 out="$(run_boss --version 2>/dev/null)"
 check_contains "runtime: --version names the version" "boss " "$out"
-check_contains "runtime: --version names 1.12.0" "1.12.0" "$out"
+check_contains "runtime: --version names 1.13.0" "1.13.0" "$out"
 
 # A usage error must stay valid JSON even when the argument carries a quote.
 out="$(run_boss status '--x"oops' 2>&1 >/dev/null)"
@@ -7551,7 +7570,9 @@ apply = "/opsx-apply {change}"
 
 [runners.plan-codex]
 kind = "codex"
-model = "gpt-6"
+model = "gpt-6.3-astra"
+effort = "high"
+profile = "work"
 
 [runners.plan-gpt]
 kind = "opencode"
@@ -7711,14 +7732,23 @@ bypassPermissions
 /tmp/settings.json" "$argv"
 check_eq "engine: opencode spelling" "/opsx-explore" "$(run_lib engine_command opencode explore)"
 check_eq "engine: claude spelling" "/opsx:explore" "$(run_lib engine_command claude explore)"
+check_eq "engine: codex explore spelling" '$openspec-explore' "$(run_lib engine_command codex explore)"
+check_eq "engine: codex propose spelling" '$openspec-propose' "$(run_lib engine_command codex propose)"
+err="$(run_lib engine_command codex apply 2>&1)"
+check_contains "engine: unknown codex command fails" "unknown_engine_command" "$err"
+CODEX_RUNNER='{"name":"plan-codex","kind":"codex","model":"gpt-6.3-astra","effort":"high","profile":"work"}'
+check_eq "engine: codex argv" "--model
+gpt-6.3-astra
+--config
+model_reasoning_effort=high
+--profile
+work
+--dangerously-bypass-approvals-and-sandbox" "$(run_lib engine_start_args plan "$CODEX_RUNNER")"
+err="$(run_lib engine_start_args plan '{"kind":"mystery"}' 2>&1)"
+check_contains "engine: unknown adapter fails" "unknown_engine" "$err"
 VENDOR_CFG='{"models":{"openai/gpt-6.2-sol":{"provider":"azure","vendor":"openai","billing":"free"}}}'
 check_eq "engine: vendor strips variant" "openai" \
   "$(run_lib runner_vendor_of '{"kind":"opencode","model":"openai/gpt-6.2-sol#xhigh"}' "$VENDOR_CFG")"
-
-err="$(run_lib engine_command codex explore 2>&1)"
-check_contains "engine: unknown spelling fails" "unknown_engine" "$err"
-err="$(run_lib engine_start_args plan '{"kind":"codex"}' 2>&1)"
-check_contains "engine: unknown adapter fails" "unknown_engine" "$err"
 long_name="$(run_lib review_agent_name "this-is-a-very-long-change-name-that-exceeds-herdr")"
 check_eq "roles: long review name fits Herdr" "1" \
   "$([ "${#long_name}" -le 32 ] && printf 1 || printf 0)"
@@ -7790,13 +7820,39 @@ plan_help_line="$(printf '%s\n' "$help" | grep 'boss plan start')"
 check_not_contains "plan help: no --selector" "--selector" "$plan_help_line"
 check_not_contains "plan help: no --agent" "--agent" "$plan_help_line"
 
+# A Codex planner uses the shared start builder and skill spellings, and
+# creates a native tab with --kind codex.
+: >"$PTAB"; : >"$PSTART"; : >"$PPROMPT"
+out="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
+  HERDR_AGENT_START_LOG="$PSTART" HERDR_PROMPT_LOG="$PPROMPT" \
+  run_boss_state "$RSTATE_A" plan start "codex plan" --project "$P_ROLE" --runner plan-codex --json 2>&1)"
+check_eq "plan codex: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "plan codex: runner" "plan-codex" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "plan codex: kind" "--kind codex" "$(cat "$PSTART")"
+check_contains "plan codex: model flag" "--model gpt-6.3-astra" "$(cat "$PSTART")"
+check_contains "plan codex: effort flag" "--config model_reasoning_effort=high" "$(cat "$PSTART")"
+check_contains "plan codex: profile flag" "--profile work" "$(cat "$PSTART")"
+check_contains "plan codex: bypass default" "--dangerously-bypass-approvals-and-sandbox" "$(cat "$PSTART")"
+check_eq "plan codex: no prompt in startup" "0" "$(grep -c 'openspec-explore' "$PSTART" || true)"
+check_contains "plan codex: explore first" '$openspec-explore codex plan' "$(cat "$PPROMPT")"
+check_contains "plan codex: propose after" '$openspec-propose codex plan' "$(cat "$PPROMPT")"
+check_order "plan codex: explore before propose" '$openspec-explore' '$openspec-propose' "$(cat "$PPROMPT")"
+
 # 8.1/8.7: validation failures happen before a tab exists.
-: >"$PTAB"; : >"$PSTART"
-err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" HERDR_AGENT_START_LOG="$PSTART" \
-  run_boss_fail_state "$RSTATE_A" plan start "codex plan" --project "$P_ROLE" --runner plan-codex --json 2>&1)"
-check_contains "plan invalid engine: error" "unknown_engine" "$err"
-check_eq "plan invalid engine: no tab" "" "$(cat "$PTAB")"
-check_eq "plan invalid engine: no start" "" "$(cat "$PSTART")"
+: >"$PTAB"
+err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
+  run_boss_fail_state "$RSTATE_A" plan start "codex wrong" --project "$P_ROLE" \
+  --runner plan-codex --prompt "/opsx-explore codex wrong" --json 2>&1)"
+check_contains "plan codex wrong dash explore: error" "plan_prompt_engine" "$err"
+check_eq "plan codex wrong dash explore: no tab" "" "$(cat "$PTAB")"
+for bad_prompt in "/opsx:explore codex wrong" "/opsx-propose codex wrong" "/opsx:propose codex wrong"; do
+  : >"$PTAB"
+  err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
+    run_boss_fail_state "$RSTATE_A" plan start "codex wrong" --project "$P_ROLE" \
+    --runner plan-codex --prompt "$bad_prompt" --json 2>&1)"
+  check_contains "plan codex wrong spelling ($bad_prompt): error" "plan_prompt_engine" "$err"
+  check_eq "plan codex wrong spelling ($bad_prompt): no tab" "" "$(cat "$PTAB")"
+done
 : >"$PTAB"
 err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$PTAB" \
   run_boss_fail_state "$RSTATE_A" plan start "acp plan" --project "$P_ROLE" --runner plan-acp --json 2>&1)"
@@ -8007,10 +8063,16 @@ check_contains "review claude: default permission mode" "--permission-mode bypas
 : >"$RTAB"; : >"$RSTART"
 err="$(run_lib engine_start_args review '{"kind":"opencode","model":"openai/gpt-6.2-sol","agent":"boss-apply"}' 2>&1)"
 check_contains "review custom opencode agent refused" "review_agent_invalid" "$err"
-err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" \
-  run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner plan-codex --json 2>&1)"
-check_contains "review invalid engine: error" "unknown_engine" "$err"
-check_eq "review invalid engine: no tab" "" "$(cat "$RTAB")"
+: >"$RTAB"; : >"$RSTART"
+out="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" HERDR_AGENT_START_LOG="$RSTART" \
+  run_boss_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner plan-codex --json 2>&1)"
+check_eq "review codex: status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "review codex: runner" "plan-codex" "$(printf '%s' "$out" | jq -r '.runner')"
+check_contains "review codex: kind" "--kind codex" "$(cat "$RSTART")"
+check_contains "review codex: model flag" "--model gpt-6.3-astra" "$(cat "$RSTART")"
+check_contains "review codex: effort flag" "--config model_reasoning_effort=high" "$(cat "$RSTART")"
+check_contains "review codex: profile flag" "--profile work" "$(cat "$RSTART")"
+check_contains "review codex: bypass default" "--dangerously-bypass-approvals-and-sandbox" "$(cat "$RSTART")"
 : >"$RTAB"
 err="$(BOSS_CONFIG="$TCONF" HERDR_TAB_CREATE_LOG="$RTAB" \
   run_boss_fail_state "$RSTATE_R" review start job-apply --project "$P_ROLE" --runner review-acp --json 2>&1)"
@@ -11889,6 +11951,7 @@ AC4_SF="$(acp_state "$AC4_ST" "$AP" acp-credit)"
 AC4_EV="$(acp_events_file "$AC4_ST" "$AP" acp-credit)"
 FAKE_ACP_MODE=credit acp_boss "$AC4_ST" dispatch acp-credit --project acp-test --runner opencode-acp >/dev/null
 acp_wait_stop "$AC4_SF" 150 || true
+acp_wait_event "$AC4_EV" wake || true
 check_eq "D12 provider credit stop" "provider_credit_exhausted" "$(jq -r '.acp.last_stop_reason' "$AC4_SF")"
 check_eq "D12 model stop recorded" "provider_credit_exhausted" "$(jq -r '.model.stop_reason' "$AC4_SF")"
 check_contains "D12 wake names credit stop" "provider_credit_exhausted" "$(cat "$AC4_EV")"
@@ -12071,6 +12134,389 @@ printf 'other\n' >"$E15_P/openspec/extra.md"
 check_contains "E15 plan gate still sees other openspec" "openspec/extra.md" \
   "$(run_apply_lib git_dirty_paths "$E15_P" plan)"
 rm -f "$E15_P/openspec/extra.md"
+
+# ---------------------------------------------------- codex native runner ---
+# Native Codex parity: runner validation, the shared start builder, apply and
+# session starts, plan/review tabs, engine spellings, model pinning/billing,
+# session-record verification, policy, doctor, docs and installer.
+CX_P="$TMP/codex-project"; make_project "$CX_P"
+make_change "$CX_P" codex-change '- [ ] 1.1 Code.'
+CX_BASE="$TMP/codex-base.toml"
+cat >"$CX_BASE" <<EOF
+[projects]
+codex-test = "$CX_P"
+
+[models."gpt-6.3-astra"]
+provider = "openai"
+vendor = "openai"
+billing = "quota"
+limit_usd = 5.00
+
+[model_providers]
+codex-test = ["openai"]
+
+[model_policy]
+unpinned = "strict"
+EOF
+CX_CONF="$TMP/codex-clean.toml"
+{
+  printf 'default = "codex"\n'
+  cat "$CX_BASE"
+  cat <<'EOF'
+
+[runners.codex]
+kind = "codex"
+model = "gpt-6.3-astra"
+effort = "high"
+profile = "work"
+apply = "$openspec-apply-change {change}"
+EOF
+} >"$CX_CONF"
+
+# 91.1 Runner validation refuses duplicate model/effort/profile flags before
+# any tab or state is created; a clean Codex runner resolves.
+cx_bad_runner() {
+  local label="$1" body="$2" conf st tab err
+  conf="$TMP/cx-bad-$label.toml"
+  st="$TMP/cx-bad-$label-state"
+  tab="$TMP/cx-bad-$label-tab.log"
+  mkdir -p "$st"; : >"$tab"
+  { cat "$CX_BASE"; printf '\n[runners.bad]\n%s\n' "$body"; } >"$conf"
+  err="$(BOSS_CONFIG="$conf" HERDR_TAB_CREATE_LOG="$tab" \
+    run_boss_fail_state "$st" dispatch codex-change --project "$CX_P" --runner bad 2>&1)"
+  check_contains "codex validation $label: rejected" "invalid_runner_model" "$err"
+  check_eq "codex validation $label: no tab" "" "$(cat "$tab")"
+}
+cx_bad_runner model-long 'kind = "codex"
+model = "gpt-6.3-astra"
+args = ["--model", "gpt-6.3-astra"]'
+cx_bad_runner model-short 'kind = "codex"
+model = "gpt-6.3-astra"
+args = ["-m", "gpt-6.3-astra"]'
+cx_bad_runner effort-config 'kind = "codex"
+effort = "high"
+args = ["--config", "model_reasoning_effort=low"]'
+cx_bad_runner effort-short-config 'kind = "codex"
+effort = "high"
+args = ["-c", "model_reasoning_effort=low"]'
+cx_bad_runner effort-config-equals 'kind = "codex"
+effort = "high"
+args = ["--config=model_reasoning_effort=low"]'
+cx_bad_runner profile-long 'kind = "codex"
+model = "gpt-6.3-astra"
+profile = "work"
+args = ["--profile", "other"]'
+cx_bad_runner profile-short 'kind = "codex"
+model = "gpt-6.3-astra"
+profile = "work"
+args = ["-p", "other"]'
+
+# 91.2 One shared builder: mapped model/effort/profile, explicit precedence and
+# no duplicated bypass flag.
+CX_BUILDER='{"kind":"codex","model":"gpt-6.3-astra","effort":"high","profile":"work","args":[]}'
+check_eq "codex builder: mapped fields and bypass" "--model
+gpt-6.3-astra
+--config
+model_reasoning_effort=high
+--profile
+work
+--dangerously-bypass-approvals-and-sandbox" "$(run_lib runner_args_of "$CX_BUILDER")"
+check_eq "codex builder: role tab uses shared builder" \
+  "$(run_lib runner_args_of "$CX_BUILDER")" "$(run_lib engine_start_args plan "$CX_BUILDER")"
+check_eq "codex builder: explicit sandbox wins" "--sandbox
+workspace-write" "$(run_lib runner_args_of '{"kind":"codex","args":["--sandbox","workspace-write"]}')"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["--sandbox","workspace-write"]}')"
+check_not_contains "codex builder: no default bypass with sandbox" \
+  "--dangerously-bypass-approvals-and-sandbox" "$out"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["-s","read-only"]}')"
+check_not_contains "codex builder: no default bypass with short sandbox" \
+  "--dangerously-bypass-approvals-and-sandbox" "$out"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["--ask-for-approval","never"]}')"
+check_not_contains "codex builder: no default bypass with approval" \
+  "--dangerously-bypass-approvals-and-sandbox" "$out"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["--approve-for-me"]}')"
+check_not_contains "codex builder: no default bypass with approve-for-me" \
+  "--dangerously-bypass-approvals-and-sandbox" "$out"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["--dangerously-bypass-approvals-and-sandbox"]}')"
+check_eq "codex builder: bypass not duplicated" "1" \
+  "$(printf '%s\n' "$out" | grep -c -- '--dangerously-bypass-approvals-and-sandbox')"
+
+# 91.3 Apply and session starts use the shared builder and Herdr kind codex.
+CX_DSTART="$TMP/cx-dispatch-start.log"; CX_DTAB="$TMP/cx-dispatch-tab.log"
+: >"$CX_DSTART"; : >"$CX_DTAB"
+CX_ST="$TMP/cx-dispatch-state"; mkdir -p "$CX_ST"
+out="$(BOSS_CONFIG="$CX_CONF" HERDR_AGENT_START_LOG="$CX_DSTART" HERDR_TAB_CREATE_LOG="$CX_DTAB" \
+  run_boss_state "$CX_ST" dispatch codex-change --project "$CX_P" --runner codex 2>&1)"
+check_eq "codex dispatch: started" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "codex dispatch: kind" "--kind codex" "$(cat "$CX_DSTART")"
+check_contains "codex dispatch: model flag" "--model gpt-6.3-astra" "$(cat "$CX_DSTART")"
+check_contains "codex dispatch: effort flag" "--config model_reasoning_effort=high" "$(cat "$CX_DSTART")"
+check_contains "codex dispatch: profile flag" "--profile work" "$(cat "$CX_DSTART")"
+check_contains "codex dispatch: bypass default" \
+  "--dangerously-bypass-approvals-and-sandbox" "$(cat "$CX_DSTART")"
+check_eq "codex dispatch: model pinned not unpinned" "pending" \
+  "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "codex dispatch: quota billing" "quota" "$(printf '%s' "$out" | jq -r '.model.billing')"
+check_eq "codex dispatch: policy unavailable" "unavailable" \
+  "$(printf '%s' "$out" | jq -r '.policy.status')"
+if run_lib model_runner_pinned '{"kind":"codex","model":"gpt-6.3-astra"}' >/dev/null; then ok; else
+  bad "codex pinned: model_runner_pinned rejects a Codex model"
+fi
+check_contains "codex pinned: model_pinned_runners lists codex" "codex" \
+  "$(run_lib model_pinned_runners "$(BOSS_CONFIG="$CX_CONF" run_boss config-json 2>/dev/null)")"
+out="$(BOSS_CONFIG="$CX_CONF" run_boss_state "$CX_ST" model list --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex model list: pinned" "true" \
+  "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .pinned')"
+
+CX_SSTART="$TMP/cx-session-start.log"; CX_STAB="$TMP/cx-session-tab.log"
+: >"$CX_SSTART"; : >"$CX_STAB"
+CX_SST="$TMP/cx-session-state"; mkdir -p "$CX_SST"
+out="$(BOSS_CONFIG="$CX_CONF" HERDR_AGENT_START_LOG="$CX_SSTART" HERDR_TAB_CREATE_LOG="$CX_STAB" \
+  run_boss_state "$CX_SST" session --project "$CX_P" --runner codex 2>&1)"
+check_eq "codex session: started" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "codex session: kind" "--kind codex" "$(cat "$CX_SSTART")"
+check_contains "codex session: model flag" "--model gpt-6.3-astra" "$(cat "$CX_SSTART")"
+check_contains "codex session: effort flag" "--config model_reasoning_effort=high" "$(cat "$CX_SSTART")"
+check_contains "codex session: profile flag" "--profile work" "$(cat "$CX_SSTART")"
+check_contains "codex session: bypass default" \
+  "--dangerously-bypass-approvals-and-sandbox" "$(cat "$CX_SSTART")"
+
+# 91.4 Provider/vendor gate still applies to a native Codex model.
+CX_NOPROV="$TMP/cx-noprov.toml"
+sed 's/^codex-test = \["openai"\]/codex-test = ["other"]/' "$CX_CONF" >"$CX_NOPROV"
+CX_NPST="$TMP/cx-noprov-state"; mkdir -p "$CX_NPST"
+err="$(BOSS_CONFIG="$CX_NOPROV" run_boss_fail_state "$CX_NPST" \
+  dispatch codex-change --project "$CX_P" --runner codex 2>&1)"
+check_contains "codex provider gate: refused" "provider_not_allowed" "$err"
+CX_NOVENDOR="$TMP/cx-novendor.toml"
+sed 's/^vendor = "openai"/vendor = "othervendor"/' "$CX_CONF" >"$CX_NOVENDOR"
+err="$(BOSS_CONFIG="$CX_NOVENDOR" run_boss_fail_state "$CX_NPST" \
+  dispatch codex-change --project "$CX_P" --runner codex 2>&1)"
+check_contains "codex vendor gate: refused" "provider_not_allowed" "$err"
+
+# 91.5 Quota Codex dispatches without pre-prompt confirmation; metered native
+# Codex stays refused with model_confirmation_late.
+make_change "$CX_P" codex-quota '- [ ] 1.1 Code.'
+CX_QST="$TMP/cx-quota-state"; mkdir -p "$CX_QST"
+out="$(BOSS_CONFIG="$CX_CONF" run_boss_state "$CX_QST" \
+  dispatch codex-quota --project "$CX_P" --runner codex 2>&1)"
+check_eq "codex quota: dispatches" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_not_contains "codex quota: no late confirmation" "model_confirmation_late" "$out"
+CX_METERED="$TMP/cx-metered.toml"
+sed 's/^billing = "quota"/billing = "metered"/' "$CX_CONF" >"$CX_METERED"
+CX_MST="$TMP/cx-metered-state"; mkdir -p "$CX_MST"
+CX_MTAB="$TMP/cx-metered-tab.log"; : >"$CX_MTAB"
+err="$(BOSS_CONFIG="$CX_METERED" HERDR_TAB_CREATE_LOG="$CX_MTAB" run_boss_fail_state "$CX_MST" \
+  dispatch codex-change --project "$CX_P" --runner codex 2>&1)"
+check_contains "codex metered: refused late" "model_confirmation_late" "$err"
+check_eq "codex metered: no tab" "" "$(cat "$CX_MTAB")"
+
+# 91.6 Read-only Codex session-record adapter: confirmed, mismatch, session
+# binding, missing/unknown record and the sqlite thread fallback.
+CX_SESS="$TMP/codex-sessions"; mkdir -p "$CX_SESS/2026/12/17"
+cat >"$CX_SESS/2026/12/17/rollout-thr-codex-1.jsonl" <<'EOF'
+{"timestamp":"2026-12-17T08:00:00Z","type":"session_meta","payload":{"id":"thr-codex-1","cwd":"/tmp","model_provider":"openai"}}
+{"timestamp":"2026-12-17T08:00:01Z","type":"turn_context","payload":{"cwd":"/tmp","model":"gpt-6.3-astra","reasoning_effort":"high"}}
+{"timestamp":"2026-12-17T08:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":10,"output_tokens":5}}}}
+EOF
+cat >"$CX_SESS/2026/12/17/rollout-thr-other.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"thr-other","model_provider":"openai"}}
+{"type":"turn_context","payload":{"model":"gpt-other","reasoning_effort":"low"}}
+EOF
+python3 - "$CX_SESS/2026/12/17/rollout-thr-codex-1.jsonl" "$CX_SESS/2026/12/17/rollout-thr-other.jsonl" <<'PY'
+import os, sys
+os.utime(sys.argv[1], (1700000000, 1700000000))
+os.utime(sys.argv[2], (1800000000, 1800000000))
+PY
+CX_MSTATE="$TMP/cx-model-state.json"
+jq -n '{model:{declared:"gpt-6.3-astra",effort_declared:"high",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra","effort":"high"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SESS" --session-id thr-codex-1)"
+check_eq "codex adapter: confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "codex adapter: source" "codex_session" "$(printf '%s' "$out" | jq -r '.source')"
+check_eq "codex adapter: model" "gpt-6.3-astra" "$(printf '%s' "$out" | jq -r '.model')"
+check_eq "codex adapter: effort" "high" "$(printf '%s' "$out" | jq -r '.effort')"
+check_eq "codex adapter: tokens" "15" "$(printf '%s' "$out" | jq -r '.tokens')"
+jq -n '{model:{declared:"gpt-6.3-astra",effort_declared:"low",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra","effort":"low"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SESS" --session-id thr-codex-1)"
+check_eq "codex adapter: effort mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.status')"
+jq -n '{model:{declared:"gpt-wrong",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-wrong"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SESS" --session-id thr-codex-1)"
+check_eq "codex adapter: model mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.status')"
+jq -n '{model:{declared:"gpt-6.3-astra",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SESS")"
+check_eq "codex adapter: newest fallback without session id" "mismatch" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "codex adapter: newest fallback named" "gpt-other" "$(printf '%s' "$out" | jq -r '.model')"
+jq -n '{model:{declared:"gpt-6.3-astra",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SESS" --session-id thr-missing)"
+check_eq "codex adapter: missing session unverifiable" "unverifiable" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+CX_EMPTY="$TMP/codex-sessions-empty"; mkdir -p "$CX_EMPTY"
+jq -n '{model:{declared:"gpt-6.3-astra",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_EMPTY")"
+check_eq "codex adapter: empty store unverifiable" "unverifiable" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+CX_UNKNOWN="$TMP/codex-sessions-unknown"; mkdir -p "$CX_UNKNOWN"
+printf '{"type":"weird","payload":{"foo":"bar"}}\n' >"$CX_UNKNOWN/r.jsonl"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_UNKNOWN")"
+check_eq "codex adapter: unknown shape unverifiable" "unverifiable" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+check_not_contains "codex adapter: unverifiable not confirmed" '"status":"confirmed"' "$out"
+CX_SQLHOME="$TMP/cx-codex-home"; mkdir -p "$CX_SQLHOME/.codex"
+python3 - "$CX_SQLHOME/.codex/state_5.sqlite" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE TABLE threads (id TEXT, model TEXT, reasoning_effort TEXT, updated_at INTEGER, created_at INTEGER, tokens_used INTEGER)")
+con.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", ("thr-sql-1", "gpt-6.3-astra", "high", 1800000000, 1800000000, 42))
+con.commit(); con.close()
+PY
+jq -n '{model:{declared:"gpt-6.3-astra",effort_declared:"high",status:"pending"}}' >"$CX_MSTATE"
+out="$(HOME="$CX_SQLHOME" python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra","effort":"high"}' \
+  --state "$CX_MSTATE" --session-id thr-sql-1)"
+check_eq "codex adapter: sqlite thread confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "codex adapter: sqlite source" "codex_thread_record" "$(printf '%s' "$out" | jq -r '.source')"
+
+# A quota Codex apply stays unverifiable without a readable record: no
+# fabricated confirmation, no interrupt and no stop.
+CX_WSTATE="$TMP/cx-waiter-state"; mkdir -p "$CX_WSTATE/applies"
+CX_WSF="$CX_WSTATE/applies/$(run_lib sha1_hex "$CX_P")-codex-quota.json"
+jq -n --arg p "$CX_P" '{change:"codex-quota",project:$p,agent:"apply-codex-quota",
+  pane_id:"p-cx",tab_id:"tab-cx",workspace_id:"ws-1",transport:"herdr",kind:"codex",
+  runner:"codex",boss:"boss-ws-1",boss_pane:"p-boss",boss_workspace:"ws-1",
+  boss_cwd:$p,boss_cross_workspace:false,boss_cross_project:false,parked:false,
+  started_at:(now|strftime("%Y-%m-%dT%H:%M:%S%z")),
+  model:{declared:"gpt-6.3-astra",effort_declared:"high",status:"pending",source:null,
+    confirmed:null,seen:[],cost_usd:null,tokens:null,billing:"quota",provider:"openai"}}' >"$CX_WSF"
+CX_WKEYS="$TMP/cx-waiter-keys.log"; : >"$CX_WKEYS"
+env PATH="$BIN:$PATH" HOME="$TMP" BOSS_CONFIG="$CX_CONF" BOSS_STATE_DIR="$CX_WSTATE" \
+  BOSS_PROFILE="${BOSS_TEST_PROFILE-}" BOSS_CODEX_SESSIONS_DIR="$CX_EMPTY" \
+  HERDR_ENV=1 HERDR_PANE_ID=p-cx HERDR_WORKSPACE_ID=ws-1 HERDR_LIVE_PANES="p-cx p-boss" \
+  HERDR_AGENTS_JSON='[{"name":"boss-ws-1","pane_id":"p-boss","workspace_id":"ws-1"}]' \
+  HERDR_SEND_KEYS_LOG="$CX_WKEYS" \
+  BOSS_WAITER_SETTLE_GRACE_MS=0 BOSS_MODEL_CONFIRM_TIMEOUT_S=1 \
+  "$BIN/deadline" 5 bash "$ROOT/runtime/bin/boss-waiter" "$CX_WSF" >/dev/null 2>&1 || true
+check_eq "codex quota waiter: unverifiable" "unverifiable" \
+  "$(jq -r '.model.status' "$CX_WSF" 2>/dev/null)"
+check_eq "codex quota waiter: no fabricated confirmation" "null" \
+  "$(jq -r '.model.confirmed // "null"' "$CX_WSF" 2>/dev/null)"
+check_eq "codex quota waiter: no interrupt" "0" "$(grep -c 'esc' "$CX_WKEYS" 2>/dev/null || true)"
+
+# 91.7 Policy is honest about the Codex bypass boundary.
+out="$(run_lib policy_check '{"name":"codex","kind":"codex","args":[],"apply":"x"}' "$TMP")"
+check_eq "codex policy: non-empty unavailable" "unavailable" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "codex policy: names bypass mode" "bypass mode" "$(printf '%s' "$out" | jq -r '.hint')"
+check_contains "codex policy: names missing deny list" "command-pattern deny list" "$(printf '%s' "$out" | jq -r '.hint')"
+out="$(run_lib policy_check '{"name":"codex","kind":"codex","args":[],"apply":"x","deny":[]}' "$TMP")"
+check_eq "codex policy: empty deny list off" "off" "$(printf '%s' "$out" | jq -r '.status')"
+
+# 91.8 Doctor checks Codex read-only: CLI on PATH, Herdr integration
+# current/unknown/stale and bypass boundary; ~/.codex/config.toml is untouched.
+CX_CODEX_BIN="$TMP/cx-codex-bin"; mkdir -p "$CX_CODEX_BIN"
+cat >"$CX_CODEX_BIN/codex" <<'EOF'
+#!/usr/bin/env bash
+echo "codex-cli 0.178.0"
+EOF
+chmod +x "$CX_CODEX_BIN/codex"
+mkdir -p "$TMP/.codex"
+printf 'sentinel = true\n' >"$TMP/.codex/config.toml"
+CX_CFG_BEFORE="$(cat "$TMP/.codex/config.toml")"
+CX_DOC_ST="$TMP/cx-doctor-state"; mkdir -p "$CX_DOC_ST"
+CX_OK_STATUS=$'opencode: current (v13)\nclaude: current (v11)\ncodex: current (v1)'
+out="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_CONF" HERDR_INTEGRATION_STATUS="$CX_OK_STATUS" \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex doctor: binary ok" "ok" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_runner:codex") | .status')"
+check_eq "codex doctor: integration ok" "ok" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .status')"
+check_eq "codex doctor: bypass boundary warn" "warn" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .status')"
+check_contains "codex doctor: bypass hint" "bypass mode" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+check_contains "codex doctor: no file changed note" "boss doctor changed no file" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+text="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_CONF" HERDR_INTEGRATION_STATUS="$CX_OK_STATUS" \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" 2>/dev/null)"
+check_contains "codex doctor text: runner check" "codex_runner:codex: ok" "$text"
+check_contains "codex doctor text: integration check" "codex_integration:codex: ok" "$text"
+check_contains "codex doctor text: bypass check" "codex_bypass:codex: warn" "$text"
+out="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_CONF" \
+  HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: current (v11)\ncodex: stale (v1)' \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex doctor: stale integration fails" "fail" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .status')"
+check_contains "codex doctor: stale integration hint" "codex integration is not current" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .hint')"
+out="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_CONF" \
+  HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: current (v11)' \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex doctor: unknown integration fails" "fail" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .status')"
+check_contains "codex doctor: unknown integration hint" "no codex integration (unknown)" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .hint')"
+CX_NOBIN="$TMP/cx-nobin"; mkdir -p "$CX_NOBIN"
+for cmd in bash sh env jq python3 git sed awk grep cut sort uniq tr wc head tail cat stat date sleep ps find dirname basename mktemp rm mkdir mv cp chmod ln touch printf test flock timeout gtimeout openssl sha1sum sha256sum readlink realpath paste uname hostname id whoami expr seq; do
+  p="$(command -v "$cmd" 2>/dev/null || true)"
+  [ -n "$p" ] && ln -sf "$p" "$CX_NOBIN/$cmd"
+done
+out="$(PATH="$CX_NOBIN" BOSS_CONFIG="$CX_CONF" HERDR_INTEGRATION_STATUS="$CX_OK_STATUS" \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex doctor: missing CLI fails" "fail" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_runner:codex") | .status')"
+check_contains "codex doctor: missing CLI hint" "codex CLI on PATH" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_runner:codex") | .hint')"
+CX_DOC_OVERRIDE="$TMP/cx-doctor-override.toml"
+sed 's/^apply = .*/args = ["--sandbox", "workspace-write"]\napply = "$openspec-apply-change {change}"/' "$CX_CONF" >"$CX_DOC_OVERRIDE"
+out="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_DOC_OVERRIDE" HERDR_INTEGRATION_STATUS="$CX_OK_STATUS" \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex doctor: explicit sandbox boundary ok" "ok" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .status')"
+check_eq "codex doctor: config.toml untouched" "$CX_CFG_BEFORE" "$(cat "$TMP/.codex/config.toml")"
+
+# 91.9 Documentation: README field table and spelling text, shared RUN block.
+readme_cx="$(cat "$ROOT/README.md")"
+cx_field_table="$(printf '%s\n' "$readme_cx" | sed -n '/^| Field | Meaning |$/,/^$/p')"
+check_contains "codex README table: model" '`model`' "$cx_field_table"
+check_contains "codex README table: effort" '`effort`' "$cx_field_table"
+check_contains "codex README table: profile" '`profile`' "$cx_field_table"
+check_contains "codex README table: codex" 'codex' "$cx_field_table"
+check_contains "codex README table: bypass default" \
+  '--dangerously-bypass-approvals-and-sandbox' "$cx_field_table"
+check_contains "codex README: explore spelling" '$openspec-explore' "$readme_cx"
+check_contains "codex README: propose spelling" '$openspec-propose' "$readme_cx"
+check_contains "codex README: quota billing" 'billing = "quota"' "$readme_cx"
+check_contains "codex README: no fabricated confirmation" \
+  'never fabricates `confirmed` without a readable session record' "$readme_cx"
+check_contains "codex README: unverifiable quota apply" 'reports its model status as `unverifiable`' "$readme_cx"
+for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
+  name="$(basename "$(dirname "$f")")"
+  doc="$(cat "$f")"
+  check_contains "codex skill ($name): explore spelling" '$openspec-explore' "$doc"
+  check_contains "codex skill ($name): propose spelling" '$openspec-propose' "$doc"
+  check_contains "codex skill ($name): apply template" '$openspec-apply-change {change}' "$doc"
+  check_contains "codex skill ($name): bypass default" \
+    '--dangerously-bypass-approvals-and-sandbox' "$doc"
+  check_contains "codex skill ($name): profile mapping" '--profile <value>' "$doc"
+  check_contains "codex skill ($name): quota billing" 'billing = "quota"' "$doc"
+  check_contains "codex skill ($name): unverifiable" 'unverifiable' "$doc"
+  check_contains "codex skill ($name): no fabricated confirmation" 'fabricated `confirmed`' "$doc"
+  check_contains "codex skill ($name): policy boundary" 'command-pattern deny list' "$doc"
+  check_contains "codex skill ($name): doctor no write" '~/.codex/config.toml' "$doc"
+done
 
 # --------------------------------------------------------------- result ---
 

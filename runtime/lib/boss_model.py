@@ -31,6 +31,7 @@ import glob
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -250,6 +251,255 @@ def read_claude_record(root: str, since: float | None, session_id: str | None = 
     return result("unverifiable", source="claude_transcript", message="no Claude transcript with a model entry")
 
 
+# --- Codex session records -------------------------------------------------
+# Codex writes thread metadata either as JSONL session rollouts under
+# ~/.codex/sessions/<date>/ or in a local state database with a threads table.
+# Both readers below are bounded, read-only and version-tolerant: an unknown
+# layout, an unreadable file or a missing field yields "unverifiable", never a
+# fabricated confirmation.
+
+CODEX_MAX_FILES = 2000
+CODEX_MAX_FILE_BYTES = 4 * 1024 * 1024
+CODEX_MAX_LINES = 20000
+CODEX_META_LINES = 40
+
+
+def codex_model_fields(container: dict) -> tuple[str | None, str | None]:
+    model = model_name(container.get("model"))
+    if not model:
+        model = model_name(container.get("model_id"))
+    effort = None
+    for key in ("effort", "reasoning_effort", "model_reasoning_effort"):
+        value = container.get(key)
+        if isinstance(value, str) and value.strip():
+            effort = value.strip()
+            break
+    return model, effort
+
+
+def codex_tokens(record: dict, payload: dict) -> int | None:
+    total = None
+    for container in (payload, record):
+        if not isinstance(container, dict):
+            continue
+        for key in ("total_token_usage", "token_usage", "usage"):
+            usage = container.get(key)
+            if isinstance(usage, dict):
+                value = usage.get("total_tokens")
+                if isinstance(value, (int, float)):
+                    total = int(value)
+                else:
+                    value = token_total(usage)
+                    if value is not None:
+                        total = value
+        info = container.get("info")
+        if isinstance(info, dict) and isinstance(info.get("total_token_usage"), dict):
+            usage = info["total_token_usage"]
+            value = usage.get("total_tokens")
+            if isinstance(value, (int, float)):
+                total = int(value)
+            else:
+                value = token_total(usage)
+                if value is not None:
+                    total = value
+    return total
+
+
+def _codex_file_records(path: str, max_lines: int, max_bytes: int):
+    read_bytes = 0
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for lineno, line in enumerate(handle):
+                if lineno >= max_lines or read_bytes >= max_bytes:
+                    break
+                read_bytes += len(line)
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
+    except OSError:
+        return
+
+
+def codex_file_ids(path: str) -> set[str]:
+    ids: set[str] = set()
+    for record in _codex_file_records(path, CODEX_META_LINES, 256 * 1024):
+        kind = str(record.get("type") or "").lower()
+        payload = record.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        for container in (record, payload):
+            for key in ("session_id", "thread_id"):
+                value = container.get(key)
+                if value:
+                    ids.add(str(value))
+        if kind in ("session_meta", "thread_meta", "session"):
+            for container in (record, payload):
+                value = container.get("id")
+                if value:
+                    ids.add(str(value))
+    return ids
+
+
+def codex_candidates(root: str, since: float | None, session_id: str | None = None) -> list[str]:
+    files: list[tuple[float, str]] = []
+    considered = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if not name.endswith(".jsonl"):
+                continue
+            considered += 1
+            if considered > CODEX_MAX_FILES:
+                break
+            path = os.path.join(dirpath, name)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if session_id is None and since is not None and mtime + 1 < since:
+                continue
+            files.append((mtime, path))
+        if considered > CODEX_MAX_FILES:
+            break
+    files.sort(reverse=True)
+    candidates = [path for _, path in files]
+    if not session_id:
+        return candidates
+    matched = []
+    for path in candidates:
+        if session_id in os.path.basename(path) or session_id in codex_file_ids(path):
+            matched.append(path)
+    return matched
+
+
+def read_codex_jsonl_record(root: str, since: float | None, session_id: str | None = None) -> dict:
+    if not root or not os.path.isdir(root):
+        return result("unverifiable", source="codex_session",
+                      message=f"no Codex session directory at {root or '~/.codex/sessions'}")
+    candidates = codex_candidates(root, since, session_id)
+    if session_id and not candidates:
+        return result(
+            "unverifiable",
+            source="codex_session",
+            message=f"no Codex session record for session {session_id}",
+        )
+    for path in candidates:
+        counts: dict[str, int] = {}
+        order: list[str] = []
+        effort: str | None = None
+        tokens: int | None = None
+        for record in _codex_file_records(path, CODEX_MAX_LINES, CODEX_MAX_FILE_BYTES):
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            model = None
+            record_effort = None
+            for container in (payload, record):
+                found_model, found_effort = codex_model_fields(container)
+                if found_model and not model:
+                    model = found_model
+                if found_effort and not record_effort:
+                    record_effort = found_effort
+            if model:
+                counts[model] = counts.get(model, 0) + 1
+                if model not in order:
+                    order.append(model)
+            if record_effort:
+                effort = record_effort
+            found_tokens = codex_tokens(record, payload)
+            if found_tokens is not None:
+                tokens = found_tokens
+        if not counts:
+            continue
+        main = max(order, key=lambda name: counts.get(name, 0))
+        return result(
+            "confirmed",
+            source="codex_session",
+            model=main,
+            effort=effort,
+            seen=order,
+            tokens=tokens,
+            message=f"read {sum(counts.values())} model entries from {path}",
+        )
+    return result("unverifiable", source="codex_session", message="no Codex session record with a model entry")
+
+
+def _codex_epoch(value) -> float | None:
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number > 1e12:
+        number /= 1000.0
+    return number
+
+
+def read_codex_sqlite_record(base_dir: str, since: float | None, session_id: str | None = None) -> dict:
+    if not base_dir or not os.path.isdir(base_dir):
+        return result("unverifiable", source="codex_thread_record", message="no Codex state directory")
+    paths = [p for p in glob.glob(os.path.join(base_dir, "state*.sqlite")) if os.path.isfile(p)]
+    paths.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    for path in paths:
+        con = None
+        try:
+            con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=0.5)
+            columns = {row[1] for row in con.execute("PRAGMA table_info(threads)")}
+            if not {"id", "model"} <= columns:
+                continue
+            wanted = [c for c in ("id", "model", "reasoning_effort", "updated_at", "created_at", "tokens_used")
+                      if c in columns]
+            order_col = "updated_at" if "updated_at" in columns else (
+                "created_at" if "created_at" in columns else "rowid"
+            )
+            statement = f"SELECT {', '.join(wanted)} FROM threads"
+            params: tuple = ()
+            if session_id:
+                statement += " WHERE id = ?"
+                params = (session_id,)
+            statement += f" ORDER BY {order_col} DESC LIMIT 20"
+            rows = con.execute(statement, params).fetchall()
+            for row in rows:
+                info = dict(zip(wanted, row))
+                if not session_id and since is not None:
+                    stamp = info.get("updated_at")
+                    epoch = _codex_epoch(stamp)
+                    if epoch is None:
+                        epoch = _codex_epoch(info.get("created_at"))
+                    if epoch is not None and epoch + 1 < since:
+                        continue
+                model = model_name(info.get("model"))
+                if not model:
+                    continue
+                effort = info.get("reasoning_effort")
+                tokens = info.get("tokens_used")
+                return result(
+                    "confirmed",
+                    source="codex_thread_record",
+                    model=model,
+                    effort=str(effort) if effort else None,
+                    seen=[model],
+                    tokens=int(tokens) if isinstance(tokens, (int, float)) else None,
+                    message=f"read Codex thread record from {path}",
+                )
+        except (sqlite3.Error, OSError):
+            continue
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except sqlite3.Error:
+                    pass
+    return result("unverifiable", source="codex_thread_record", message="no readable Codex thread record with a model")
+
+
 def opencode_session(session_id: str, timeout: float = 20.0) -> dict | None:
     try:
         proc = subprocess.run(
@@ -395,6 +645,35 @@ def cmd_native_confirm(args) -> int:
                 session_id = agent_session.get("value") or agent_session.get("id") or ""
         out = read_claude_record(root, since, str(session_id) if session_id else None)
         out = confirm(declared, effort_declared, out, expect)
+    elif kind == "codex":
+        session_id = (
+            args.session_id
+            or state.get("codex_session_id")
+            or state.get("native_session_id")
+            or state.get("session_id")
+            or ""
+        )
+        if not session_id:
+            agent_session = state.get("agent_session")
+            if isinstance(agent_session, dict):
+                session_id = agent_session.get("value") or agent_session.get("id") or ""
+        if not session_id:
+            for entry in state.get("ownership", {}).get("sessions", []) if isinstance(state.get("ownership"), dict) else []:
+                if isinstance(entry, dict) and entry.get("role") == "apply" and entry.get("id"):
+                    session_id = entry["id"]
+        override = args.codex_dir or os.environ.get("BOSS_CODEX_SESSIONS_DIR") or ""
+        codex_home = os.path.join(os.path.expanduser("~"), ".codex")
+        if override:
+            out = read_codex_jsonl_record(override, since, str(session_id) if session_id else None)
+        else:
+            out = read_codex_jsonl_record(os.path.join(codex_home, "sessions"), since,
+                                          str(session_id) if session_id else None)
+            if out.get("status") != "confirmed":
+                db_out = read_codex_sqlite_record(codex_home, since,
+                                                  str(session_id) if session_id else None)
+                if db_out.get("status") == "confirmed":
+                    out = db_out
+        out = confirm(declared, effort_declared, out, expect)
     elif kind == "opencode":
         session_id = (
             args.session_id
@@ -425,6 +704,7 @@ def main(argv: list[str]) -> int:
     native.add_argument("--since", default="")
     native.add_argument("--session-id", default="")
     native.add_argument("--claude-dir", default="")
+    native.add_argument("--codex-dir", default="")
     native.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "native-confirm":

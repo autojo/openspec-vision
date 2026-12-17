@@ -132,7 +132,7 @@ BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 # Version of the runtime. 'boss --version' prints it together with the commit
 # of the checkout it runs from (when there is one), so an installed copy can be
 # traced back to the source it was vendored from.
-BOSS_VERSION="1.12.0"
+BOSS_VERSION="1.13.0"
 
 # Locking: a lock is a directory created with mkdir, which is atomic on every
 # POSIX filesystem (NFS included) and needs no flock. A lock is broken when its
@@ -1728,17 +1728,55 @@ opencode_major_version() {
   printf '%s\n' "$major"
 }
 
+# codex_args_have_bypass_control <runner-json> -- 0 when explicit args already
+# carry a sandbox, approval or bypass flag. Such an explicit operator choice
+# wins over the default bypass flag and must not be duplicated.
+codex_args_have_bypass_control() {
+  printf '%s' "$1" | jq -e '
+    def has_flag($f): (.args // []) | map(tostring)
+      | any(.[]; . == $f or startswith($f + "="));
+    has_flag("--dangerously-bypass-approvals-and-sandbox")
+    or has_flag("--sandbox") or has_flag("-s")
+    or has_flag("--ask-for-approval") or has_flag("-a")
+    or has_flag("--approve-for-me")' >/dev/null 2>&1
+}
+
+# codex_start_args <runner-json> -- the one start-argument builder for native
+# Codex runners, shared by apply/session (runner_args_of) and role tabs
+# (engine_start_args). Explicit args are passed through first, then the mapped
+# model/effort/profile fields, then the default bypass flag unless an explicit
+# sandbox, approval or bypass flag already controls it.
+codex_start_args() {
+  local runner="$1" args model effort profile
+  args="$(printf '%s' "$runner" | jq -r '(.args // [])[]? | tostring')"
+  [ -n "$args" ] && printf '%s\n' "$args"
+  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
+  effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
+  profile="$(printf '%s' "$runner" | jq -r '.profile // empty')"
+  [ -n "$model" ] && printf '%s\n' "--model" "$model"
+  [ -n "$effort" ] && printf '%s\n' "--config" "model_reasoning_effort=$effort"
+  [ -n "$profile" ] && printf '%s\n' "--profile" "$profile"
+  if ! codex_args_have_bypass_control "$runner"; then
+    printf '%s\n' "--dangerously-bypass-approvals-and-sandbox"
+  fi
+  return 0
+}
+
 # runner_args_of <runner-json> -- the runner's resolved start arguments, one per
 # line. Explicit non-empty args are passed through unchanged. An opencode
 # runner with absent or empty args gets '--auto' on OpenCode V2; V1 and an
 # unknown version get no extra argument and keep their legacy behavior.
 runner_args_of() {
   local runner="$1" with_policy="${2:-1}" args kind version model effort
+  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  if [ "$kind" = "codex" ]; then
+    codex_start_args "$runner"
+    return 0
+  fi
   args="$(printf '%s' "$runner" | jq -r '.args[]? // empty')"
   if [ -n "$args" ]; then
     printf '%s\n' "$args"
   else
-    kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
     if [ "$kind" = "opencode" ]; then
       version="$(opencode_major_version)"
       [ "$version" = "2" ] && printf '%s\n' '--auto'
@@ -1748,7 +1786,6 @@ runner_args_of() {
   # declared fields (a second --model in args is refused by resolve_runner).
   # An explicit agent profile (runner.agent or a named agent override) is
   # passed to both native engines.
-  kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   local agent
   agent="$(printf '%s' "$runner" | jq -r '.agent // empty')"
   if [ "$kind" = "claude" ]; then
@@ -1823,8 +1860,18 @@ engine_command() {
   case "$kind" in
     opencode) printf '/opsx-%s\n' "$name" ;;
     claude|gemini) printf '/opsx:%s\n' "$name" ;;
+    codex)
+      case "$name" in
+        explore) printf '$openspec-explore\n' ;;
+        propose) printf '$openspec-propose\n' ;;
+        *)
+          die_json "unknown_engine_command" "engine 'codex' has no OpenSpec command spelling for '$name'; use explore or propose" \
+            "$(jq -nc --arg k "$kind" --arg n "$name" '{engine: $k, command: $n}')"
+          ;;
+      esac
+      ;;
     *)
-      die_json "unknown_engine" "runner engine '${kind:-none}' has no OpenSpec command spelling; use opencode or claude" \
+      die_json "unknown_engine" "runner engine '${kind:-none}' has no OpenSpec command spelling; use opencode, claude or codex" \
         "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
       ;;
   esac
@@ -2098,8 +2145,11 @@ engine_start_args() {
       settings="$(printf '%s' "$runner" | jq -r '.settings // empty')"
       [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
       ;;
+    codex)
+      codex_start_args "$runner"
+      ;;
     *)
-      die_json "unknown_engine" "runner engine '${kind:-none}' has no tab adapter; use opencode or claude" \
+      die_json "unknown_engine" "runner engine '${kind:-none}' has no tab adapter; use opencode, claude or codex" \
         "$(jq -nc --arg k "$kind" '{engine: (if $k == "" then null else $k end)}')"
       ;;
   esac
@@ -2113,28 +2163,50 @@ engine_start_args() {
 # A custom prompt that starts with the other engine's explore command or with
 # propose is rejected instead of being sent with the wrong command.
 plan_prompt_for() {
-  local kind="$1" scope="$2" prompt="${3:-}" explore propose other body="" token
+  local kind="$1" scope="$2" prompt="${3:-}" explore propose other="" body="" token
   explore="$(engine_command "$kind" explore)" || return 1
   propose="$(engine_command "$kind" propose)" || return 1
+  # Explicit per-engine accepted/rejected spellings. A token is only stripped
+  # when it is this engine's explore command; a foreign workflow command is
+  # refused instead of being sent.
   case "$kind" in
     opencode) other="/opsx:explore" ;;
-    *) other="/opsx-explore" ;;
+    claude|gemini) other="/opsx-explore" ;;
+    codex) other="" ;;
   esac
 
   if [ -n "$prompt" ]; then
     # Trim first so a leading space cannot hide a workflow token.
     body="$(printf '%s' "$prompt" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     token="${body%%[[:space:]]*}"
-    case "$token" in
-      "$explore")
-        body="${body#"$explore"}"
-        body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    case "$kind" in
+      codex)
+        case "$token" in
+          "$explore")
+            body="${body#"$explore"}"
+            body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            ;;
+          /opsx-explore|/opsx:explore|/opsx-propose|/opsx:propose)
+            die_json "plan_prompt_engine" "the plan prompt begins with $token but this runner uses $explore; start with $explore"
+            ;;
+          '$openspec-propose')
+            die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
+            ;;
+        esac
         ;;
-      "$other")
-        die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore"
-        ;;
-      /opsx-propose|/opsx:propose)
-        die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
+      *)
+        case "$token" in
+          "$explore")
+            body="${body#"$explore"}"
+            body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            ;;
+          "$other")
+            die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore"
+            ;;
+          /opsx-propose|/opsx:propose)
+            die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
+            ;;
+        esac
         ;;
     esac
     # A workflow command embedded in operator context would run before the gate.
@@ -2143,6 +2215,13 @@ plan_prompt_for() {
         die_json "plan_prompt_propose" "the plan prompt carries propose in the operator context; keep workflow commands out of the question"
         ;;
     esac
+    if [ "$kind" = "codex" ]; then
+      case "$body" in
+        *'$openspec-propose'*)
+          die_json "plan_prompt_propose" "the plan prompt carries propose in the operator context; keep workflow commands out of the question"
+          ;;
+      esac
+    fi
   fi
 
   printf '%s %s\n' "$explore" "$scope"
@@ -2394,6 +2473,15 @@ policy_check() {
       '{status: "enforced", kind: $k, mode: $m.permission_mode, denies: $d,
         missing: [], source: "agent args (--disallowedTools)",
         hint: "dispatch passes --disallowedTools for every deny pattern"}'
+    return 0
+  fi
+
+  if [ "$kind" = "codex" ]; then
+    jq -nc --arg k "$kind" --argjson m "$mode_json" \
+      --argjson d "$(printf '%s' "$denies" | jq -Rsc 'split("\n") | map(select(length > 0))')" \
+      '{status: "unavailable", kind: $k, mode: $m.permission_mode, denies: $d,
+        missing: [], source: null,
+        hint: "the Codex runner starts in bypass mode (--dangerously-bypass-approvals-and-sandbox) unless explicit args override it, and has no command-pattern deny list or --disallowedTools equivalent; only the charter bounds the apply"}'
     return 0
   fi
 
@@ -3640,6 +3728,7 @@ model_runner_pinned() {
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   [ "$start" = "acp" ] && return 0
   [ "$kind" = "claude" ] && return 0
+  [ "$kind" = "codex" ] && return 0
   return 1
 }
 
@@ -3649,7 +3738,9 @@ model_pinned_runners() {
   printf '%s' "$1" | jq -r '
     (.runners // {}) | to_entries[]
     | select((.value.model // "") != "")
-    | select(((.value.start // "herdr") == "acp") or ((.value.kind // "") == "claude"))
+    | select(((.value.start // "herdr") == "acp")
+        or ((.value.kind // "") == "claude")
+        or ((.value.kind // "") == "codex"))
     | .key' 2>/dev/null || true
 }
 
