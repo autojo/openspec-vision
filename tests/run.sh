@@ -12210,6 +12210,16 @@ cx_bad_runner profile-short 'kind = "codex"
 model = "gpt-6.3-astra"
 profile = "work"
 args = ["-p", "other"]'
+cx_bad_runner model-attached 'kind = "codex"
+model = "gpt-6.3-astra"
+args = ["-mgpt-6.3-astra"]'
+cx_bad_runner effort-attached-config 'kind = "codex"
+effort = "high"
+args = ["-cmodel_reasoning_effort=low"]'
+cx_bad_runner profile-attached 'kind = "codex"
+model = "gpt-6.3-astra"
+profile = "work"
+args = ["-pwork"]'
 
 # 91.2 One shared builder: mapped model/effort/profile, explicit precedence and
 # no duplicated bypass flag.
@@ -12230,6 +12240,16 @@ check_not_contains "codex builder: no default bypass with sandbox" \
   "--dangerously-bypass-approvals-and-sandbox" "$out"
 out="$(run_lib runner_args_of '{"kind":"codex","args":["-s","read-only"]}')"
 check_not_contains "codex builder: no default bypass with short sandbox" \
+  "--dangerously-bypass-approvals-and-sandbox" "$out"
+check_eq "codex builder: attached short sandbox kept" "-sread-only" \
+  "$(run_lib runner_args_of '{"kind":"codex","args":["-sread-only"]}')"
+check_eq "codex builder: attached short approval kept" "-anever" \
+  "$(run_lib runner_args_of '{"kind":"codex","args":["-anever"]}')"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["-sread-only"]}')"
+check_not_contains "codex builder: no default bypass with attached short sandbox" \
+  "--dangerously-bypass-approvals-and-sandbox" "$out"
+out="$(run_lib runner_args_of '{"kind":"codex","args":["-anever"]}')"
+check_not_contains "codex builder: no default bypass with attached short approval" \
   "--dangerously-bypass-approvals-and-sandbox" "$out"
 out="$(run_lib runner_args_of '{"kind":"codex","args":["--ask-for-approval","never"]}')"
 check_not_contains "codex builder: no default bypass with approval" \
@@ -12361,6 +12381,26 @@ out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
   --state "$CX_MSTATE" --codex-dir "$CX_SESS" --session-id thr-missing)"
 check_eq "codex adapter: missing session unverifiable" "unverifiable" \
   "$(printf '%s' "$out" | jq -r '.status')"
+CX_SUBSTR="$TMP/codex-sessions-substr"; mkdir -p "$CX_SUBSTR"
+cat >"$CX_SUBSTR/rollout-prefix-thr-codex-1-extra.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"thr-other-id"}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra","reasoning_effort":"high"}}
+EOF
+jq -n '{model:{declared:"gpt-6.3-astra",status:"pending"}}' >"$CX_MSTATE"
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SUBSTR" --session-id thr-codex-1)"
+check_eq "codex adapter: basename substring not bound" "unverifiable" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+cat >"$CX_SUBSTR/rollout-meta.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"thr-meta-1"}}
+{"type":"turn_context","payload":{"model":"gpt-6.3-astra"}}
+EOF
+out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --codex-dir "$CX_SUBSTR" --session-id thr-meta-1)"
+check_eq "codex adapter: verified metadata id binds" "confirmed" \
+  "$(printf '%s' "$out" | jq -r '.status')"
 CX_EMPTY="$TMP/codex-sessions-empty"; mkdir -p "$CX_EMPTY"
 jq -n '{model:{declared:"gpt-6.3-astra",status:"pending"}}' >"$CX_MSTATE"
 out="$(python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
@@ -12390,6 +12430,21 @@ out="$(HOME="$CX_SQLHOME" python3 "$ROOT/runtime/lib/boss_model.py" native-confi
   --state "$CX_MSTATE" --session-id thr-sql-1)"
 check_eq "codex adapter: sqlite thread confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "codex adapter: sqlite source" "codex_thread_record" "$(printf '%s' "$out" | jq -r '.source')"
+CX_SQLMISS="$TMP/cx-codex-missing-ts"; mkdir -p "$CX_SQLMISS/.codex"
+python3 - "$CX_SQLMISS/.codex/state_5.sqlite" <<'PY'
+import sqlite3, sys
+con = sqlite3.connect(sys.argv[1])
+con.execute("CREATE TABLE threads (id TEXT, model TEXT, reasoning_effort TEXT, updated_at, created_at, tokens_used INTEGER)")
+con.execute("INSERT INTO threads VALUES (?,?,?,?,?,?)", ("thr-old-1", "gpt-6.3-astra", "high", None, "not-a-time", 7))
+con.commit(); con.close()
+PY
+jq -n '{model:{declared:"gpt-6.3-astra",status:"pending"}}' >"$CX_MSTATE"
+out="$(HOME="$CX_SQLMISS" python3 "$ROOT/runtime/lib/boss_model.py" native-confirm \
+  --runner-json '{"kind":"codex","model":"gpt-6.3-astra"}' \
+  --state "$CX_MSTATE" --since "2026-12-17T00:00:00")"
+check_eq "codex adapter: missing sqlite timestamp unverifiable" "unverifiable" \
+  "$(printf '%s' "$out" | jq -r '.status')"
+check_not_contains "codex adapter: missing timestamp not confirmed" '"status":"confirmed"' "$out"
 
 # A quota Codex apply stays unverifiable without a readable record: no
 # fabricated confirmation, no interrupt and no stop.
@@ -12485,6 +12540,17 @@ out="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_DOC_OVERRIDE" HERDR_INTEGRATI
   run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
 check_eq "codex doctor: explicit sandbox boundary ok" "ok" \
   "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .status')"
+check_contains "codex doctor: explicit sandbox wording" "explicit sandbox/approval flags" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+CX_DOC_BYPASS="$TMP/cx-doctor-explicit-bypass.toml"
+sed 's/^apply = .*/args = ["--dangerously-bypass-approvals-and-sandbox"]\napply = "$openspec-apply-change {change}"/' "$CX_CONF" >"$CX_DOC_BYPASS"
+out="$(PATH="$CX_CODEX_BIN:$PATH" BOSS_CONFIG="$CX_DOC_BYPASS" HERDR_INTEGRATION_STATUS="$CX_OK_STATUS" \
+  run_boss_state "$CX_DOC_ST" doctor --project "$CX_P" --json 2>/dev/null)"
+check_eq "codex doctor: explicit bypass ok" "ok" \
+  "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .status')"
+cx_bypass_hint="$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+check_contains "codex doctor: explicit bypass wording" "sets the explicit Codex bypass flag" "$cx_bypass_hint"
+check_not_contains "codex doctor: explicit bypass not called override" "overrides Codex bypass mode" "$cx_bypass_hint"
 check_eq "codex doctor: config.toml untouched" "$CX_CFG_BEFORE" "$(cat "$TMP/.codex/config.toml")"
 
 # 91.9 Documentation: README field table and spelling text, shared RUN block.
@@ -12502,6 +12568,11 @@ check_contains "codex README: quota billing" 'billing = "quota"' "$readme_cx"
 check_contains "codex README: no fabricated confirmation" \
   'never fabricates `confirmed` without a readable session record' "$readme_cx"
 check_contains "codex README: unverifiable quota apply" 'reports its model status as `unverifiable`' "$readme_cx"
+check_contains "codex README layout: JSONL adapter" "Codex JSONL rollout" "$readme_cx"
+check_contains "codex README layout: thread-state adapter" "thread-state database" "$readme_cx"
+boss_model_src="$(cat "$ROOT/runtime/lib/boss_model.py")"
+check_contains "codex model header: --codex-dir" "[--codex-dir <dir>]" "$boss_model_src"
+check_contains "codex model header: env override" "BOSS_CODEX_SESSIONS_DIR" "$boss_model_src"
 for f in "$ROOT/vision/SKILL.md" "$ROOT/boss/SKILL.md"; do
   name="$(basename "$(dirname "$f")")"
   doc="$(cat "$f")"

@@ -95,24 +95,24 @@
 Review: `reviews/d3613ac74f95ec1a6675208118c1d9f33c691d19-independent-review-deepseek-tab.md`
 (verdict `findings`: one P2, four P3).
 
-- [ ] 6.1 (P2) Recognise attached short Codex sandbox/approval values
+- [x] 6.1 (P2) Recognise attached short Codex sandbox/approval values
       (`-s<mode>`, `-a<policy>`) in `codex_args_have_bypass_control` so explicit
       operator flags win and the default bypass flag is not appended; add
       builder tests for attached short forms.
-- [ ] 6.2 (P3) Extend duplicate model/effort/profile validation in
+- [x] 6.2 (P3) Extend duplicate model/effort/profile validation in
       `resolve_runner` to Codex attached short values (`-m<model>`,
       `-c<key=value>`, `-p<profile>`) and add config fixtures for each.
-- [ ] 6.3 (P3) Harden the Codex record adapter: with no session id, treat a
+- [x] 6.3 (P3) Harden the Codex record adapter: with no session id, treat a
       missing/unparseable SQLite timestamp as not matching `since`; bind a
       session id to an exact rollout id/suffix or verified `codex_file_ids`
       rather than a basename substring; add regression tests for both.
-- [ ] 6.4 (P3) Fix the doctor Codex bypass-boundary wording so an explicit
+- [x] 6.4 (P3) Fix the doctor Codex bypass-boundary wording so an explicit
       `--dangerously-bypass-approvals-and-sandbox` is not reported as
       overriding bypass mode; add a test for the explicit-bypass wording.
-- [ ] 6.5 (P3) Document the Codex JSONL/thread-state adapters in the README
+- [x] 6.5 (P3) Document the Codex JSONL/thread-state adapters in the README
       repository layout and `--codex-dir`/`BOSS_CODEX_SESSIONS_DIR` in the
       `boss_model.py` usage header.
-- [ ] 6.6 Run syntax checks, `shellcheck -S warning`, `git diff --check`,
+- [x] 6.6 Run syntax checks, `shellcheck -S warning`, `git diff --check`,
       `openspec validate --all --strict`, manifest regeneration/verification
       and the full suite through `boss test codex-native-runner --project
       /home/ps/work/vision-skill`; commit all fixes.

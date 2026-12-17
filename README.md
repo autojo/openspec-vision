@@ -1811,7 +1811,7 @@ pass on such a station).
 | `runtime/bin/boss-waiter` | detached watcher for one apply |
 | `runtime/bin/boss-acp` | wrapper that starts the ACP supervisor |
 | `runtime/lib/boss_acp.py` | ACP session, permission, transcript and control supervisor |
-| `runtime/lib/boss_model.py` | read-only native session-record adapters (Claude transcript, OpenCode session API) |
+| `runtime/lib/boss_model.py` | read-only native session-record adapters (Claude transcript, OpenCode session API, Codex JSONL rollout and thread-state database) |
 | `scripts/gen-commands.sh` | generates the 34 command wrappers from `commands/commands.tsv` |
 | `scripts/runtime-manifest.sh` | records/verifies the vendored runtime hashes |
 | `scripts/check-generated.sh` | fails when the OpenSpec instruction files are stale |

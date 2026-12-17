@@ -9,7 +9,13 @@ found, without ever starting or prompting an agent itself.
 
 Usage:
   boss_model.py native-confirm --runner <json> --state <state-file|-> \
-      [--since <iso>] [--session-id <id>] [--claude-dir <dir>] [--json]
+      [--since <iso>] [--session-id <id>] [--claude-dir <dir>] \
+      [--codex-dir <dir>] [--json]
+
+The Codex adapter reads read-only JSONL session rollouts from --codex-dir
+(overridable with BOSS_CODEX_SESSIONS_DIR, default ~/.codex/sessions) and
+otherwise the read-only ~/.codex/state*.sqlite threads table. It never writes
+either store.
 
 Output is one compact JSON object on stdout:
   {status, source, model, effort, seen, cost_usd, tokens, message}
@@ -346,6 +352,11 @@ def codex_file_ids(path: str) -> set[str]:
     return ids
 
 
+def codex_path_matches_session(path: str, session_id: str) -> bool:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    return stem == session_id or stem.endswith("-" + session_id)
+
+
 def codex_candidates(root: str, since: float | None, session_id: str | None = None) -> list[str]:
     files: list[tuple[float, str]] = []
     considered = 0
@@ -373,7 +384,7 @@ def codex_candidates(root: str, since: float | None, session_id: str | None = No
         return candidates
     matched = []
     for path in candidates:
-        if session_id in os.path.basename(path) or session_id in codex_file_ids(path):
+        if codex_path_matches_session(path, session_id) or session_id in codex_file_ids(path):
             matched.append(path)
     return matched
 
@@ -469,11 +480,12 @@ def read_codex_sqlite_record(base_dir: str, since: float | None, session_id: str
             for row in rows:
                 info = dict(zip(wanted, row))
                 if not session_id and since is not None:
-                    stamp = info.get("updated_at")
-                    epoch = _codex_epoch(stamp)
+                    epoch = _codex_epoch(info.get("updated_at"))
                     if epoch is None:
                         epoch = _codex_epoch(info.get("created_at"))
-                    if epoch is not None and epoch + 1 < since:
+                    # A missing or unparseable timestamp cannot prove the
+                    # thread is recent enough for the dispatch bound.
+                    if epoch is None or epoch + 1 < since:
                         continue
                 model = model_name(info.get("model"))
                 if not model:

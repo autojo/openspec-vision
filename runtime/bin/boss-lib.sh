@@ -1735,9 +1735,12 @@ codex_args_have_bypass_control() {
   printf '%s' "$1" | jq -e '
     def has_flag($f): (.args // []) | map(tostring)
       | any(.[]; . == $f or startswith($f + "="));
+    def has_short($f): (.args // []) | map(tostring)
+      | any(.[]; . == $f or startswith($f + "=")
+          or (startswith($f) and length > 2 and (startswith("--") | not)));
     has_flag("--dangerously-bypass-approvals-and-sandbox")
-    or has_flag("--sandbox") or has_flag("-s")
-    or has_flag("--ask-for-approval") or has_flag("-a")
+    or has_flag("--sandbox") or has_short("-s")
+    or has_flag("--ask-for-approval") or has_short("-a")
     or has_flag("--approve-for-me")' >/dev/null 2>&1
 }
 

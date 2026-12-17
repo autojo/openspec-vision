@@ -251,7 +251,10 @@ resolve_runner() {
   if [ -n "$model" ] && printf '%s' "$runner" | jq -e '
       def has_flag($f): (.args // []) | map(tostring)
         | any(.[]; . == $f or startswith($f + "="));
-      has_flag("--model") or has_flag("-m")' >/dev/null 2>&1; then
+      def has_short($f): (.args // []) | map(tostring)
+        | any(.[]; . == $f or startswith($f + "=")
+            or (startswith($f) and length > 2 and (startswith("--") | not)));
+      has_flag("--model") or has_short("-m")' >/dev/null 2>&1; then
     die_json "invalid_runner_model" "runner '$name' declares model = \"$model\" and also passes a model flag in args"
   fi
   if [ -n "$effort" ] && printf '%s' "$runner" | jq -e '
@@ -263,6 +266,9 @@ resolve_runner() {
              | (($t == "-c" or $t == "--config")
                 and (($a[. + 1] // "") | tostring | contains($k)))
                or (($t | startswith("-c=") or startswith("--config="))
+                   and ($t | contains($k)))
+               or (($t | startswith("-c")) and ($t | length > 2)
+                   and (($t | startswith("--")) | not)
                    and ($t | contains($k)))));
       has_flag("--effort") or config_has("model_reasoning_effort")' >/dev/null 2>&1; then
     die_json "invalid_runner_model" "runner '$name' declares effort = \"$effort\" and also passes --effort or model_reasoning_effort in args"
@@ -270,7 +276,10 @@ resolve_runner() {
   if [ -n "$profile" ] && printf '%s' "$runner" | jq -e '
       def has_flag($f): (.args // []) | map(tostring)
         | any(.[]; . == $f or startswith($f + "="));
-      has_flag("--profile") or has_flag("-p")' >/dev/null 2>&1; then
+      def has_short($f): (.args // []) | map(tostring)
+        | any(.[]; . == $f or startswith($f + "=")
+            or (startswith($f) and length > 2 and (startswith("--") | not)));
+      has_flag("--profile") or has_short("-p")' >/dev/null 2>&1; then
     die_json "invalid_runner_model" "runner '$name' declares profile = \"$profile\" and also passes a profile flag in args"
   fi
   if [ -n "$profile" ] && ! printf '%s' "$profile" | grep -q '[^[:space:]]'; then

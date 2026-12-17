@@ -680,8 +680,13 @@ doctor_check_codex_runners() {
       fi
     fi
 
-    if codex_args_have_bypass_control "$runner_json"; then
-      doctor_add "codex_bypass:$name" ok "runner '$name' overrides Codex bypass mode with explicit sandbox/approval flags; Codex has no command-pattern deny list (boss doctor changed no file)"
+    if printf '%s' "$runner_json" | jq -e '
+        (.args // []) | map(tostring)
+        | any(.[]; . == "--dangerously-bypass-approvals-and-sandbox"
+            or startswith("--dangerously-bypass-approvals-and-sandbox="))' >/dev/null 2>&1; then
+      doctor_add "codex_bypass:$name" ok "runner '$name' sets the explicit Codex bypass flag (--dangerously-bypass-approvals-and-sandbox); Codex has no command-pattern deny list (boss doctor changed no file)"
+    elif codex_args_have_bypass_control "$runner_json"; then
+      doctor_add "codex_bypass:$name" ok "runner '$name' sets explicit sandbox/approval flags so the default Codex bypass flag is not added; Codex has no command-pattern deny list (boss doctor changed no file)"
     else
       doctor_add "codex_bypass:$name" warn "runner '$name' starts Codex in bypass mode (--dangerously-bypass-approvals-and-sandbox) and has no command-pattern deny list; only the charter bounds the apply (boss doctor changed no file)"
     fi
