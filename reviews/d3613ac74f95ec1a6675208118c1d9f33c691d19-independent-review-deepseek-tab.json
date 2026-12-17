@@ -1,0 +1,41 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1734,
+      "title": "Attached short sandbox/approval flags are missed, so the default bypass is appended after an explicit operator choice",
+      "description": "`codex_args_have_bypass_control` recognizes only exact tokens and `--flag=value`/`-f=value` forms (`. == $f or startswith($f + \"=\")`, lines 1736-1741). Codex CLI 0.178 (clap) accepts attached short values: `codex -sread-only --version` and `codex -anever --version` exit 0, while `codex -sBOGUS --version` and `codex -aBOGUS --version` error on the `--sandbox`/`--ask-for-approval` values, proving the attached forms are parsed as `-s`/`-a`. A probe of `codex_args_have_bypass_control '{\"kind\":\"codex\",\"args\":[\"-sread-only\"]}'` (and the `-anever` equivalent) returned 1, so `codex_start_args` (lines 1759-1761) prints `--dangerously-bypass-approvals-and-sandbox` after the explicit sandbox/approval argument. This contradicts the spec requirement that an explicit sandbox/approval flag in `args` takes precedence and the explicit-precedence scenario: Codex either rejects the conflicting flags or the later bypass flag wins. Recognize attached short values (`-s<value>`, `-a<value>`, and the other short flags consistently) or normalize args before checking, and add attached-form tests beside the builder tests at tests/run.sh:12216."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss",
+      "line": 251,
+      "title": "Duplicate-flag validation misses attached short option values accepted by Codex",
+      "description": "`resolve_runner`'s model/effort/profile duplicate checks only match exact tokens and `=` forms (`has_flag` at 252-253, 258-259 and 271-272; `config_has` at 260-266 only tests `-c=`/`--config=`). Codex CLI 0.178 accepts attached short values: `codex -mx --version`, `codex -cmodel_reasoning_effort=high --version` and `codex -pwork --version` all exit 0. Direct jq probes of the three duplicate expressions returned false for `[\"-mgpt-6.3-astra\"]`, `[\"-cmodel_reasoning_effort=low\"]` and `[\"-pwork\"]` respectively, so a runner declaring `model`/`effort`/`profile` together with those `args` is accepted instead of failing with `invalid_runner_model`. The Codex spec says it SHALL refuse duplicate model, effort or profile flags in explicit `args`. Extend detection to attached short values and add fixtures beside the existing ones at tests/run.sh:12190-12214."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_model.py",
+      "line": 471,
+      "title": "SQLite fallback treats unknown timestamps as fresh, and session binding matches filename substrings",
+      "description": "With no session id and a `since` bound, `read_codex_sqlite_record` skips a row only when a parsed timestamp exists and is older (`if epoch is not None and epoch + 1 < since`, lines 471-477). For a schema with `id`/`model` but missing or non-numeric `updated_at`/`created_at` (the version-tolerant column probe allows this and falls back to `rowid`), an older unrelated thread is accepted and reported `confirmed`, although the design says a different shape yields `unverifiable` and never fabricates confirmation. Treat a missing/unparseable timestamp as not matching `since` when no session id is bound. Relatedly, `codex_candidates` (line 376) matches the session id by substring of the rollout basename (`session_id in os.path.basename(path)`) rather than an exact id match or verified `codex_file_ids`; Claude's matcher uses exact stem equality. Require the exact id/suffix to avoid binding to a different rollout whose name merely contains the id."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-doctor.sh",
+      "line": 684,
+      "title": "Doctor reports an explicit bypass flag as overriding bypass mode",
+      "description": "`doctor_check_codex_runners` uses the same `codex_args_have_bypass_control` predicate for explicit sandbox, approval and bypass flags, and always emits the ok hint \"runner 'x' overrides Codex bypass mode with explicit sandbox/approval flags\". When `args` contains `--dangerously-bypass-approvals-and-sandbox`, bypass is explicitly enabled, not overridden or disabled; the wording misleads the operator about the security boundary. Distinguish an explicit bypass flag from sandbox/approval controls or say that the runner sets explicit sandbox/approval/bypass flags."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 1814,
+      "title": "Codex adapter is missing from the repository-layout description and the module usage line",
+      "description": "Design decision 6 requires the README to move with the Codex changes, but the repository layout still says `runtime/lib/boss_model.py` provides \"read-only native session-record adapters (Claude transcript, OpenCode session API)\" and omits the new Codex JSONL/thread-state adapters. The module usage header at runtime/lib/boss_model.py:10-12 also lists `[--claude-dir <dir>]` but not `--codex-dir <dir>` (nor `BOSS_CODEX_SESSIONS_DIR`). Update both so the Codex verification surface is discoverable."
+    }
+  ],
+  "reviewed_sha": "d3613ac74f95ec1a6675208118c1d9f33c691d19"
+}
