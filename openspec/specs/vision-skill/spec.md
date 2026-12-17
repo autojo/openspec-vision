@@ -275,12 +275,17 @@ tools as copies, replacing existing symlinks.
   symlinks
 
 ### Requirement: Herdr integration
-The installer SHALL install or update the Herdr integration for `opencode` and
-`claude` when `herdr` is available.
+The installer SHALL install or update the Herdr integration for `opencode`,
+`claude` and `codex` when `herdr` is available, and SHALL fail with a clear
+update hint when the `opencode` or `codex` integration is not current.
 
 #### Scenario: Integration refreshed
-- **WHEN** the Herdr integration for a supported tool is missing or outdated
+- **WHEN** the Herdr integration for `opencode`, `claude` or `codex` is missing or outdated
 - **THEN** the installer installs the current integration for that tool
+
+#### Scenario: Codex integration not current
+- **WHEN** the Herdr codex integration remains stale after installation
+- **THEN** the installer exits non-zero and names the update hint
 
 ### Requirement: Prerequisite check
 The installer SHALL check for `bash`, `jq`, `python3 >= 3.11`, `openspec` and
