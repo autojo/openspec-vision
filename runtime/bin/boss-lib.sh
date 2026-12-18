@@ -1737,11 +1737,94 @@ git_unrelated_dirty_paths() {
   done
 }
 
+# worker_dirty_snapshot_json <project> -- map of non-exempt dirty paths to their
+# content fingerprint, used to attribute only the files a worker turn changed.
+# On any git/subprocess/snapshot error it emits {"__snapshot_error__": "..."}
+# so callers fail closed instead of treating the tree as clean. Paths are
+# decoded with surrogateescape; non-UTF-8 names become escaped JSON strings.
+worker_dirty_snapshot_json() {
+  local project="$1" out
+  out="$(python3 - "$project" <<'PY'
+import hashlib, json, os, subprocess, sys
+project = sys.argv[1]
+
+def emit_error(message):
+    print(json.dumps({"__snapshot_error__": str(message)}, separators=(",", ":")))
+
+try:
+    proc = subprocess.run(
+        ["git", "-C", project, "status", "--porcelain", "-z", "--untracked-files=all"],
+        capture_output=True,
+    )
+except OSError as exc:
+    emit_error(f"git snapshot failed: {exc}")
+    sys.exit(0)
+if proc.returncode != 0:
+    err = proc.stderr.decode("utf-8", "surrogateescape").strip()
+    emit_error(err or f"git status exited {proc.returncode}")
+    sys.exit(0)
+try:
+    out = proc.stdout.decode("utf-8", "surrogateescape")
+    parts = out.split("\0")
+    paths = []
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if not entry:
+            continue
+        code = entry[:2]
+        path = entry[3:]
+        if code[:1] in ("R", "C") or code[1:2] in ("R", "C"):
+            if i < len(parts):
+                i += 1
+        paths.append(path)
+
+    def exempt(p):
+        return (p.startswith("openspec/") or p.startswith("reviews/")
+                or p.startswith(".boss/") or p in ("boss.toml", ".gitignore"))
+
+    result = {}
+    for path in sorted(set(paths)):
+        if exempt(path):
+            continue
+        full = os.path.join(project, path)
+        try:
+            if os.path.isfile(full):
+                with open(full, "rb") as fh:
+                    result[path] = hashlib.sha1(fh.read()).hexdigest()
+            elif os.path.isdir(full):
+                result[path] = "dir"
+            else:
+                result[path] = "missing"
+        except OSError:
+            result[path] = "unreadable"
+    print(json.dumps(result, separators=(",", ":")))
+except Exception as exc:
+    emit_error(f"snapshot failed: {type(exc).__name__}: {exc}")
+PY
+)" || { printf '{"__snapshot_error__":"snapshot helper failed"}'; return 0; }
+  if ! printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    printf '{"__snapshot_error__":"snapshot helper returned invalid JSON"}\n'
+    return 0
+  fi
+  printf '%s\n' "$out"
+}
+
 # dirty_unowned_paths_json <project> -- unrelated dirty paths not recorded as
-# the active change's own work in .active.owned_paths.
+# the active change's own work in .active.owned_paths. Prints a JSON array on
+# success, or {"snapshot_error":"..."} on a snapshot failure.
 dirty_unowned_paths_json() {
   local project="$1" current owned_json fp_json
-  current="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
+  current="$(worker_dirty_snapshot_json "$project")"
+  if ! printf '%s' "$current" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    printf '{"snapshot_error":"working-tree snapshot returned no JSON"}\n'
+    return 0
+  fi
+  if printf '%s' "$current" | jq -e 'has("__snapshot_error__")' >/dev/null 2>&1; then
+    printf '%s' "$current" | jq -c '{snapshot_error: .__snapshot_error__}'
+    return 0
+  fi
   if [ "$current" = "{}" ]; then
     printf '[]\n'
     return 0
@@ -1757,58 +1840,22 @@ dirty_unowned_paths_json() {
     | map(.key)'
 }
 
-# worker_dirty_snapshot_json <project> -- map of non-exempt dirty paths to their
-# content fingerprint, used to attribute only the files a worker turn changed.
-worker_dirty_snapshot_json() {
-  local project="$1"
-  python3 - "$project" <<'PY'
-import hashlib, json, os, subprocess, sys
-project = sys.argv[1]
-try:
-    proc = subprocess.run(
-        ["git", "-C", project, "status", "--porcelain", "-z", "--untracked-files=all"],
-        capture_output=True, text=True,
-    )
-    out = proc.stdout
-except OSError:
-    print("{}")
-    sys.exit(0)
-parts = out.split("\0")
-paths = []
-i = 0
-while i < len(parts):
-    entry = parts[i]
-    i += 1
-    if not entry:
-        continue
-    code = entry[:2]
-    path = entry[3:]
-    if code[:1] in ("R", "C") or code[1:2] in ("R", "C"):
-        if i < len(parts):
-            i += 1
-    paths.append(path)
-
-def exempt(p):
-    return (p.startswith("openspec/") or p.startswith("reviews/")
-            or p.startswith(".boss/") or p in ("boss.toml", ".gitignore"))
-
-result = {}
-for path in sorted(set(paths)):
-    if exempt(path):
-        continue
-    full = os.path.join(project, path)
-    try:
-        if os.path.isfile(full):
-            with open(full, "rb") as fh:
-                result[path] = hashlib.sha1(fh.read()).hexdigest()
-        elif os.path.isdir(full):
-            result[path] = "dir"
-        else:
-            result[path] = "missing"
-    except OSError:
-        result[path] = "unreadable"
-print(json.dumps(result, separators=(",", ":")))
-PY
+# dirty_guard_result_json <project> -- typed guard result: clean, dirty with
+# paths, or error with a snapshot diagnostic.
+dirty_guard_result_json() {
+  local project="$1" out err
+  out="$(dirty_unowned_paths_json "$project" 2>/dev/null)"
+  if ! printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1; then
+    err="$(printf '%s' "$out" | jq -r '.snapshot_error // empty' 2>/dev/null || true)"
+    [ -n "$err" ] || err="working-tree snapshot failed"
+    jq -nc --arg e "$err" '{kind: "error", error: $e}'
+    return 0
+  fi
+  if [ "$out" = "[]" ]; then
+    printf '{"kind":"clean"}\n'
+    return 0
+  fi
+  jq -nc --argjson p "$out" '{kind: "dirty", paths: $p}'
 }
 
 # state_begin_worker_turn <project> -- snapshot the dirty working tree before a
@@ -1816,7 +1863,22 @@ PY
 state_begin_worker_turn() {
   local project="$1" snapshot
   [ -f "$(state_file_for "$project")" ] || return 0
-  snapshot="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
+  snapshot="$(worker_dirty_snapshot_json "$project")"
+  if printf '%s' "$snapshot" | jq -e 'has("__snapshot_error__")' >/dev/null 2>&1; then
+    local err
+    err="$(printf '%s' "$snapshot" | jq -r '.__snapshot_error__ // "snapshot failed"')"
+    state_update "$project" '
+      .active = ((.active // {}) + {
+        turn_baseline: {
+          error: $err,
+          owned: (.active.owned_paths // []),
+          owned_fingerprints: (.active.owned_fingerprints // {})
+        }
+      })
+      | .updated_at = $at
+    ' --arg err "$err" --arg at "$(now_iso)" 2>/dev/null || true
+    return 0
+  fi
   state_update "$project" '
     .active = ((.active // {}) + {
       turn_baseline: {
@@ -1832,13 +1894,24 @@ state_begin_worker_turn() {
 # state_finish_worker_turn <project> -- attribute only paths changed during the
 # worker turn (plus still-dirty previously owned paths) and reset owned_paths
 # to that worker-dirty set. Safe to call on crash recovery when a baseline was
-# persisted before the worker prompt.
+# persisted before the worker prompt. Snapshot errors are left fail-closed:
+# existing ownership is preserved and the baseline is not cleared on a failed
+# current snapshot.
 state_finish_worker_turn() {
   local project="$1" baseline current
   [ -f "$(state_file_for "$project")" ] || return 0
   baseline="$(state_read_json "$project" | jq -c '.active.turn_baseline // empty' 2>/dev/null || true)"
   [ -n "$baseline" ] && [ "$baseline" != "null" ] || return 0
-  current="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
+  if printf '%s' "$baseline" | jq -e '(.error // "") != ""' >/dev/null 2>&1; then
+    # A baseline that could not be captured cannot safely attribute a turn;
+    # keep old ownership untouched so later guards stay fail-closed.
+    state_update "$project" '.active.turn_baseline = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+    return 0
+  fi
+  current="$(worker_dirty_snapshot_json "$project")"
+  if printf '%s' "$current" | jq -e 'has("__snapshot_error__") or (type != "object")' >/dev/null 2>&1; then
+    return 0
+  fi
   state_update "$project" '
     ($b.dirty // {}) as $base
     | ($b.owned // []) as $prev

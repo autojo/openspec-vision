@@ -163,13 +163,22 @@ cmd_dispatch() {
         worker: ($s.worker // null)}'
     return 0
   fi
-  local dirty_paths dirty_json
-  dirty_paths="$(git_unrelated_dirty_paths "$project")"
-  if [ -n "$dirty_paths" ]; then
-    dirty_json="$(printf '%s\n' "$dirty_paths" | jq -Rsc 'split("\n") | map(select(length > 0))')"
-    die_json "dirty_workspace" "unrelated uncommitted files in $project; commit, stash or remove them before dispatching a new change" \
-      "$(jq -nc --argjson paths "$dirty_json" '{paths: $paths}')"
-  fi
+  local dirty_guard dirty_kind dirty_paths dirty_err
+  dirty_guard="$(dirty_guard_result_json "$project")"
+  dirty_kind="$(printf '%s' "$dirty_guard" | jq -r '.kind // "error"')"
+  case "$dirty_kind" in
+    clean) ;;
+    error)
+      dirty_err="$(printf '%s' "$dirty_guard" | jq -r '.error // "working-tree snapshot failed"')"
+      die_json "snapshot_error" "cannot inspect the working tree of $project: $dirty_err" \
+        "$(jq -nc --arg error "$dirty_err" '{snapshot_error: $error}')"
+      ;;
+    *)
+      dirty_paths="$(printf '%s' "$dirty_guard" | jq -c '.paths // []')"
+      die_json "dirty_workspace" "unrelated uncommitted files in $project; commit, stash or remove them before dispatching a new change" \
+        "$(jq -nc --argjson paths "$dirty_paths" '{paths: $paths}')"
+      ;;
+  esac
   ensure_project_ignores "$project"
   base_branch="$(git_current_branch "$project")"
   if [ -z "$base_branch" ] || printf '%s' "$base_branch" | grep -q '^boss/'; then

@@ -11,6 +11,7 @@ TMP="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT
 REAL_OPENSPEC="$(command -v openspec || true)"
 REAL_SHELL="$(command -v bash)"
+REAL_GIT="$(command -v git || true)"
 
 BIN="$TMP/bin"
 HOMEDIR="$TMP/home"
@@ -1377,6 +1378,56 @@ out="$(run_boss status --project "$P_DRESET" --json)"
 check_eq "dispatch reset: status model pending" "pending" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "dispatch reset: status last_test cleared" "null" "$(printf '%s' "$out" | jq -r '.last_test // "null"')"
 check_eq "dispatch reset: status last_review cleared" "null" "$(printf '%s' "$out" | jq -r '.last_review // "null"')"
+
+# 11j. Dirty guard fails closed on a non-UTF-8 dirty path and on a working-tree
+# snapshot failure.
+new_stub_state nonutf8
+P_NU="$TMP/proj-nonutf8"
+make_project "$P_NU"
+printf -- '- [ ] nu-one — pending\n' >"$P_NU/openspec/queue.md"
+nu_name=$'\xff.txt'
+printf 'operator bytes\n' >"$P_NU/$nu_name"
+out="$(run_boss run --project "$P_NU" --once --json)"
+check_eq "nonutf8: outcome dirty_workspace" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "nonutf8: active null" "null" "$(printf '%s' "$out" | jq -r '.active_change // "null"')"
+check_eq "nonutf8: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_eq "nonutf8: dirty path reported" "1" "$(printf '%s' "$out" | jq -r '(.last_result.paths // []) | if length > 0 then "1" else "0" end')"
+check_contains "nonutf8: operator bytes kept" "operator bytes" "$(cat "$P_NU/$nu_name")"
+
+new_stub_state snaperr
+P_SE="$TMP/proj-snapshot-error"
+make_project "$P_SE"
+printf -- '- [ ] snap-err — pending\n' >"$P_SE/openspec/queue.md"
+FAILGIT="$TMP/failgit"
+mkdir -p "$FAILGIT"
+cat >"$FAILGIT/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "status" ]; then
+    printf 'simulated git status failure\\n' >&2
+    exit 1
+  fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$FAILGIT/git"
+env PATH="$FAILGIT:$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  bash "$ROOT/runtime/bin/boss" run --project "$P_SE" --once --json >"$STUB/snaperr.out" 2>"$STUB/snaperr.err"
+snap_out="$(cat "$STUB/snaperr.out")"
+check_eq "snapshot failure: outcome snapshot_error" "snapshot_error" "$(printf '%s' "$snap_out" | jq -r '.outcome')"
+check_eq "snapshot failure: status paused" "paused" "$(printf '%s' "$snap_out" | jq -r '.status')"
+check_eq "snapshot failure: paused true" "true" "$(printf '%s' "$snap_out" | jq -r '.paused')"
+check_eq "snapshot failure: no active change" "null" "$(printf '%s' "$snap_out" | jq -r '.active_change // "null"')"
+check_eq "snapshot failure: nothing archived" "0" "$(printf '%s' "$snap_out" | jq -r '.archived | length')"
+check_eq "snapshot failure: result status diagnostic" "snapshot_error" "$(printf '%s' "$snap_out" | jq -r '.last_result.status')"
+check_contains "snapshot failure: diagnostic text" "simulated git status failure" "$(printf '%s' "$snap_out" | jq -r '.last_result.error')"
+check_contains "snapshot failure: journal diagnostic" "working-tree snapshot failed" "$(cat "$P_SE/.boss/journal.md")"
+check_eq "snapshot failure: no change branch" "0" "$(git -C "$P_SE" branch --format='%(refname:short)' | grep -c '^boss/' || true)"
+check_contains "snapshot failure: queue still pending" "snap-err" "$(cat "$P_SE/openspec/queue.md")"
+err="$(env PATH="$FAILGIT:$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch snap-err --project "$P_SE" 2>&1)"; rc=$?
+check_eq "snapshot failure: dispatch fails closed" "1" "$rc"
+check_contains "snapshot failure: dispatch token" "snapshot_error" "$err"
+check_contains "snapshot failure: dispatch diagnostic" "simulated git status failure" "$err"
 
 # 12. Two changes through archive and continuation, stop after two.
 new_stub_state two

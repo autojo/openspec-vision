@@ -231,7 +231,7 @@ Review: `reviews/3c74827b8098ef15712aed848242b03ace968f77-independent-review-dee
 Review: `reviews/c4e257db1830c596c9117bd63ea3556ad318738c-independent-review-deepseek-tab.md`
 (verdict `findings`: 1 P2).
 
-- [ ] 11.1 (P2) Stop the dirty-workspace guard failing open when the working-tree
+- [x] 11.1 (P2) Stop the dirty-workspace guard failing open when the working-tree
       snapshot errors: check git/subprocess return codes and propagate an error
       sentinel so callers pause with a diagnostic instead of treating `{}` as
       clean; decode snapshot paths without strict UTF-8 (bytes/surrogateescape)

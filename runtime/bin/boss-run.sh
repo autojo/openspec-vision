@@ -35,6 +35,47 @@ pause_change() {
   journal_append "$project" "paused $reason; active change ${active:-none} phase ${phase:-none}"
 }
 
+# dirty_guard_check_and_pause <project> <context> [<active-change>] -- fail
+# closed on dirty paths or a working-tree snapshot error. Returns 1 after
+# pausing and sets DIRTY_GUARD_OUTCOME to dirty_workspace or snapshot_error.
+dirty_guard_check_and_pause() {
+  local project="$1" context="$2" active="${3:-}" guard kind err paths result
+  DIRTY_GUARD_OUTCOME=""
+  guard="$(dirty_guard_result_json "$project")"
+  kind="$(printf '%s' "$guard" | jq -r '.kind // "error"')"
+  [ "$kind" = "clean" ] && return 0
+  if [ "$kind" = "error" ]; then
+    err="$(printf '%s' "$guard" | jq -r '.error // "working-tree snapshot failed"')"
+    result="$(jq -nc --arg change "$active" --arg err "$err" --arg at "$(now_iso)" \
+      '{status: "snapshot_error", change: (if $change == "" then null else $change end), error: $err, at: $at}')"
+    DIRTY_GUARD_OUTCOME="snapshot_error"
+    if [ -n "$active" ]; then
+      pause_change "$project" "$context: working-tree snapshot failed: $err" "$result"
+    else
+      state_update "$project" '
+        .status = "paused" | .paused = true | .stop_requested = false
+        | .last_result = $r | .updated_at = $at
+      ' --argjson r "$result" --arg at "$(now_iso)"
+      journal_append "$project" "$context: working-tree snapshot failed: $err"
+    fi
+    return 1
+  fi
+  paths="$(printf '%s' "$guard" | jq -c '.paths // []')"
+  result="$(jq -nc --arg change "$active" --argjson paths "$paths" --arg at "$(now_iso)" \
+    '{status: "dirty_workspace", change: (if $change == "" then null else $change end), paths: $paths, at: $at}')"
+  DIRTY_GUARD_OUTCOME="dirty_workspace"
+  if [ -n "$active" ]; then
+    pause_change "$project" "$context: unrelated uncommitted files in the checkout" "$result"
+  else
+    state_update "$project" '
+      .status = "paused" | .paused = true | .stop_requested = false
+      | .last_result = $r | .updated_at = $at
+    ' --argjson r "$result" --arg at "$(now_iso)"
+    journal_append "$project" "$context: unrelated uncommitted files in the checkout"
+  fi
+  return 1
+}
+
 honor_stop() {
   local project="$1" active phase result
   rm -f "$(stop_file_for "$project")" 2>/dev/null || true
@@ -187,18 +228,11 @@ cmd_run() {
   # Refuse/pause a resumed active change when unrelated uncommitted work
   # exists; only the active change's own recorded work is allowed.
   project_state="$(state_read_json "$project")"
-  local initial_active initial_dirty_json
+  local initial_active
   initial_active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
   if [ -n "$initial_active" ]; then
-    initial_dirty_json="$(dirty_unowned_paths_json "$project")"
-    if [ "$initial_dirty_json" != "[]" ]; then
-      state_update "$project" '
-        .status = "paused" | .paused = true | .stop_requested = false
-        | .last_result = {status: "dirty_workspace", paths: $paths, at: $at}
-        | .updated_at = $at
-      ' --argjson paths "$initial_dirty_json" --arg at "$(now_iso)"
-      journal_append "$project" "paused on resume: unrelated uncommitted files in the checkout"
-      outcome="dirty_workspace"
+    if ! dirty_guard_check_and_pause "$project" "paused on resume" "$initial_active"; then
+      outcome="$DIRTY_GUARD_OUTCOME"
     fi
   fi
   if [ -z "$outcome" ]; then
@@ -224,16 +258,8 @@ cmd_run() {
     local active phase base branch
     active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
     if [ -z "$active" ]; then
-      local unowned_json
-      unowned_json="$(dirty_unowned_paths_json "$project")"
-      if [ "$unowned_json" != "[]" ]; then
-        state_update "$project" '
-          .status = "paused" | .paused = true | .stop_requested = false
-          | .last_result = {status: "dirty_workspace", paths: $paths, at: $at}
-          | .updated_at = $at
-        ' --argjson paths "$unowned_json" --arg at "$(now_iso)"
-        journal_append "$project" "paused before starting a change: unrelated uncommitted files in the checkout"
-        outcome="dirty_workspace"
+      if ! dirty_guard_check_and_pause "$project" "paused before starting a change" ""; then
+        outcome="$DIRTY_GUARD_OUTCOME"
         break
       fi
       local next source derived_flag=false
@@ -438,13 +464,9 @@ cmd_run() {
           fi
           ;;
         commit)
-          local commit_sha commit_unowned
-          commit_unowned="$(dirty_unowned_paths_json "$project")"
-          if [ "$commit_unowned" != "[]" ]; then
-            pause_change "$project" "before commit: unrelated uncommitted files in the checkout" \
-              "$(jq -nc --arg change "$active" --argjson paths "$commit_unowned" --arg at "$(now_iso)" \
-                '{status: "dirty_workspace", change: $change, paths: $paths, at: $at}')"
-            outcome="dirty_workspace"
+          local commit_sha
+          if ! dirty_guard_check_and_pause "$project" "before commit" "$active"; then
+            outcome="$DIRTY_GUARD_OUTCOME"
             stop_loop=1
             break
           fi
@@ -523,13 +545,9 @@ cmd_run() {
           fi
           ;;
         archive)
-          local archive_result archive_rc=0 archive_err next_after archive_unowned
-          archive_unowned="$(dirty_unowned_paths_json "$project")"
-          if [ "$archive_unowned" != "[]" ]; then
-            pause_change "$project" "before archive: unrelated uncommitted files in the checkout" \
-              "$(jq -nc --arg change "$active" --argjson paths "$archive_unowned" --arg at "$(now_iso)" \
-                '{status: "dirty_workspace", change: $change, paths: $paths, at: $at}')"
-            outcome="dirty_workspace"
+          local archive_result archive_rc=0 archive_err next_after
+          if ! dirty_guard_check_and_pause "$project" "before archive" "$active"; then
+            outcome="$DIRTY_GUARD_OUTCOME"
             stop_loop=1
             break
           fi
