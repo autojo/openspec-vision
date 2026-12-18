@@ -978,6 +978,11 @@ check_contains "loop: journal archived" "archived change loop-change" "$(cat "$P
 check_eq "loop: working tree clean" "" "$(git -C "$P_LOOP" status --porcelain)"
 check_eq "loop: no worktree created" "1" "$(git -C "$P_LOOP" worktree list | wc -l | tr -d ' ')"
 check_not_contains "loop: no vision file read" "vision" "$(cat "$P_LOOP/.boss/state.json")"
+check_eq "loop: all worker tabs started" "3" "$(grep -c '^tab create ' "$HERDR_STUB_LOG" || true)"
+check_eq "loop: plan tab closed exactly once" "1" "$(grep -c '^tab close tab-plan-loop-change$' "$HERDR_STUB_LOG" || true)"
+check_eq "loop: apply tab closed exactly once" "1" "$(grep -c '^tab close tab-loop-change$' "$HERDR_STUB_LOG" || true)"
+check_eq "loop: review tab closed exactly once" "1" "$(grep -c '^tab close tab-review-loop-change$' "$HERDR_STUB_LOG" || true)"
+check_eq "loop: total worker tab closes" "3" "$(grep -c '^tab close ' "$HERDR_STUB_LOG" || true)"
 
 # 8. Review disabled fast path.
 new_stub_state noreview
@@ -1026,6 +1031,18 @@ sed -i 's|^command = .*|command = "echo ok"|' "$P_TEST/boss.toml"
 out="$(run_boss_fail test --project "$P_TEST" --json)"; rc=$?
 check_eq "boss test: zero tests fails" "1" "$rc"
 check_contains "boss test: zero_tests result" "zero_tests" "$out"
+# BOSS_TEST_TIMEOUT_S override follows the positive-integer rule and never
+# reaches jq --argjson malformed.
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_TEST/boss.toml"
+out="$(env BOSS_TEST_TIMEOUT_S=7 PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" test --project "$P_TEST" --json)"
+check_eq "boss test: valid timeout override result" "pass" "$(printf '%s' "$out" | jq -r '.result')"
+check_eq "boss test: valid timeout override value" "7" "$(printf '%s' "$out" | jq -r '.timeout_s')"
+for bad_timeout in abc 0 -5 1.5; do
+  err="$(env BOSS_TEST_TIMEOUT_S="$bad_timeout" PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" test --project "$P_TEST" --json 2>&1)"; rc=$?
+  check_eq "boss test: timeout override '$bad_timeout' rejected" "1" "$rc"
+  check_contains "boss test: timeout override '$bad_timeout' token" "invalid_test_timeout" "$err"
+  check_contains "boss test: timeout override '$bad_timeout' message" "BOSS_TEST_TIMEOUT_S" "$err"
+done
 
 # 9b. Exploration must write design.md before apply starts.
 new_stub_state no-design

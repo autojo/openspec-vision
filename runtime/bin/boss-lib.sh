@@ -420,8 +420,13 @@ config_test_command() {
 config_test_timeout() {
   local project="$1" cfg val
   if [ -n "${BOSS_TEST_TIMEOUT_S:-}" ]; then
-    printf '%s\n' "$BOSS_TEST_TIMEOUT_S"
-    return 0
+    val="$BOSS_TEST_TIMEOUT_S"
+    case "$val" in ''|*[!0-9]*) val="" ;; esac
+    if [ -n "$val" ] && [ "$val" -gt 0 ] 2>/dev/null; then
+      printf '%s\n' "$val"
+      return 0
+    fi
+    die_json "invalid_test_timeout" "BOSS_TEST_TIMEOUT_S must be a positive integer number of seconds"
   fi
   cfg="$(config_json "$project")" || return 1
   val="$(printf '%s' "$cfg" | jq -r 'if (.tests // {}) | has("timeout_s") then .tests.timeout_s else empty end')"
@@ -1096,13 +1101,21 @@ wait_worker_settle() {
 }
 
 close_worker_tabs() {
-  local project="$1" state_file key tab
+  local project="$1" state_file tab
   state_file="$(state_file_for "$project")"
   [ -f "$state_file" ] || return 0
-  for key in worker review_worker plan_worker; do
-    tab="$(jq -r --arg k "$key" 'if $k == "worker" then (.worker.tab_id // .active.worker.tab_id // empty) else (.[$k].tab_id // empty) end' "$state_file" 2>/dev/null || true)"
-    [ -n "$tab" ] && [ "$tab" != "null" ] && close_tab "$tab"
-  done
+  while IFS= read -r tab; do
+    [ -n "$tab" ] && close_tab "$tab"
+  done < <(jq -r '
+    [ ((.workers // {})[]? | objects | .tab_id // empty),
+      (.worker.tab_id // empty),
+      (.active.worker.tab_id // empty),
+      (.review_worker.tab_id // empty),
+      (.plan_worker.tab_id // empty)
+    ]
+    | map(select(type == "string" and length > 0 and . != "null"))
+    | unique[]
+  ' "$state_file" 2>/dev/null || true)
 }
 
 # --- model verification --------------------------------------------------

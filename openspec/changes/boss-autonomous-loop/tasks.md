@@ -268,12 +268,12 @@ Review: `reviews/8e7e696f09c4e4f18c3a41a8b6a64f51bdf49d95-independent-review-dee
 Review: `reviews/533440cf476b80fce4d5983d0e704ca486796a40-independent-review-deepseek-tab.md`
 (verdict `findings`: 2 P3, no P1/P2).
 
-- [ ] 13.1 (P3) Close every started worker tab after archive by iterating all
+- [x] 13.1 (P3) Close every started worker tab after archive by iterating all
       values of `.workers` (deduplicating tab ids) rather than only `.worker`,
       `.review_worker` and `.plan_worker`; add an assertion that every started
       worker tab (including apply in a review-enabled change) is closed exactly
       once.
-- [ ] 13.2 (P3) Validate `BOSS_TEST_TIMEOUT_S` with the same positive-integer
+- [x] 13.2 (P3) Validate `BOSS_TEST_TIMEOUT_S` with the same positive-integer
       rule as `tests.timeout_s` and reject a malformed override with
       `invalid_test_timeout` instead of passing it to `jq --argjson`; add a
       malformed-override fixture, then run syntax checks, shellcheck, manifest
