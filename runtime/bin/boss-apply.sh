@@ -5,18 +5,23 @@
 
 record_worker_state() {
   local project="$1" key="$2" worker="$3" runner="$4" role="$5"
-  local started_at session_id full_worker
+  local started_at session_id session_source full_worker
   started_at="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   [ -n "$started_at" ] || started_at="$(now_iso)"
   session_id="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  session_source="$(printf '%s' "$worker" | jq -r '.session_source // empty')"
   if [ -z "$session_id" ]; then
     session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
+    [ -n "$session_id" ] && session_source="herdr"
+  elif [ -z "$session_source" ]; then
+    session_source="herdr"
   fi
   full_worker="$(printf '%s' "$worker" | jq -c --arg role "$role" --arg started "$started_at" \
-    --arg sid "$session_id" --argjson runner "$runner" '
+    --arg sid "$session_id" --arg src "$session_source" --argjson runner "$runner" '
     . + {role: $role,
          started_at: $started,
          session_id: (if $sid == "" then null else $sid end),
+         session_source: (if $src == "" then null else $src end),
          runner_model: ($runner.model // null),
          effort: (if ($runner.effort // "") == "" then .effort else $runner.effort end),
          model: {declared: ($runner.model // null),
@@ -112,7 +117,7 @@ cmd_plan() {
   plan_prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")" || exit 1
   agent="$(role_agent_name plan "$scope")"
   worker="$(exec 8>&-; start_worker_tab "$project" plan "$runner" "plan-$(normalize_name "$scope")" "$agent" "$project")" || exit 1
-  send_prompt "$agent" "$plan_prompt"
+  send_prompt "$agent" "$plan_prompt" "$kind"
   jq -nc --arg project "$project" --arg status "started" --arg scope "$scope" \
     --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
     --argjson w "$worker" --arg plan_prompt "$plan_prompt" \
@@ -142,12 +147,13 @@ cmd_dispatch() {
     esac
   done
   [ -n "$change" ] || usage_error "usage: boss dispatch <change> [--project <path>] [--runner <name>] [--note <text>] [--no-wait]"
-  local project runner branch state active base_branch started_at test_cmd prompt agent worker worker_started session_result model_result model_json
+  local project runner kind branch state active base_branch started_at test_cmd prompt agent worker worker_started worker_session worker_wait_sid session_result model_result model_json
   project="$(resolve_project "$project_name")"
   git_repo_check "$project"
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
   runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+  kind="$(printf '%s' "$runner" | jq -r '.kind')"
   state="$(state_read_json "$project")"
   active="$(printf '%s' "$state" | jq -r '.active_change // .active.change // empty')"
   if [ -n "$active" ] && [ "$active" != "$change" ]; then
@@ -233,17 +239,20 @@ cmd_dispatch() {
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   [ -n "$worker_started" ] || worker_started="$started_at"
+  worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  worker_wait_sid="$(worker_opencode_session_id "$worker")"
   state_begin_worker_turn "$project"
-  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt"
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind"
   send_prompt_rc=$?
   [ "$send_prompt_rc" -eq 0 ] || exit 1
   model_result="null"
   if [ "$no_wait" -ne 1 ]; then
-    wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')"
+    wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid"
     state_finish_worker_turn "$project"
     local worker_pane session_id
     worker_pane="$(printf '%s' "$worker" | jq -r '.pane_id')"
-    session_id="$(agent_session_of "$worker_pane")"
+    session_id="$worker_session"
+    [ -n "$session_id" ] || [ "$kind" = "opencode" ] || session_id="$(agent_session_of "$worker_pane")"
     if [ -n "$session_id" ]; then
       state_update "$project" '.workers.apply.session_id = $sid | .worker.session_id = $sid' --arg sid "$session_id"
     fi
@@ -271,17 +280,20 @@ cmd_dispatch() {
 # worker to create or update the change artifacts, wait, and verify its model.
 run_exploration() {
   local project="$1" change="$2" runner="$3" branch="$4"
-  local kind prompt agent worker worker_started session_id model_result
+  local kind prompt agent worker worker_started worker_session worker_wait_sid session_id model_result
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   prompt="$(compose_explore_prompt "$kind" "$change")"
   agent="$(role_agent_name plan "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" plan plan "$runner" "plan-$(normalize_name "$change")" "$agent" "$project")" || exit 1
+  worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  worker_wait_sid="$(worker_opencode_session_id "$worker")"
   state_update "$project" '.phase = "explore" | .status = "running" | .paused = false | .active.phase = "explore" | .updated_at = $at' --arg at "$(now_iso)"
   journal_append "$project" "exploration started for $change (plan worker $(printf '%s' "$worker" | jq -r '.agent'))"
-  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt"
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind"
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
-  wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')"
-  session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
+  wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid"
+  session_id="$worker_session"
+  [ -n "$session_id" ] || [ "$kind" = "opencode" ] || session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
   if [ -n "$session_id" ]; then
     state_update "$project" '.workers.plan.session_id = $sid | .worker.session_id = $sid' --arg sid "$session_id"
   fi
@@ -294,15 +306,19 @@ run_exploration() {
 # the adapter result JSON.
 run_apply_prompt() {
   local project="$1" change="$2" runner="$3" prompt="$4"
-  local agent worker worker_started session_id model_result
+  local kind agent worker worker_started worker_session worker_wait_sid session_id model_result
+  kind="$(printf '%s' "$runner" | jq -r '.kind')"
   agent="$(apply_agent_name "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
+  worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  worker_wait_sid="$(worker_opencode_session_id "$worker")"
   state_begin_worker_turn "$project"
-  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt"
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind"
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
-  wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')"
+  wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid"
   state_finish_worker_turn "$project"
-  session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
+  session_id="$worker_session"
+  [ -n "$session_id" ] || [ "$kind" = "opencode" ] || session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
   if [ -n "$session_id" ]; then
     state_update "$project" '.workers.apply.session_id = $sid | .worker.session_id = $sid' --arg sid "$session_id"
   fi

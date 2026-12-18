@@ -585,15 +585,16 @@ runner_tab_args() {
       [ -n "$settings" ] && printf -- '--settings\n%s\n' "$settings"
       ;;
     opencode)
-      local args=""
+      local args="" has_subcommand=0 major=""
       args="$(printf '%s' "$runner" | jq -r '(.args // [])[]? | tostring')"
+      if printf '%s\n' "$args" | grep -qxE 'mini|run'; then
+        has_subcommand=1
+      fi
       if [ "$role" = "plan" ] || [ "$role" = "review" ]; then
-        printf 'mini\n'
-      elif [ -n "$args" ]; then
-        printf '%s\n' "$args"
-        args=""
-      else
-        [ "$(opencode_major_version)" = "2" ] && printf -- '--auto\n'
+        [ "$has_subcommand" -eq 1 ] || printf 'mini\n'
+      elif [ -z "$args" ]; then
+        major="$(opencode_major_version)"
+        [ "$major" = "2" ] && printf 'mini\n'
       fi
       if [ -n "$args" ]; then
         printf '%s\n' "$args"
@@ -889,17 +890,89 @@ role_agent_name() {
   printf '%s-%s-%s\n' "$role" "$head" "$hash"
 }
 
+# worker_opencode_session_id <worker-json> -- OpenCode session id only when it
+# came from the OpenCode session list (not a Herdr-only fallback id).
+worker_opencode_session_id() {
+  printf '%s' "$1" | jq -r 'if (.session_source // "") == "opencode" then (.session_id // empty) else empty end' 2>/dev/null || true
+}
+
+# opencode_session_ids_for_dir <dir> -- session ids known to the OpenCode
+# server for this directory, one per line. Empty when the CLI/server is
+# unavailable.
+opencode_session_ids_for_dir() {
+  local dir="$1"
+  ( cd "$dir" 2>/dev/null && { exec 8>&-; run_with_deadline 10 opencode session list --format json 2>/dev/null; } ) \
+    | jq -r '.[]? | .id // empty' 2>/dev/null || true
+}
+
+# opencode_new_session_id <dir> <before-ids> -- first session id not present
+# in the pre-start snapshot.
+opencode_new_session_id() {
+  local dir="$1" before="$2" ids id
+  ids="$(opencode_session_ids_for_dir "$dir")"
+  for id in $ids; do
+    if ! printf '%s\n' "$before" | grep -qxF "$id" 2>/dev/null; then
+      printf '%s\n' "$id"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# opencode_session_detail_json <session-id> -- read one session's timing
+# record from the local OpenCode API.
+opencode_session_detail_json() {
+  local sid="$1"
+  ( exec 8>&-; run_with_deadline 10 opencode api get "/api/session/$sid" 2>/dev/null ) \
+    | jq -c 'if (.data // null) != null then .data elif (.result // null) != null then .result else . end' 2>/dev/null || true
+}
+
+# wait_opencode_settle <session-id> [<timeout-ms>] -- OpenCode mini keeps
+# Herdr's agent status at idle while a turn runs, so wait on the OpenCode
+# session timing record: the busy timestamp marks a new turn and idle>=busy
+# marks its completion.
+wait_opencode_settle() {
+  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}"
+  local deadline start_ms first_deadline detail busy idle seen=0
+  start_ms=$(( $(now_ms) - 5000 ))
+  deadline=$(( $(now_ms) + timeout ))
+  first_deadline=$(( $(now_ms) + 2000 ))
+  while [ "$(now_ms)" -lt "$deadline" ]; do
+    detail="$(opencode_session_detail_json "$sid")"
+    if printf '%s' "$detail" | jq -e --arg sid "$sid" '.id == $sid' >/dev/null 2>&1; then
+      seen=1
+      busy="$(printf '%s' "$detail" | jq -r '.time.busy // 0' 2>/dev/null || printf 0)"
+      idle="$(printf '%s' "$detail" | jq -r '.time.idle // 0' 2>/dev/null || printf 0)"
+      case "$busy" in ''|*[!0-9]*) busy=0 ;; esac
+      case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
+      if [ "$busy" -ge "$start_ms" ] && [ "$idle" -ge "$busy" ]; then
+        return 0
+      fi
+    elif [ "$seen" -eq 0 ] && [ "$(now_ms)" -ge "$first_deadline" ]; then
+      return 2
+    fi
+    sleep 0.5 2>/dev/null || sleep 1
+  done
+  if [ "$seen" -eq 0 ]; then
+    return 2
+  fi
+  log "warning: OpenCode session $sid did not settle within ${timeout}ms"
+  return 1
+}
+
 # start_worker_tab <project> <role> <runner-json> <label> <agent> <cwd>
 # -- create a native Herdr tab and start the harness there. Prints compact JSON
-# {workspace_id,pane_id,tab_id,agent,role,kind,runner,model,effort}.
+# {workspace_id,pane_id,tab_id,agent,role,kind,runner,model,effort,session_id}.
 start_worker_tab() {
   local project="$1" role="$2" runner="$3" label="$4" agent="$5" cwd="$6"
   local kind runner_name model effort ws pane tab created env_line out rc code deadline started=0 msg pane_text tail_json dialog_json extra
+  local opencode_before="" opencode_session="" oc_try=0
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   runner_name="$(printf '%s' "$runner" | jq -r '.name // empty')"
   model="$(printf '%s' "$runner" | jq -r '.model // empty')"
   effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
   [ -n "$kind" ] || die_json "invalid_runner_kind" "runner '$runner_name' has no native kind"
+  [ "$kind" = "opencode" ] && opencode_before="$(opencode_session_ids_for_dir "$cwd")"
   ws="$(ensure_workspace "$project" "$(basename "$project")")"
   local -a env_args=()
   while IFS= read -r env_line; do
@@ -960,13 +1033,26 @@ start_worker_tab() {
       "$(herdr_error_extra "$out" | jq -c --arg kind "$kind" --arg runner "$runner_name" '. + {kind: $kind, runner: $runner}')"
   fi
 
+  if [ "$kind" = "opencode" ]; then
+    while [ "$oc_try" -lt 5 ]; do
+      opencode_session="$(opencode_new_session_id "$cwd" "$opencode_before" || true)"
+      [ -n "$opencode_session" ] && break
+      oc_try=$((oc_try + 1))
+      sleep 0.1 2>/dev/null || sleep 1
+    done
+  fi
+
   jq -nc --arg workspace_id "$ws" --arg pane_id "$pane" --arg tab_id "$tab" \
     --arg agent "$agent" --arg role "$role" --arg kind "$kind" \
     --arg runner "$runner_name" --arg model "$model" --arg effort "$effort" \
+    --arg sid "$opencode_session" \
+    --arg src "$([ -n "$opencode_session" ] && printf opencode || true)" \
     '{workspace_id: $workspace_id, pane_id: $pane_id, tab_id: $tab_id,
       agent: $agent, role: $role, kind: $kind, runner: $runner,
       model: (if $model == "" then null else $model end),
-      effort: (if $effort == "" then null else $effort end)}'
+      effort: (if $effort == "" then null else $effort end),
+      session_id: (if $sid == "" then null else $sid end),
+      session_source: (if $src == "" then null else $src end)}'
 }
 
 agent_state_of() {
@@ -1002,7 +1088,7 @@ pane_has_paste_placeholder() {
 }
 
 send_prompt() {
-  local agent="$1" text="$2" out rc code deadline wait_s now remaining rpc_timeout state
+  local agent="$1" text="$2" kind="${3:-}" out rc code deadline wait_s now remaining rpc_timeout state
   local nonce send_text
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
   send_text="$text
@@ -1010,6 +1096,19 @@ send_prompt() {
 Delivery tag (ignore): $nonce"
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
   case "$BOSS_AGENT_PROMPT_RETRY_S" in ''|*[!0-9]*) wait_s=2 ;; *) wait_s="$BOSS_AGENT_PROMPT_RETRY_S" ;; esac
+  # OpenCode mini accepts the prompt immediately but keeps Herdr's agent
+  # status at idle while the turn runs. Submit without --wait and let
+  # wait_worker_settle follow the OpenCode session timing record instead.
+  if [ "$kind" = "opencode" ]; then
+    out="$(exec 8>&-; herdr agent prompt "$agent" "$send_text" 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
+    die_json "prompt_failed" "sending prompt to $agent failed: $code" \
+      "$(herdr_error_extra "$out")"
+  fi
   while :; do
     now="$(now_ms)"
     remaining=$(( deadline - now ))
@@ -1073,11 +1172,22 @@ Delivery tag (ignore): $nonce"
   die_json "prompt_failed" "prompt did not take effect for $agent within $(( BOSS_AGENT_PROMPT_TIMEOUT_MS / 1000 ))s"
 }
 
-# wait_worker_settle <agent-or-pane> [<timeout-ms>] -- wait until the native
-# agent settles (idle/done/blocked). Minimal stubs without agent get are
-# treated as settled once the prompt call returned.
+# wait_worker_settle <agent-or-pane> [<timeout-ms>] [<kind>] [<session-id>]
+# -- wait until the native agent settles (idle/done/blocked). OpenCode mini
+# keeps Herdr's status idle during a turn, so for kind=opencode with a known
+# session id wait on the OpenCode session timing record instead. Minimal stubs
+# without agent get are treated as settled once the prompt call returned.
 wait_worker_settle() {
-  local target="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" out rc state deadline
+  local target="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" kind="${3:-}" sid="${4:-}"
+  local out rc state deadline
+  if [ "$kind" = "opencode" ] && [ -n "$sid" ]; then
+    local oc_rc=0
+    wait_opencode_settle "$sid" "$timeout" || oc_rc=$?
+    [ "$oc_rc" -eq 0 ] && return 0
+    [ "$oc_rc" -eq 1 ] && return 1
+    # The OpenCode API does not know this id (for example a stub/Herdr-only
+    # session id); fall back to the native Herdr settle wait.
+  fi
   deadline=$(( $(now_ms) + timeout ))
   if out="$(exec 8>&-; herdr agent wait "$target" --until idle --until "done" --until blocked --timeout "$timeout" 2>&1)"; then
     return 0

@@ -188,6 +188,9 @@ case "${1:-} ${2:-}" in
     if [ -n "${HERDR_AGENT_START_LOG:-}" ]; then
       printf '%s\n' "$*" >>"$HERDR_AGENT_START_LOG"
     fi
+    if [ -n "${HERDR_STUB_START_MARKER:-}" ]; then
+      : >"$HERDR_STUB_START_MARKER"
+    fi
     printf '{"result":{}}\n'
     ;;
   "agent wait"|"agent send-keys"|"pane run")
@@ -301,8 +304,22 @@ cat >"$BIN/opencode" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
   --version) printf '%s\n' "${OPENCODE_STUB_VERSION:-opencode v2.1.1}" ;;
+  session)
+    if [ "${2:-}" = "list" ]; then
+      if [ -n "${OPENCODE_STUB_SESSION_ID:-}" ] && { [ -z "${OPENCODE_STUB_SESSION_MARKER:-}" ] || [ -f "$OPENCODE_STUB_SESSION_MARKER" ]; }; then
+        printf '[{"id":"%s","directory":"%s"}]\n' "$OPENCODE_STUB_SESSION_ID" "${OPENCODE_STUB_SESSION_DIR:-$PWD}"
+      else
+        printf '[]\n'
+      fi
+      exit 0
+    fi
+    exit 0
+    ;;
   api)
     if [ "${2:-}" = "get" ]; then
+      if [ -n "${OPENCODE_STUB_API_SCRIPT:-}" ] && [ -x "$OPENCODE_STUB_API_SCRIPT" ]; then
+        exec "$OPENCODE_STUB_API_SCRIPT" "${3:-}"
+      fi
       if [ -n "${OPENCODE_STUB_API_FILE:-}" ] && [ -f "$OPENCODE_STUB_API_FILE" ]; then
         cat "$OPENCODE_STUB_API_FILE"
         exit 0
@@ -708,7 +725,8 @@ out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-session.log" run_boss session --pro
 check_eq "workers: session opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
 oc_session_starts="$(cat "$STUB/start-oc-session.log")"
 check_contains "workers: session opencode --kind" "--kind opencode" "$oc_session_starts"
-check_contains "workers: session opencode exact effort" "--model deepseek/deepseek-flash#max" "$oc_session_starts"
+check_contains "workers: session opencode mini subcommand" "mini --model deepseek/deepseek-flash#max" "$oc_session_starts"
+check_not_contains "workers: session opencode no unsupported --auto" "--auto" "$oc_session_starts"
 out="$(run_boss plan start c1 --project "$P_WORK")"
 check_eq "workers: plan codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
 out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-plan.log" run_boss plan start c1 --project "$P_WORK" --runner opencode)"
@@ -736,7 +754,48 @@ out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-apply.log" run_boss dispatch oc1 --
 check_eq "workers: apply opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
 oc_apply_starts="$(cat "$STUB/start-oc-apply.log")"
 check_contains "workers: apply opencode --kind" "--kind opencode" "$oc_apply_starts"
-check_contains "workers: apply opencode exact effort" "--model deepseek/deepseek-flash#max" "$oc_apply_starts"
+check_contains "workers: apply opencode mini subcommand" "mini --model deepseek/deepseek-flash#max" "$oc_apply_starts"
+check_not_contains "workers: apply opencode no unsupported --auto" "--auto" "$oc_apply_starts"
+# OpenCode mini reports Herdr agent status idle during a turn; verify the
+# session timing wait and no-wait prompt submission path.
+SAVE_STUB_KIND="$STUB"; SAVE_HERDR_LOG="$HERDR_STUB_LOG"; SAVE_HERDR_CWD="$HERDR_STUB_CWD_FILE"
+SAVE_HERDR_ROUND="$HERDR_STUB_ROUND_DIR"; SAVE_HERDR_STARTS="$HERDR_AGENT_START_LOG"
+new_stub_state opencode-settle
+P_OC_SETTLE="$TMP/proj-opencode-settle"
+make_project "$P_OC_SETTLE" "" $'[roles]\napply = "opencode"\nboss = "opencode"'
+seed_change "$P_OC_SETTLE" "oc-settle"
+git -C "$P_OC_SETTLE" add openspec/changes/oc-settle
+git -C "$P_OC_SETTLE" commit -qm "seed oc-settle"
+cat >"$STUB/opencode-api.sh" <<'EOF'
+#!/usr/bin/env bash
+count_file="$OPENCODE_STUB_API_COUNT"
+n=0
+[ -f "$count_file" ] && n="$(cat "$count_file" 2>/dev/null || printf 0)"
+n=$((n + 1))
+printf '%s\n' "$n" >"$count_file"
+now="$(date +%s%3N)"
+if [ "$n" -le 1 ]; then
+  printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "$OPENCODE_STUB_SESSION_ID" "$now" "$((now - 10000))"
+else
+  printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "$OPENCODE_STUB_SESSION_ID" "$now" "$now"
+fi
+EOF
+chmod +x "$STUB/opencode-api.sh"
+out="$(HERDR_STUB_START_MARKER="$STUB/opencode-started" \
+  OPENCODE_STUB_SESSION_ID=ses-oc-settle OPENCODE_STUB_SESSION_MARKER="$STUB/opencode-started" \
+  OPENCODE_STUB_API_SCRIPT="$STUB/opencode-api.sh" OPENCODE_STUB_API_COUNT="$STUB/opencode-api.count" \
+  run_boss dispatch oc-settle --project "$P_OC_SETTLE" --runner opencode)"
+check_eq "workers: opencode settle status" "started" "$(printf '%s' "$out" | jq -r '.status')"
+check_contains "workers: opencode apply completed" "applied" "$(cat "$P_OC_SETTLE/.boss/stub-applied.log" 2>/dev/null || true)"
+check_eq "workers: opencode session id stored" "ses-oc-settle" \
+  "$(run_boss status --project "$P_OC_SETTLE" --json | jq -r '.worker.session_id // .workers.apply.session_id // empty')"
+prompt_log="$(cat "$HERDR_STUB_LOG")"
+check_contains "workers: opencode prompt submitted without wait" "agent prompt apply-oc-settle" "$prompt_log"
+check_eq "workers: opencode prompt omits --wait" "0" \
+  "$(grep -c 'agent prompt apply-oc-settle.*--wait' "$HERDR_STUB_LOG" || true)"
+STUB="$SAVE_STUB_KIND"
+export HERDR_STUB_LOG="$SAVE_HERDR_LOG" HERDR_STUB_CWD_FILE="$SAVE_HERDR_CWD" \
+  HERDR_STUB_ROUND_DIR="$SAVE_HERDR_ROUND" HERDR_AGENT_START_LOG="$SAVE_HERDR_STARTS"
 P_CL_APPLY="$TMP/proj-workers-cl-apply"
 make_project "$P_CL_APPLY"
 seed_change "$P_CL_APPLY" "cl1"
@@ -1555,6 +1614,7 @@ help_text="$(run_boss --help 2>&1)"
 for documented in run stop status queue journal doctor test review session; do
   check_contains "skill/help: $documented documented" "boss $documented" "$help_text"
 done
+if [ -d "$ROOT/openspec/changes/boss-autonomous-loop" ]; then
 # Archive compatibility: main specs stay at their pre-change state until the
 # change is archived, and the deltas apply cleanly (real archive check when the
 # CLI is present; structural delta check always).
@@ -1599,6 +1659,7 @@ else
   # apply: removed target requirements exist today, added requirements do not,
   # and the retired capabilities are declared.
   check_eq "archive compat: structural check without CLI" "0" "$arc"
+fi
 fi
 
 # 14. Version, manifest, generated wrappers and installer in a temporary HOME.
