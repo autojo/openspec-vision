@@ -1,0 +1,97 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 613,
+      "title": "OpenCode apply and session starts drop the declared effort/variant, so model/effort pinning is not applied",
+      "description": "`runner_tab_args` appends `#effort` to an OpenCode model only for `plan` and `review` roles (`elif [ -n \"$effort\" ] && { [ \"$role\" = \"plan\" ] || [ \"$role\" = \"review\" ]; }`, line 613). For `apply` and `session` roles with an OpenCode runner declaring `model = \"deepseek/deepseek-flash\"` and `effort = \"max\"`, the start arguments are only `--auto --model deepseek/deepseek-flash` (verified with a probe against the Herdr stub). This contradicts design.md:130-131 (\"runners declare model/effort explicitly and the configured harness starts with those flags\"), boss/SKILL.md:27 (\"Runner arguments carry the declared model, effort\") and the test fixture config at tests/run.sh:270-293, whose OpenCode API fixture reports `variant: \"max\"`. The only assertion is `--model deepseek/deepseek-flash` at tests/run.sh:572, which matches the prefix and therefore cannot catch the missing suffix. Apply the variant/effort consistently (and decide whether `effort` maps to `#effort` for all roles) and assert the exact model argument including the variant."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 524,
+      "title": "A goal-derived change archives and stops with outcome no_next_change while still reporting a derived next_change",
+      "description": "After archiving a change, `next_after` is computed at line 500 and stored as `.next_change` (line 519), but when the change was derived from the goal and no other queue entries remain, lines 524-526 set `stop_after_change=1`, and lines 543-545 break with `outcome=\"no_next_change\"` even though `next_change_for` just produced a new slug. A probe on a project with `openspec/goal.md` (\"Harden startup checks\") and no queue returned `{\"outcome\":\"no_next_change\",\"next_change\":\"harden-startup-checks-2\"}`, and `boss status` also reported `next_change: harden-startup-checks-2` on an idle state. This contradicts the `boss-autonomous-loop` requirement \"The loop SHALL continue until the operator stops it or no concrete next change can be derived\" (spec.md:125-140) and the no-approval-gate/continue-without-stop scenarios; with `--once` the run also reports `no_next_change` instead of `finished` after archiving one change. `derived_change` in boss_state.py:238-269 keeps producing `-2`, `-3`, ... for the same goal, so the runtime cannot distinguish \"another concrete gap\" from a duplicate slug. Either continue deriving meaningful changes while a goal exists (and report `finished` when `--max-changes`/`--once` stops it) or report that no next change is derivable and keep `next_change` null so state and output are consistent."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 257,
+      "title": "Starting or resuming a change in a dirty checkout sweeps unrelated uncommitted work into the change commit",
+      "description": "There is no working-tree cleanliness check anywhere in the loop: `cmd_run` calls `git_ensure_change_branch` (line 257, boss-lib.sh:1628-1651) and the commit phase calls `git_commit_all` (boss-lib.sh:1653-1669), which runs `git add -A` and commits everything except `.boss` and `boss.toml`. If the operator has uncommitted edits in the checkout when a run starts (or after a crash leaves a dirty tree), `git checkout -b boss/<change> <base>` carries those edits onto the change branch, `feat(boss): apply <change>` commits them, and `archive_change_and_merge` fast-forwards them into the base branch. design.md:146-149 explicitly names this risk and says \"resume checks the branch and working tree before continuing, and stop at a safe boundary rather than discarding work\", but no such check exists. Refuse or pause when the checkout is dirty before creating a new change branch (while still allowing the recorded change branch's own partial work to resume)."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1344,
+      "title": "boss stop cannot stop a running loop (and status reports no lock) when flock is unavailable",
+      "description": "The no-flock fallback for the project run lock acquires `.boss/run.lock.d` as a directory (lines 1320-1331) and releases that directory (lines 1338-1340), but `run_lock_held` checks `[ -f \"$lock\" ]` for `.boss/run.lock` and, without `flock`, returns 0 (\"held\") only if that file exists (lines 1346-1348). The fallback never creates `.boss/run.lock`, so during a fallback-held run `run_lock_held` returns false. `cmd_stop` (boss-run.sh:64-76) then takes the \"not held\" branch, deletes the stop file it just wrote (line 71), and sets `stop_requested=false` in state (line 73); the active loop's `stop_requested_now` checks that stop file and state flag (boss-run.sh:5-10), so it never sees the stop and keeps running. `boss status` lock.held is also false. macOS does not ship flock(1) by default, and install.sh/README do not require flock (the suite lock at least fails explicitly when flock is missing). Make `run_lock_held` use the same sentinel path as the fallback (or check the pid directory) and add a no-flock test."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/specs/codex-native-runner/spec.md",
+      "line": 131,
+      "title": "codex-native-runner spec still requires a provider gate and policy_check that the slim runtime removed",
+      "description": "This change edited `openspec/specs/codex-native-runner/spec.md` but left the `Provider gate applies` scenario (lines 131-134: \"THEN dispatch applies the existing provider gate\") and the `Codex policy and doctor boundary` requirement/scenarios (lines 165-181: `policy_check` for deny patterns reports `unavailable`/`off`). The new runtime has no provider gate and no `policy_check` (grep finds no implementation), and `validate_config_json` rejects `[model_providers]` as `legacy_config`; runner policy/deny fields are not enforced or reported. The spec is therefore unsatisfiable and misleading. Update the codex-native-runner spec to match the new permission/model boundary (as design.md:128-135 describes), or retain/implement the removed behavior."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-autonomous-loop/specs/boss-project-config/spec.md",
+      "line": 33,
+      "title": "The change cannot be archived with openspec archive as required by the workflow follow-up",
+      "description": "The implementation copied the ADDED requirements into the main specs and deleted the target specs for the REMOVED deltas, so the delta is already applied while the change is still active. Running `openspec archive boss-autonomous-loop --yes --json` in a temporary copy fails with `error code \"archive_spec_update_failed\": boss-project-config ADDED failed for header \"### Requirement: Slim project configuration schema\" - already exists` (no files changed). `openspec validate --all --strict` also prints INFO notes that archive would refuse the deltas: the same boss-project-config ADDED conflict and `target spec does not exist` for acp-runner and boss-worktrees. The change's Workflow follow-up says to archive this change after merge; that command fails as committed. Either leave main specs for archive (or use `--skip-specs`) and record the archive procedure, or reconcile the delta/main specs before the follow-up."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 124,
+      "title": "A failing openspec archive is downgraded to a manual mv and the loop archives the change anyway",
+      "description": "`archive_change_and_merge` runs `openspec archive \"$change\" --yes`, but any non-zero exit is only logged (lines 124-127); if the change directory is still present, lines 131-136 move it to `openspec/changes/archive/...` and continue committing, merging and reporting `status: archived`. A real OpenSpec validation/archive refusal (for example the active change failing spec validation) is therefore bypassed silently and the loop continues instead of stopping for inspection. Treat a failed `openspec archive` as an error (or restrict the mv fallback to an explicitly missing CLI) and cover the failing-archive path in tests."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss",
+      "line": 153,
+      "title": "boss init ignores pytest.ini because of shell &&/|| precedence",
+      "description": "The condition is `[ -f \"$project/pytest.ini\" ] || [ -f \"$project/pyproject.toml\" ] && grep -q pytest \"$project/pyproject.toml\"`. Bash parses `A || B && C` as `(A || B) && C`, so a project with only `pytest.ini` (or a pytest config in setup.cfg) evaluates the grep against the missing pyproject.toml and generates no `[tests]` section at all. Verified by probing `boss init --project` on a directory containing only `openspec/` and an empty `pytest.ini`: the generated boss.toml had no `[tests]`. Group the clauses so `pytest.ini` alone selects `pytest`, and add an init fixture for it."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 131,
+      "title": "Runner commit setting is documented and validated but never used",
+      "description": "README.md:131 documents `commit` as `explorer` (default) or `agent`, and `validate_config_json` accepts both values (runtime/bin/boss-lib.sh:333-334), but no runtime code reads `.commit`: `compose_apply_prompt` unconditionally emits `Commit policy: do not commit; the boss commits tested work.` (boss-lib.sh:747). A project configuring `commit = \"agent\"` gets the opposite instruction, so the documented field is a no-op and user-visible documentation is wrong. Either implement the field in prompt composition or remove it from the README/schema."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 280,
+      "title": "Exploration gate accepts a change without design.md though the spec requires exploration to write design",
+      "description": "`artifacts_ready` checks only `proposal.md`, `tasks.md` and `specs/*.md`/`specs.md` (lines 280-289), and `artifacts_ready_json.ready` is `($proposal and $specs and $tasks)` (lines 299-300), even though it computes `design`. The `boss-autonomous-loop` Per-change exploration requirement says the boss SHALL \"create or update its proposal, specs, design and tasks\" (openspec/specs/boss-autonomous-loop/spec.md:51-61), and design.md:90-92 lists proposal/specs/design/tasks. A plan worker that omits design.md is treated as complete and apply starts. Require design.md in both `artifacts_ready` and `ready` (or state explicitly that design is optional for small changes and update the spec)."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1156,
+      "title": "Model verification reports effort confirmed when the record has no effort, and fabricates effort_confirmed from the declaration",
+      "description": "`confirm` only flags an effort mismatch when the record actually names an effort (`if effort_declared and effort and effort != effort_declared`, runtime/lib/boss_model.py:612-615); a readable record with the right model but no effort field stays `confirmed`. `verify_worker_model` then sets `effort_confirmed` to the declared effort when the record's effort is null (boss-lib.sh:1156), so state reports `confirmed`/`effort_confirmed: \"max\"` even though the harness record did not confirm the effort. That conflicts with the design's \"without fabricating confirmation\" / task 3.2 effort verification expectations and the README's confirmed/mismatch/unverifiable semantics. Report an unverified effort explicitly (for example unverifiable for effort or keep effort_confirmed null) when the record does not name it, and add a fixture with a matching model and missing effort."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 570,
+      "title": "The Codex bypass test asserts the model flag a second time and cannot fail on bypass/sandbox regressions",
+      "description": "`check_contains \"workers: codex bypass or explicit sandbox\" \"--model gpt-6.2-sol\" \"$starts\"` repeats the assertion from line 567 with the same needle. It never checks `--dangerously-bypass-approvals-and-sandbox` or an explicit sandbox/approval flag taking precedence, so a regression in `codex_start_args` (still required by openspec/specs/codex-native-runner/spec.md:72-100) would not fail the suite. Add a default-bypass start assertion and an explicit `-s`/`--sandbox` precedence fixture as the old suite had."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 609,
+      "title": "Task 3.2 claims readable/missing/unknown/mismatch fixtures for all three harnesses, but Claude mismatch/unknown and OpenCode unknown are untested",
+      "description": "The model verification block (tests/run.sh:578-649) covers Codex confirmed/missing/unknown/mismatch, Claude confirmed/missing only, and OpenCode confirmed/missing/mismatch only (and the first OpenCode mismatch dispatch at lines 640-641 runs before its fixture file is created at line 642; its output is discarded). Task 3.2 (tasks.md:41-44) is checked off claiming readable, missing, unknown and mismatch fixtures for all three harnesses. The Codex `unknown` fixture at lines 621-624 also has no session id matching `ses-stub`, so it exercises the \"no candidate\" branch rather than unknown-format parsing inside a matched session record. Add the missing Claude mismatch/unknown and OpenCode unknown fixtures and bind the unknown fixtures to the agent session."
+    }
+  ],
+  "reviewed_sha": "f04b55d8f2b524114b7504a62bcfba38404f0e09"
+}
