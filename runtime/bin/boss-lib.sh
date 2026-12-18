@@ -1163,9 +1163,9 @@ verify_worker_model() {
       confirmed: (if $declared != "" and ($r.status // "") == "confirmed" then ($r.model // $declared) else null end),
       effort_confirmed: (if ($r.status // "") == "confirmed" and ($r.effort // null) != null then $r.effort else null end),
       effort_status: (if $effort == "" then (if ($r.effort // null) != null then "reported" else "not_declared" end)
-                      elif ($r.status // "") == "mismatch" and ($r.effort // null) != null and $r.effort != $effort then "mismatch"
-                      elif ($r.status // "") == "confirmed" and ($r.effort // null) != null and $r.effort == $effort then "confirmed"
-                      else "unverifiable" end),
+                      elif ($r.effort // null) == null then "unverifiable"
+                      elif $r.effort == $effort then "confirmed"
+                      else "mismatch" end),
       effort_actual: ($r.effort // null),
       actual: ($r.model // null),
       source: ($r.source // null),
@@ -1755,15 +1755,92 @@ dirty_unowned_paths_json() {
     | map(select(. as $p | ($owned | index($p)) == null))'
 }
 
-# state_refresh_owned_paths <project> -- record the active change's own dirty
-# work paths so a resume or commit guard can distinguish it from unrelated
-# operator edits.
-state_refresh_owned_paths() {
-  local project="$1" paths_json
+# worker_dirty_snapshot_json <project> -- map of non-exempt dirty paths to their
+# content fingerprint, used to attribute only the files a worker turn changed.
+worker_dirty_snapshot_json() {
+  local project="$1"
+  python3 - "$project" <<'PY'
+import hashlib, json, os, subprocess, sys
+project = sys.argv[1]
+try:
+    proc = subprocess.run(
+        ["git", "-C", project, "status", "--porcelain", "-z", "--untracked-files=all"],
+        capture_output=True, text=True,
+    )
+    out = proc.stdout
+except OSError:
+    print("{}")
+    sys.exit(0)
+parts = out.split("\0")
+paths = []
+i = 0
+while i < len(parts):
+    entry = parts[i]
+    i += 1
+    if not entry:
+        continue
+    code = entry[:2]
+    path = entry[3:]
+    if code[:1] in ("R", "C") or code[1:2] in ("R", "C"):
+        if i < len(parts):
+            i += 1
+    paths.append(path)
+
+def exempt(p):
+    return (p.startswith("openspec/") or p.startswith("reviews/")
+            or p.startswith(".boss/") or p in ("boss.toml", ".gitignore"))
+
+result = {}
+for path in sorted(set(paths)):
+    if exempt(path):
+        continue
+    full = os.path.join(project, path)
+    try:
+        if os.path.isfile(full):
+            with open(full, "rb") as fh:
+                result[path] = hashlib.sha1(fh.read()).hexdigest()
+        elif os.path.isdir(full):
+            result[path] = "dir"
+        else:
+            result[path] = "missing"
+    except OSError:
+        result[path] = "unreadable"
+print(json.dumps(result, separators=(",", ":")))
+PY
+}
+
+# state_begin_worker_turn <project> -- snapshot the dirty working tree before a
+# worker prompt so the worker's edits can be attributed exactly to that turn.
+state_begin_worker_turn() {
+  local project="$1" snapshot
   [ -f "$(state_file_for "$project")" ] || return 0
-  paths_json="$(git_unrelated_dirty_paths "$project" | jq -Rsc 'split("\n") | map(select(length > 0))' 2>/dev/null || printf '[]')"
+  snapshot="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
   state_update "$project" '
-    .active = ((.active // {}) + {owned_paths: (((.active.owned_paths // []) + $paths) | unique)})
+    .active = ((.active // {}) + {
+      turn_baseline: {dirty: $dirty, owned: (.active.owned_paths // [])}
+    })
     | .updated_at = $at
-  ' --argjson paths "$paths_json" --arg at "$(now_iso)" 2>/dev/null || true
+  ' --argjson dirty "$snapshot" --arg at "$(now_iso)" 2>/dev/null || true
+}
+
+# state_finish_worker_turn <project> -- attribute only paths changed during the
+# worker turn (plus still-dirty previously owned paths) and reset owned_paths
+# to that worker-dirty set. Safe to call on crash recovery when a baseline was
+# persisted before the worker prompt.
+state_finish_worker_turn() {
+  local project="$1" baseline current
+  [ -f "$(state_file_for "$project")" ] || return 0
+  baseline="$(state_read_json "$project" | jq -c '.active.turn_baseline // empty' 2>/dev/null || true)"
+  [ -n "$baseline" ] && [ "$baseline" != "null" ] || return 0
+  current="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
+  state_update "$project" '
+    ($b.dirty // {}) as $base
+    | ($b.owned // []) as $prev
+    | ($c | keys) as $curpaths
+    | ($curpaths | map(select(. as $p |
+        (($base | has($p) | not) or ($base[$p] != $c[$p]))))) as $changed
+    | ([ $prev[] | select(. as $p | ($curpaths | index($p)) != null) ] + $changed | unique) as $owned
+    | .active = ((.active // {}) + {owned_paths: $owned, turn_baseline: null})
+    | .updated_at = $at
+  ' --argjson b "$baseline" --argjson c "$current" --arg at "$(now_iso)" 2>/dev/null || true
 }

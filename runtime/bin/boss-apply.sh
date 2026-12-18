@@ -217,12 +217,14 @@ cmd_dispatch() {
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   [ -n "$worker_started" ] || worker_started="$started_at"
+  state_begin_worker_turn "$project"
   send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt"
   send_prompt_rc=$?
   [ "$send_prompt_rc" -eq 0 ] || exit 1
   model_result="null"
   if [ "$no_wait" -ne 1 ]; then
     wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')"
+    state_finish_worker_turn "$project"
     local worker_pane session_id
     worker_pane="$(printf '%s' "$worker" | jq -r '.pane_id')"
     session_id="$(agent_session_of "$worker_pane")"
@@ -230,7 +232,6 @@ cmd_dispatch() {
       state_update "$project" '.workers.apply.session_id = $sid | .worker.session_id = $sid' --arg sid "$session_id"
     fi
     model_result="$(verify_worker_model "$project" apply "$runner" "$worker_started" "$session_id")" || model_result="null"
-    state_refresh_owned_paths "$project"
   fi
   state="$(state_read_json "$project")"
   journal_append "$project" "apply worker $(printf '%s' "$worker" | jq -r '.agent') started for $change (kind $(printf '%s' "$runner" | jq -r '.kind'))"
@@ -280,9 +281,11 @@ run_apply_prompt() {
   local agent worker worker_started session_id model_result
   agent="$(apply_agent_name "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
+  state_begin_worker_turn "$project"
   send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt"
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')"
+  state_finish_worker_turn "$project"
   session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
   if [ -n "$session_id" ]; then
     state_update "$project" '.workers.apply.session_id = $sid | .worker.session_id = $sid' --arg sid "$session_id"
@@ -295,6 +298,7 @@ artifacts_ready() {
   local project="$1" change="$2" dir
   dir="$project/openspec/changes/$change"
   [ -f "$dir/proposal.md" ] || return 1
+  [ -f "$dir/design.md" ] || return 1
   [ -f "$dir/tasks.md" ] || return 1
   if [ -d "$dir/specs" ] && find "$dir/specs" -type f -name '*.md' 2>/dev/null | grep -q .; then
     return 0
@@ -311,5 +315,5 @@ artifacts_ready_json() {
     --argjson design "$([ -f "$dir/design.md" ] && printf true || printf false)" \
     --argjson tasks "$([ -f "$dir/tasks.md" ] && printf true || printf false)" \
     '{dir: $dir, proposal: $proposal, specs: $specs, design: $design, tasks: $tasks,
-      ready: ($proposal and $specs and $tasks)}'
+      ready: ($proposal and $specs and $design and $tasks)}'
 }

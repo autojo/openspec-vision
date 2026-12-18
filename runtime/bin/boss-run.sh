@@ -37,7 +37,6 @@ pause_change() {
 
 honor_stop() {
   local project="$1" active phase result
-  state_refresh_owned_paths "$project"
   rm -f "$(stop_file_for "$project")" 2>/dev/null || true
   state_update "$project" '.paused = true | .stop_requested = false | .status = "paused" | .updated_at = $at' --arg at "$(now_iso)"
   active="$(state_read_json "$project" | jq -r '.active_change // .active.change // empty')"
@@ -182,6 +181,9 @@ cmd_run() {
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
   BOSS_RUN_PROJECT="$project"
+  # A crash during a worker turn leaves its baseline in state; adopt only the
+  # files changed during that turn before checking the working tree.
+  state_finish_worker_turn "$project"
   # Refuse/pause a resumed active change when unrelated uncommitted work
   # exists; only the active change's own recorded work is allowed.
   project_state="$(state_read_json "$project")"
@@ -374,7 +376,6 @@ cmd_run() {
           test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
           apply_prompt="$(compose_apply_prompt "$project" "$active" "$apply_runner" "$branch" "$test_cmd")"
           model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt")" || exit 1
-          state_refresh_owned_paths "$project"
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -394,7 +395,6 @@ cmd_run() {
           set_state_phase "$project" test
           test_out="$(exec 8>&-; test_gate_execute "$project" "$active" test)" || test_rc=$?
           test_rc="${test_rc:-0}"
-          state_refresh_owned_paths "$project"
           if [ -z "$test_out" ]; then
             die_json "test_gate_failed" "test gate could not run for $active"
           fi
@@ -424,7 +424,6 @@ cmd_run() {
             fix_prompt="$(compose_test_fix_prompt "$active" "$test_result" "$test_count" "$test_tail" "$(printf '%s' "$test_out" | jq -r '.command')")"
             journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1)))"
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
-            state_refresh_owned_paths "$project"
             state_update "$project" '.apply_fix_rounds = ((.apply_fix_rounds // 0) + 1) | .updated_at = $at' --arg at "$(now_iso)"
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
@@ -451,7 +450,7 @@ cmd_run() {
           fi
           commit_sha="$(git_commit_all "$project" "feat(boss): apply $active")" || die_json "commit_failed" "could not commit the applied change $active"
           [ -n "$commit_sha" ] || commit_sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
-          state_update "$project" '.last_result = {status: "committed", change: $c, commit: $s, at: $at} | .updated_at = $at' \
+          state_update "$project" '.last_result = {status: "committed", change: $c, commit: $s, at: $at} | .active.owned_paths = [] | .active.turn_baseline = null | .updated_at = $at' \
             --arg c "$active" --arg s "$commit_sha" --arg at "$(now_iso)"
           journal_append "$project" "committed change $active on $(printf '%s' "$commit_sha" | cut -c1-7)"
           if [ -n "$(review_runner_configured "$project" 2>/dev/null || true)" ]; then
@@ -503,7 +502,6 @@ cmd_run() {
             fix_prompt="$(compose_review_fix_prompt "$active" "$finding_text")"
             journal_append "$project" "returning review findings for $active to the apply worker"
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
-            state_refresh_owned_paths "$project"
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"

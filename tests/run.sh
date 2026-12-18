@@ -215,7 +215,9 @@ case "${1:-} ${2:-}" in
         if [ "${HERDR_NO_ARTIFACTS:-0}" != "1" ]; then
           mkdir -p "$PWD/openspec/changes/$change/specs/core"
           printf '# Proposal %s\n' "$change" >"$PWD/openspec/changes/$change/proposal.md"
-          printf '# Design %s\n' "$change" >"$PWD/openspec/changes/$change/design.md"
+          if [ "${HERDR_NO_DESIGN:-0}" != "1" ]; then
+            printf '# Design %s\n' "$change" >"$PWD/openspec/changes/$change/design.md"
+          fi
           printf '# Spec\n' >"$PWD/openspec/changes/$change/specs/core/spec.md"
           printf -- '- [ ] 1.1 Implement it\n' >"$PWD/openspec/changes/$change/tasks.md"
         fi
@@ -249,6 +251,9 @@ case "${1:-} ${2:-}" in
         ;;
       *"Independently review"*)
         printf 'review\n' >>"$log_file"
+        if [ -n "${HERDR_REVIEW_OPERATOR_EDIT:-}" ]; then
+          printf 'operator late edit\n' >>"$PWD/$HERDR_REVIEW_OPERATOR_EDIT"
+        fi
         sha="$(git rev-parse HEAD 2>/dev/null || printf unknown)"
         n=0
         [ -f "$round_dir/review-count" ] && n="$(cat "$round_dir/review-count" 2>/dev/null || printf 0)"
@@ -883,17 +888,23 @@ out="$(env BOSS_CODEX_SESSIONS_DIR="$STUB/codex" HERDR_STUB_SESSION_ID=ses-misma
 check_eq "model codex: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model codex: mismatch confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
 check_eq "model codex: mismatch actual" "other-model" "$(printf '%s' "$out" | jq -r '.model.actual')"
+check_eq "model codex: mismatch effort_status independent" "mismatch" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "model codex: raw mismatch effort_status independent" "mismatch" "$(printf '%s' "$out" | jq -r '.model_verification.effort_status')"
 mkdir -p "$STUB/claude-mismatch"
 printf '{"type":"assistant","sessionId":"ses-mismatch","message":{"model":"other-claude"}}\n' >"$STUB/claude-mismatch/ses-mismatch.jsonl"
 reset_project_branch m1
 out="$(env BOSS_CLAUDE_PROJECTS_DIR="$STUB/claude-mismatch" HERDR_STUB_SESSION_ID=ses-mismatch PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner claude)"
 check_eq "model claude: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model claude: mismatch actual" "other-claude" "$(printf '%s' "$out" | jq -r '.model.actual')"
+check_eq "model claude: mismatch missing effort unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model_verification.effort_status')"
+check_eq "model claude: mismatch state effort unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
 printf '{"model":{"id":"other/model"},"variant":"max"}\n' >"$STUB/opencode-mismatch.json"
 reset_project_branch m1
 out="$(env OPENCODE_STUB_API_FILE="$STUB/opencode-mismatch.json" PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner opencode)"
 check_eq "model opencode: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model opencode: mismatch actual" "other/model" "$(printf '%s' "$out" | jq -r '.model.actual')"
+check_eq "model opencode: mismatch effort stays confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model_verification.effort_status')"
+check_eq "model opencode: mismatch state effort confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
 # model list reports pinned + provider/vendor/billing metadata for Codex.
 out="$(run_boss model list --project "$P_MODEL" --json)"
 check_eq "model list: codex pinned" "true" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .pinned')"
@@ -1005,6 +1016,20 @@ sed -i 's|^command = .*|command = "echo ok"|' "$P_TEST/boss.toml"
 out="$(run_boss_fail test --project "$P_TEST" --json)"; rc=$?
 check_eq "boss test: zero tests fails" "1" "$rc"
 check_contains "boss test: zero_tests result" "zero_tests" "$out"
+
+# 9b. Exploration must write design.md before apply starts.
+new_stub_state no-design
+P_NODESIGN="$TMP/proj-no-design"
+make_project "$P_NODESIGN"
+printf -- '- [ ] design-one — pending\n' >"$P_NODESIGN/openspec/queue.md"
+out="$(HERDR_NO_DESIGN=1 run_boss run --project "$P_NODESIGN" --once --json)"
+check_eq "no design: outcome artifacts_missing" "artifacts_missing" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "no design: active kept" "design-one" "$(printf '%s' "$out" | jq -r '.active_change')"
+check_eq "no design: phase explore" "explore" "$(printf '%s' "$out" | jq -r '.phase')"
+check_eq "no design: ready false" "false" "$(printf '%s' "$out" | jq -r '.last_result.artifacts.ready')"
+check_eq "no design: design false" "false" "$(printf '%s' "$out" | jq -r '.last_result.artifacts.design')"
+check_eq "no design: apply never started" "0" "$(grep -c '^apply$' "$HERDR_STUB_LOG" || true)"
+check_eq "no design: nothing archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
 
 # 10. One active change; second dispatch refused; goal-derived continuation.
 new_stub_state serial
@@ -1200,12 +1225,13 @@ env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TM
   >"$STUB/resume-run.out" 2>"$STUB/resume-run.err" &
 rpid=$!
 wait_for '[ -f "$P_RESUME/.boss/state.json" ] && [ "$(jq -r ".phase // empty" "$P_RESUME/.boss/state.json")" = test ]'
+printf 'operator edit\n' >"$P_RESUME/operator.txt"
 run_boss stop --project "$P_RESUME" --json >"$STUB/resume-stop.json"
 wait "$rpid" 2>/dev/null || true
 resume_state="$(cat "$P_RESUME/.boss/state.json")"
 check_eq "resumed dirty: stop paused" "true" "$(printf '%s' "$resume_state" | jq -r '.paused')"
 check_eq "resumed dirty: owned path recorded" "1" "$(printf '%s' "$resume_state" | jq -r '(.active.owned_paths // []) | index("src.txt") != null | if . then "1" else "0" end')"
-printf 'operator edit\n' >"$P_RESUME/operator.txt"
+check_eq "resumed dirty: pre-stop operator file not adopted" "0" "$(printf '%s' "$resume_state" | jq -r '(.active.owned_paths // []) | index("operator.txt") != null | if . then "1" else "0" end')"
 out="$(run_boss run --project "$P_RESUME" --once --json)"
 check_eq "resumed dirty: unrelated edit pauses" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "resumed dirty: active kept" "resume-one" "$(printf '%s' "$out" | jq -r '.active_change')"
@@ -1218,6 +1244,70 @@ check_eq "resumed dirty: own work resumes and archives" "finished" "$(printf '%s
 check_eq "resumed dirty: archived one" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
 resume_base="$(git -C "$P_RESUME" branch --show-current)"
 check_contains "resumed dirty: own work merged" "worker-edit" "$(git -C "$P_RESUME" show "$resume_base:src.txt")"
+
+# 11g. Crash after a tracked worker edit: resume adopts that turn's edit
+# instead of pausing dirty_workspace.
+new_stub_state crash-dirty
+P_CRASH_DIRTY="$TMP/proj-crash-dirty"
+make_project "$P_CRASH_DIRTY"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_CRASH_DIRTY/boss.toml"
+printf 'base\n' >"$P_CRASH_DIRTY/src.txt"
+git -C "$P_CRASH_DIRTY" add src.txt
+git -C "$P_CRASH_DIRTY" commit -qm "add src"
+printf -- '- [ ] crash-dirty — pending\n' >"$P_CRASH_DIRTY/openspec/queue.md"
+env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  HERDR_APPLY_EDIT_FILE=src.txt HERDR_APPLY_SLEEP_S=5 \
+  bash "$ROOT/runtime/bin/boss" run --project "$P_CRASH_DIRTY" --once >"$STUB/crashd.out" 2>"$STUB/crashd.err" &
+cdpid=$!
+wait_for '[ -f "$P_CRASH_DIRTY/.boss/state.json" ] && [ "$(jq -r ".phase // empty" "$P_CRASH_DIRTY/.boss/state.json")" = apply ] && grep -q worker-edit "$P_CRASH_DIRTY/src.txt"'
+kill -9 "$cdpid" 2>/dev/null || true
+wait "$cdpid" 2>/dev/null || true
+sleep 0.2
+check_eq "crash dirty: turn baseline persisted" "true" "$(jq -r '(.active.turn_baseline // null) != null' "$P_CRASH_DIRTY/.boss/state.json")"
+out="$(HERDR_APPLY_EDIT_FILE=src.txt HERDR_APPLY_SLEEP_S=0 run_boss run --project "$P_CRASH_DIRTY" --once --json)"
+check_eq "crash dirty: resumed not dirty_workspace" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "crash dirty: archived one" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_contains "crash dirty: worker edit merged" "worker-edit" "$(git -C "$P_CRASH_DIRTY" show "$(git -C "$P_CRASH_DIRTY" branch --show-current):src.txt")"
+
+# 11h. Operator edit during a multi-change run pauses before the commit and
+# leaves the next change pending.
+new_stub_state multi-dirty
+P_MULTI="$TMP/proj-multi-dirty"
+make_project "$P_MULTI"
+sed -i 's|^command = .*|command = "sleep 3; echo 2 passed, 0 failed"|' "$P_MULTI/boss.toml"
+printf -- '- [ ] multi-a — pending\n- [ ] multi-b — pending\n' >"$P_MULTI/openspec/queue.md"
+env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  bash "$ROOT/runtime/bin/boss" run --project "$P_MULTI" --json >"$STUB/multi.out" 2>"$STUB/multi.err" &
+mpid=$!
+wait_for '[ -f "$P_MULTI/.boss/state.json" ] && [ "$(jq -r ".phase // empty" "$P_MULTI/.boss/state.json")" = test ]'
+printf 'operator mid-run edit\n' >"$P_MULTI/operator-midrun.txt"
+wait "$mpid" 2>/dev/null || true
+multi_out="$(cat "$STUB/multi.out")"
+check_eq "multi dirty: outcome dirty_workspace" "dirty_workspace" "$(printf '%s' "$multi_out" | jq -r '.outcome')"
+check_eq "multi dirty: active kept" "multi-a" "$(printf '%s' "$multi_out" | jq -r '.active_change')"
+check_eq "multi dirty: not archived" "0" "$(printf '%s' "$multi_out" | jq -r '.archived | length')"
+check_contains "multi dirty: operator file kept" "operator mid-run edit" "$(cat "$P_MULTI/operator-midrun.txt")"
+check_eq "multi dirty: no second branch" "0" "$(git -C "$P_MULTI" branch --format='%(refname:short)' | grep -c '^boss/multi-b$' || true)"
+check_contains "multi dirty: second change pending" "multi-b" "$(cat "$P_MULTI/openspec/queue.md")"
+
+# 11i. Stale ownership after commit: an operator edit to a previously
+# worker-owned file is not exempt on the next gate/archive check.
+new_stub_state stale-ownership
+P_STALE="$TMP/proj-stale-ownership"
+make_project "$P_STALE" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_STALE/boss.toml"
+printf 'base\n' >"$P_STALE/src.txt"
+git -C "$P_STALE" add src.txt
+git -C "$P_STALE" commit -qm "add src"
+printf -- '- [ ] stale-one — pending\n' >"$P_STALE/openspec/queue.md"
+out="$(HERDR_APPLY_EDIT_FILE=src.txt HERDR_REVIEW_OPERATOR_EDIT=src.txt run_boss run --project "$P_STALE" --once --json)"
+check_eq "stale ownership: outcome dirty_workspace" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "stale ownership: active kept" "stale-one" "$(printf '%s' "$out" | jq -r '.active_change')"
+check_eq "stale ownership: phase archive" "archive" "$(printf '%s' "$out" | jq -r '.phase')"
+check_eq "stale ownership: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_contains "stale ownership: operator edit kept" "operator late edit" "$(cat "$P_STALE/src.txt")"
+stale_base="$(git -C "$P_STALE" rev-parse --verify --quiet master 2>/dev/null || git -C "$P_STALE" rev-parse --verify HEAD~1)"
+check_not_contains "stale ownership: operator edit not on base" "operator late edit" "$(git -C "$P_STALE" show "$stale_base:src.txt")"
 
 # 12. Two changes through archive and continuation, stop after two.
 new_stub_state two

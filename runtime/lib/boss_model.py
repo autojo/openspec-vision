@@ -588,6 +588,14 @@ def read_opencode_record(session_id: str) -> dict:
     )
 
 
+def effort_status_for(effort_declared: str | None, effort: str | None) -> str:
+    if not effort_declared:
+        return "reported" if effort is not None else "not_declared"
+    if effort is None:
+        return "unverifiable"
+    return "confirmed" if effort == effort_declared else "mismatch"
+
+
 def confirm(
     declared: str | None,
     effort_declared: str | None,
@@ -607,6 +615,7 @@ def confirm(
         return record
     model = record.get("model")
     effort = record.get("effort")
+    record["effort_status"] = effort_status_for(effort_declared, effort)
     matched_alias = False
     if model != declared:
         patterns = expect if isinstance(expect, list) else []
@@ -617,22 +626,13 @@ def confirm(
             matched_alias = True
         else:
             record["status"] = "mismatch"
-            record["effort_status"] = "mismatch" if effort_declared and effort is not None else "unverifiable"
             record["message"] = f"declared model {declared!r}, the session record names {model!r}"
             return record
     if effort_declared and effort and effort != effort_declared:
         record["status"] = "mismatch"
-        record["effort_status"] = "mismatch"
         record["message"] = f"declared effort {effort_declared!r}, the session record names {effort!r}"
         return record
     record["status"] = "confirmed"
-    if effort_declared:
-        if effort is None:
-            record["effort_status"] = "unverifiable"
-        else:
-            record["effort_status"] = "confirmed"
-    else:
-        record["effort_status"] = "reported" if effort is not None else "not_declared"
     if matched_alias:
         record["message"] = (
             f"declared model {declared!r} matched {model!r} via expect; "
