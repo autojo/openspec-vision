@@ -1,0 +1,48 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1722,
+      "title": "boss init dirties .gitignore, so the new dirty-workspace guard pauses the first boss run",
+      "description": "`boss init` calls `ensure_project_ignores` (runtime/bin/boss:151, runtime/bin/boss-lib.sh:1257-1264), which appends `.boss/` and/or `boss.toml` to `.gitignore`. The new dirty check filters `openspec/*`, `reviews/*`, `.boss/*` and `boss.toml` but not `.gitignore` (runtime/bin/boss-lib.sh:1721-1723). In a repository with an existing tracked (or untracked) `.gitignore`, the documented `boss init --project ...` then `boss run` flow immediately pauses with `outcome: dirty_workspace` and `paths: [\".gitignore\"]` (reproduced on a clean temp Git project). The operator must make an undocumented extra commit of the file boss just modified before the loop will start. Treat the `.gitignore` entries written by `ensure_project_ignores` as boss-owned, or document and test the required commit after init."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 186,
+      "title": "Dirty-workspace guard runs only once per process and is skipped for resumed active changes, so unrelated edits can still be committed",
+      "description": "The check at runtime/bin/boss-run.sh:186-200 runs only before the outer loop and only when no active change is recorded. It is not repeated before the next change branch is created inside the loop (runtime/bin/boss-run.sh:263) and is deliberately skipped whenever `.active_change` is present. `git_commit_all` still runs `git add -A` for everything except `.boss` and `boss.toml` (runtime/bin/boss-lib.sh:1688-1692). Therefore an operator edit made while a long multi-change run is active, or made while the loop is paused/crashed with a recorded active change, is still swept into the next apply/archive commit and merged into the base branch. The safety guard needs to run before each new change branch (excluding only the active change's own recorded work when resuming) and have a fixture for a dirty second change or resumed change."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-model.sh",
+      "line": 97,
+      "title": "boss model check default output does not report provider, vendor or billing metadata",
+      "description": "The new `codex-native-runner` delta requires that `boss model list` and `boss model check` report the `[models]` provider, vendor and billing metadata for the runner (openspec/changes/boss-autonomous-loop/specs/codex-native-runner/spec.md:32-37). The JSON output of `boss model check` now includes all three fields, but the default human output at runtime/bin/boss-model.sh:97 prints only `runner: codex (ok)` (verified with a temp project containing a catalog entry: `runner: codex (ok)`). The added tests only assert the `--json` output. Either include provider/vendor/billing in the text output or scope the spec requirement and tests to JSON output."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/specs/boss-skill/spec.md",
+      "line": 4,
+      "title": "Archiving the change leaves a stale boss-skill Purpose that still claims vision, missions and a shared run procedure",
+      "description": "The `boss-skill` delta (openspec/changes/boss-autonomous-loop/specs/boss-skill/spec.md) replaces all requirements and adds new ones, but it has no Purpose update. Running `openspec archive boss-autonomous-loop --yes` on a temp copy leaves the main Purpose text at openspec/specs/boss-skill/spec.md:3-6: \"runs OpenSpec changes and missions ... shipped from the same repository as the vision skill and driven by one shared run procedure.\" That contradicts the new Single boss skill requirement, task 5.2/5.3's claim that no active spec retains the vision skill or missions, and the retired shared RUN block. Update the archived Purpose as part of the delta/archive flow and assert it in the archive dry-run test."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 568,
+      "title": "boss run JSON can still report the active change as next_change on paused/stopped/archive_failed outcomes",
+      "description": "When a run pauses after starting a change (tests_failed, model_mismatch, artifacts_missing, review_findings, archive_failed, stopped), `.next_change` was cleared at start and is not set by `pause_change`/`honor_stop`. The final output fallback at runtime/bin/boss-run.sh:567-568 calls `next_change_for`, which calls `queue_next_change` (runtime/bin/boss-lib.sh:1271-1274); `boss_state.py`'s queue-next checks active before pending, so it returns the active change itself. `boss status --json` was fixed to exclude the active change (runtime/bin/boss-status.sh:22-27), but `boss run --json` can still show `active_change: \"x\"` and `next_change: \"x\"`, and the archive-failure path leaves the queue entry active. Exclude the active change from the run output fallback and add an assertion for a paused outcome."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 694,
+      "title": "The OpenCode exact-effort assertion is satisfied by an earlier review start and does not test the apply/session mapping fix",
+      "description": "`check_contains \"workers: opencode model arg exact with effort\" \"--model deepseek/deepseek-flash#max\" \"$starts\"` checks the aggregate start log. The same block already started an OpenCode review worker at tests/run.sh:679, and the pre-fix `runner_tab_args` appended `#effort` for review/plan roles, so this assertion would pass even if apply/session still dropped the suffix (the bug fixed in this commit). Reset/isolate the start log per role or parse the start entries by role (and assert plan/review too) so the new mapping is actually covered."
+    }
+  ],
+  "reviewed_sha": "c2170f847b2900cf279fd7147509ce00eaea69b9"
+}
