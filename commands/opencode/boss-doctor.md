@@ -1,5 +1,5 @@
 ---
-description: "Preflight the permissions and prerequisites of a run (read-only; --fix for safe repairs)"
+description: "Check project config and native harness prerequisites"
 ---
 
-Run `boss doctor $ARGUMENTS` and summarize the JSON result for the user (overall status and each check). On error, report the error message from stderr.
+Run `boss doctor $ARGUMENTS --json` and summarize each check for the user. On error, report the error message from stderr.

@@ -2,7 +2,6 @@
 set -euo pipefail
 
 src="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-skill_src="$src/vision"
 boss_skill_src="$src/boss"
 runtime_src="$src/runtime/bin"
 runtime_lib_src="$src/runtime/lib"
@@ -14,26 +13,23 @@ opencode_dir="$HOME/.config/opencode"
 claude_dir="$HOME/.claude"
 bin_dir="$HOME/.local/bin"
 
-skill_dirs=(
-  "$opencode_dir/skills/vision"
-  "$claude_dir/skills/vision"
-)
 boss_skill_dirs=(
   "$opencode_dir/skills/boss"
   "$claude_dir/skills/boss"
 )
-boss_skill_marker=".vision-managed"
-runtime_files=(boss boss-lib.sh boss-waiter
-  boss-apply.sh boss-status.sh boss-review.sh boss-run.sh boss-doctor.sh boss-mission.sh
-  boss-model.sh boss-acp boss-jobs.sh boss-test.sh)
-runtime_lib_files=(boss_acp.py boss_model.py boss_process.py)
+old_vision_skill_dirs=(
+  "$opencode_dir/skills/vision"
+  "$claude_dir/skills/vision"
+)
+boss_skill_marker=".boss-managed"
+runtime_files=(boss boss-lib.sh
+  boss-apply.sh boss-status.sh boss-review.sh boss-run.sh boss-doctor.sh
+  boss-model.sh boss-test.sh)
+runtime_lib_files=(boss_model.py boss_state.py)
 opencode_commands_dir="$opencode_dir/commands"
 opencode_agents_dir="$opencode_dir/agents"
 claude_commands_dir="$claude_dir/commands/boss"
-config_dir="$HOME/.config/openspec-boss"
-state_dir="${BOSS_STATE_DIR:-$HOME/.local/state/openspec-boss}"
 
-no_boss_skill=0
 force_boss_skill=0
 uninstall=0
 
@@ -43,29 +39,25 @@ fail() { printf 'install: error: %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-Usage: ./install.sh [--no-boss-skill | --force-boss-skill] [--help | --uninstall]
+Usage: ./install.sh [--force-boss-skill] [--help | --uninstall]
 
-Installs the vision skill and, by default, the bundled boss skill together with
-the boss runtime and the command wrappers, as regular files. Nothing is
-installed as a symbolic link.
+Installs the single boss skill, the boss native-worker runtime and the
+generated command wrappers as regular files. Nothing is installed as a
+symbolic link. Project configuration stays project-local: no global
+~/.config/openspec-boss/boss.toml is created or read; create a project file
+with 'boss init' inside the project.
 
-  --no-boss-skill     Install the vision skill only; do not touch any boss
-                      skill directory.
   --force-boss-skill  Replace a foreign boss skill directory that this
                       installer does not own.
   --help              Show this help and exit.
-  --uninstall         Remove the installed skills, runtime binaries and
-                      command wrappers. Configuration and runtime state are
-                      kept; a foreign boss skill directory is left in place.
+  --uninstall         Remove the installed skill, runtime binaries and command
+                      wrappers. Project files and the legacy config/state
+                      directories are kept.
 
 The installer requires bash, jq, python3 >= 3.11, openspec and herdr.
 EOF
 }
 
-# copy_file <src> <dest> <mode> -- atomically replace any file or symlink at
-# dest with a regular copy. The temp file lives in the destination directory,
-# so rename is atomic on the same filesystem and a running waiter keeps its
-# already-open script instead of being disturbed by an unlink.
 copy_file() {
   local file="$1" dest="$2" mode="$3" tmp
   mkdir -p -- "$(dirname -- "$dest")"
@@ -78,16 +70,6 @@ copy_file() {
   rm -f -- "$tmp"
   fail "cannot install $file to $dest"
   return 1
-}
-
-# running_waiters -- number of boss-waiter processes currently alive. The
-# installer reports them but never signals or restarts them.
-running_waiters() {
-  if command -v pgrep >/dev/null 2>&1; then
-    { pgrep -f '[/]boss-waiter' 2>/dev/null || true; } | wc -l | tr -d ' '
-  else
-    { ps -ef 2>/dev/null | grep '[b]oss-waiter' || true; } | wc -l | tr -d ' '
-  fi
 }
 
 check_prereqs() {
@@ -118,8 +100,6 @@ install_integrations() {
       return 1
     fi
     if [ "$tool" = "opencode" ]; then
-      # An old V1-only integration installs without an error but cannot report
-      # V2 agent state. Fail here instead of silently breaking apply wakeups.
       status="$(herdr integration status 2>/dev/null || true)"
       if ! printf '%s\n' "$status" | grep -q '^opencode: current'; then
         fail "the Herdr opencode integration is not current; update Herdr to a version with opencode integration v13 or newer and run ./install.sh again"
@@ -137,9 +117,6 @@ install_integrations() {
   done
 }
 
-# install_skill <source dir> <target dir> -- replace the target with a copy of
-# every file in the source directory. The caller decides whether replacing the
-# target is safe.
 install_skill() {
   local src="$1" dir="$2" file rel
   [ -d "$src" ] || { fail "missing directory $src"; return 1; }
@@ -153,17 +130,20 @@ install_skill() {
   info "installed $dir"
 }
 
-install_vision_skill() {
+remove_old_vision_skills() {
   local dir
-  for dir in "${skill_dirs[@]}"; do
-    install_skill "$skill_src" "$dir" || return 1
+  for dir in "${old_vision_skill_dirs[@]}"; do
+    if [ -d "$dir" ]; then
+      if [ -f "$dir/.vision-managed" ]; then
+        rm -rf -- "$dir"
+        info "removed retired vision skill $dir"
+      else
+        warn "left foreign directory in place: $dir (the vision skill is retired; remove it manually if unused)"
+      fi
+    fi
   done
 }
 
-# install_boss_skill -- install the bundled boss skill without destroying a
-# directory the installer did not create. A symlink (old boss-mode link or a
-# foreign one) is replaced; a real directory is replaced only when it carries
-# the ownership marker or --force-boss-skill is given.
 install_boss_skill() {
   local dir
   [ -d "$boss_skill_src" ] || { fail "missing directory $boss_skill_src"; return 1; }
@@ -179,7 +159,7 @@ install_boss_skill() {
         warn "left foreign boss skill file in place: $dir (use --force-boss-skill to replace it)"
         continue
       fi
-    elif [ -d "$dir" ] && [ ! -f "$dir/$boss_skill_marker" ]; then
+    elif [ -d "$dir" ] && [ ! -f "$dir/$boss_skill_marker" ] && [ ! -f "$dir/.vision-managed" ]; then
       if [ "$force_boss_skill" -eq 1 ]; then
         rm -rf -- "$dir"
       else
@@ -188,15 +168,13 @@ install_boss_skill() {
       fi
     fi
     install_skill "$boss_skill_src" "$dir" || return 1
-    printf 'managed by the vision-skill installer; safe to replace\n' >"$dir/$boss_skill_marker"
+    printf 'managed by the boss installer; safe to replace\n' >"$dir/$boss_skill_marker"
   done
 }
 
 install_runtime() {
   local name commit origin_prev=""
   mkdir -p -- "$bin_dir"
-  # Another installer (the older openspec-boss checkout) writes the same paths.
-  # Say so instead of silently replacing it, so a mixed installation is visible.
   if [ -f "$bin_dir/boss" ] && [ -f "$bin_dir/.boss-runtime-origin" ]; then
     origin_prev="$(cat "$bin_dir/.boss-runtime-origin" 2>/dev/null || true)"
   elif [ -f "$bin_dir/boss" ]; then
@@ -209,17 +187,18 @@ install_runtime() {
     [ -f "$runtime_src/$name" ] || { fail "missing $runtime_src/$name"; return 1; }
     copy_file "$runtime_src/$name" "$bin_dir/$name" 0755
   done
-  # The ACP supervisor is a Python library; the installed boss-acp wrapper
-  # finds it next to itself.
+  # Python helpers live next to the installed boss scripts so boss_py_file
+  # finds them without the checkout.
   for name in "${runtime_lib_files[@]}"; do
     [ -f "$runtime_lib_src/$name" ] || { fail "missing $runtime_lib_src/$name"; return 1; }
-    copy_file "$runtime_lib_src/$name" "$bin_dir/$name" 0755
+    copy_file "$runtime_lib_src/$name" "$bin_dir/$name" 0644
   done
-  # Stamp the commit the copy came from, so 'boss --version' of an installed
-  # runtime names its source (a checkout may have none).
+  # Remove runtime files from earlier installations that no longer exist.
+  for name in boss-acp boss-mission.sh boss-jobs.sh boss-waiter boss_acp.py boss_process.py; do
+    rm -f -- "$bin_dir/$name"
+  done
   commit="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || true)"
   if [ -n "$commit" ] && [ -n "$(git -C "$src" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
-    # The copy contains changes that are not in that commit.
     commit="$commit-dirty"
   fi
   printf '%s\n' "${commit:-unknown}" >"$bin_dir/.boss-runtime-commit"
@@ -228,17 +207,27 @@ install_runtime() {
 }
 
 install_wrappers() {
-  local file
+  local file name
   mkdir -p -- "$opencode_commands_dir"
+  # Remove wrappers for commands that no longer exist in commands.tsv.
+  for file in "$opencode_commands_dir"/boss-*.md; do
+    [ -e "$file" ] || continue
+    name="$(basename -- "$file" .md)"; name="${name#boss-}"
+    cut -f1 "$src/commands/commands.tsv" | grep -qx -- "$name" || rm -f -- "$file"
+  done
   for file in "$opencode_src"/boss-*.md; do
     [ -e "$file" ] || continue
     copy_file "$file" "$opencode_commands_dir/$(basename -- "$file")" 0644
   done
-
   if [ -L "$claude_commands_dir" ]; then
     rm -f -- "$claude_commands_dir"
   fi
   mkdir -p -- "$claude_commands_dir"
+  for file in "$claude_commands_dir"/*.md; do
+    [ -e "$file" ] || continue
+    name="$(basename -- "$file" .md)"
+    cut -f1 "$src/commands/commands.tsv" | grep -qx -- "$name" || rm -f -- "$file"
+  done
   for file in "$claude_src"/*.md; do
     [ -e "$file" ] || continue
     copy_file "$file" "$claude_commands_dir/$(basename -- "$file")" 0644
@@ -258,11 +247,7 @@ install_agents() {
 
 verify_install() {
   local bad=0 dir name file target
-  local -a check_dirs=("${skill_dirs[@]}")
-  if [ "$no_boss_skill" -eq 0 ]; then
-    check_dirs+=("${boss_skill_dirs[@]}")
-  fi
-  for dir in "${check_dirs[@]}"; do
+  for dir in "${boss_skill_dirs[@]}"; do
     target="$dir/SKILL.md"
     if [ ! -f "$target" ] || [ -L "$target" ]; then
       fail "verification failed: $target is not a regular file"
@@ -299,40 +284,28 @@ verify_install() {
       bad=1
     fi
   done
-  if [ "$no_boss_skill" -eq 0 ]; then
-    for file in "$opencode_agents_src"/boss-*.md; do
-      [ -e "$file" ] || continue
-      target="$opencode_agents_dir/$(basename -- "$file")"
-      if [ ! -f "$target" ] || [ -L "$target" ]; then
-        fail "verification failed: $target is not a regular file"
-        bad=1
-      fi
-    done
-  fi
+  for file in "$opencode_agents_src"/boss-*.md; do
+    [ -e "$file" ] || continue
+    target="$opencode_agents_dir/$(basename -- "$file")"
+    if [ ! -f "$target" ] || [ -L "$target" ]; then
+      fail "verification failed: $target is not a regular file"
+      bad=1
+    fi
+  done
   [ "$bad" -eq 0 ]
 }
 
 install_all() {
   check_prereqs
-  local waiters_before waiters_after
-  waiters_before="$(running_waiters)"
   mkdir -p -- "$opencode_dir" "$claude_dir"
   install_integrations
-  install_vision_skill
-  if [ "$no_boss_skill" -eq 0 ]; then
-    install_boss_skill
-    install_agents
-  else
-    info "skipping the boss skill (--no-boss-skill)"
-  fi
+  remove_old_vision_skills
+  install_boss_skill
+  install_agents
   install_runtime
   install_wrappers
   verify_install
-  waiters_after="$(running_waiters)"
-  if [ "${waiters_after:-0}" -gt 0 ] 2>/dev/null; then
-    info "left $waiters_after running waiter(s) untouched (before install: ${waiters_before:-0}); they keep their loaded code until they exit"
-  fi
-  info "done; config is $config_dir and state is $state_dir"
+  info "done; project config is <project>/boss.toml (create it with 'boss init'); no global boss.toml is created or read"
 }
 
 remove_wrappers() {
@@ -356,15 +329,11 @@ remove_wrappers() {
 
 uninstall_all() {
   local dir name
-  for dir in "${skill_dirs[@]}"; do
-    rm -rf -- "$dir"
-    info "removed $dir"
-  done
   for dir in "${boss_skill_dirs[@]}"; do
     if [ -L "$dir" ]; then
       warn "left boss skill symlink in place: $dir (not installed by this installer)"
     elif [ -d "$dir" ]; then
-      if [ -f "$dir/$boss_skill_marker" ]; then
+      if [ -f "$dir/$boss_skill_marker" ] || [ -f "$dir/.vision-managed" ]; then
         rm -rf -- "$dir"
         info "removed $dir"
       else
@@ -387,14 +356,13 @@ uninstall_all() {
     info "removed the boss OpenCode agents"
   fi
   remove_wrappers
-  info "kept config $config_dir and state $state_dir"
+  info "kept project files, legacy config and state"
 }
 
 parse_args() {
   local arg
   for arg in "$@"; do
     case "$arg" in
-      --no-boss-skill) no_boss_skill=1 ;;
       --force-boss-skill) force_boss_skill=1 ;;
       --uninstall) uninstall=1 ;;
       --help|-h) usage; exit 0 ;;
@@ -405,10 +373,6 @@ parse_args() {
         ;;
     esac
   done
-  if [ "$no_boss_skill" -eq 1 ] && [ "$force_boss_skill" -eq 1 ]; then
-    fail "--no-boss-skill and --force-boss-skill cannot be combined"
-    exit 2
-  fi
 }
 
 parse_args "$@"

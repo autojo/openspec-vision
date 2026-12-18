@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# boss -- single control session for OpenSpec apply cycles across projects.
-# Subcommands: dispatch, status, review, wait, retrigger, finish, answer,
-# inbox, journal, doctor, config-json.
+# boss -- one autonomous OpenSpec change loop per project.
+# Subcommands: init, config-json, run, stop, resume, status, queue, goal,
+# journal, dispatch, plan, session, review, test, run-locked, doctor, model,
+# skills, --version, --help.
 
 set -u
 
-# Find and source boss-lib.sh without 'readlink -f' (macOS has no -f): walk
-# this script's symlink chain, then let the library's resolve_path finalize
-# BIN_DIR. BASH_SOURCE[0] may be the ~/.local/bin/boss symlink, not the real
-# file, so the library is not next to the invoked path.
 BOSS_SELF="${BASH_SOURCE[0]}"
 while [ -L "$BOSS_SELF" ]; do
   BOSS_LINK="$(readlink "$BOSS_SELF" 2>/dev/null)" || break
@@ -23,731 +20,220 @@ BOSS_LIB_DIR="$(cd "$(dirname "$BOSS_SELF")" && pwd -P)" || exit 1
 # shellcheck disable=SC2034  # shared global, read by the library helpers
 BIN_DIR="$(dirname "$(resolve_path "${BASH_SOURCE[0]}")")"
 
-# The commands are split by area into modules next to this script. They only
-# define functions, so the order does not matter; splitting keeps one file from
-# growing past what a review can hold at once.
-for _boss_module in apply status review run doctor mission model jobs test; do
+for _boss_module in apply status review run doctor model test; do
   # shellcheck source=./boss-apply.sh
   . "$BOSS_LIB_DIR/boss-$_boss_module.sh"
 done
-unset _boss_module
-unset BOSS_SELF BOSS_LINK BOSS_LIB_DIR
+unset _boss_module BOSS_SELF BOSS_LINK BOSS_LIB_DIR
 
 usage() {
   cat >&2 <<'EOF'
-boss -- control session for OpenSpec apply cycles (see README.md)
+boss -- one serial autonomous OpenSpec change loop per project (see README.md)
 
 Usage:
-  boss dispatch <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--note <text>] [--worktree|--no-worktree] [--touches <list|none>] [--as <pane|agent>]
-  boss plan commit <change> [--project <name|path>]
-  boss plan start <scope> [--project <name|path>] [--prompt <text>] [--runner <name>] [--profile <name>] [--json]
-  boss job start <change> --role apply|review [--project <name|path>] [--prompt <text>] [--prompt-file <path>] [--selector <provider/model[#variant]>] [--agent <name>] [--boss-session <id>] [--review-file <path>]
-  boss job status <change> [--role apply|review] [--project <name|path>] [--json]
-  boss job collect <change> --role apply|review [--project <name|path>]
-  boss job cancel <change> --role apply|review [--project <name|path>]
-  boss status [<change>] [--project <name|path>] [--profile <name>] [--json]
-  boss review <change> [--project <name|path>] [--json]
-  boss review start <change> [--project <name|path>] [--runner <name>] [--profile <name>] [--replace] [--json]
-  boss model list [--project <name|path>] [--json]
-  boss model check <runner> [--project <name|path>] [--start] [--json]
-  boss model trial <runner> [--project <name|path>] [--confirm-spend <amount>] [--json]
-  boss wait <change> [--project <name|path>]
-  boss wait --all [--project <name|path> | --all-projects]
-  boss recover [--project <name|path>] [--all-projects] [--json]
-  boss inbox [--project <name|path>] [--json] [--ack <id>]
-  boss journal [--project <name|path>] [--change <change>] [--tag <tag>] <text>
-  boss acp-event <state-file> <event> <state> <text>
-  boss doctor [--project <name|path>] [--json] [--fix]
-  boss test [<change>] [--project <name|path>] [--json]
-  boss run-locked [--project <name|path>] [--change <change>] [--json] -- <command...>
-  boss retrigger <change> [--project <name|path>] [--profile <name>] [--note <text>] [--fresh-session] [--confirm-provider-credit] [--as <pane|agent>]
-  boss retarget <change> [--project <name|path>] [--to <pane|agent>]
-  boss finish <change> [--project <name|path>] [--force] [--keep-worktree] [--no-merge] [--discard] [--lesson <text>] [--lesson-scope project|global] [--as <pane|agent>]
-  boss park <change> [--project <name|path>] [--note <text>] [--as <pane|agent>]
-  boss resume <change> [--project <name|path>] [--profile <name>] [--note <text>] [--as <pane|agent>]
-  boss interrupt <change> [--project <name|path>] [--keep-tab] [--as <pane|agent>]
-  boss answer <change> <key>... [--project <name|path>] [--as <pane|agent>]
-  boss skills dir [--project <name|path>] [--json]
-  boss claim [--name <name>] [--release] [--force] [--as <pane|agent>]
-  boss session [--project <name|path>] [--runner <name>] [--profile <name>]
-  boss mission start <slug> --project <name|path>
-  boss mission status <slug> [--project <name|path>]
-  boss mission next <slug> [--project <name|path>] [--profile <name>] [--dry-run] [--skip-reconcile] [--worktree|--no-worktree] [--as <pane|agent>]
-  boss mission add|rm <slug> <change> [--project <name|path>]
-  boss reconcile <slug> [--project <name|path>] [--json]
-  boss config-json
+  boss init [--project <path>]
+  boss config-json [--project <path>]
+  boss run [--project <path>] [--runner <name>] [--once] [--max-changes <n>] [--json]
+  boss stop [--project <path>] [--json]
+  boss resume [--project <path>] [--runner <name>] [--json]
+  boss status [--project <path>] [--json]
+  boss queue [list|next|add <change>|remove <change>] [--project <path>] [--json]
+  boss goal [show|set <text>] [--project <path>] [--json]
+  boss journal [--project <path>] [--json] [--tail <n>] [<text>]
+  boss dispatch <change> [--project <path>] [--runner <name>] [--note <text>] [--no-wait]
+  boss plan start <scope> [--project <path>] [--runner <name>] [--prompt <text>] [--json]
+  boss session [--project <path>] [--runner <name>]
+  boss review [start] <change> [--project <path>] [--runner <name>] [--json]
+  boss test [<change>] [--project <path>] [--json]
+  boss run-locked [--project <path>] [--json] -- <command...>
+  boss doctor [--project <path>] [--json] [--fix]
+  boss model list [--project <path>] [--json]
+  boss model check <runner> [--project <path>] [--json]
+  boss skills dir [--project <path>] [--json]
   boss --version
   boss --help
 EOF
   exit 2
 }
 
-# ---------------------------------------------------------------- config ---
+config_json_cmd() {
+  local project_name="" arg
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --project) project_name="${1:-}"; shift ;;
+      -h|--help) usage ;;
+      --*) usage_error "unknown option: $arg" ;;
+      *) usage_error "unexpected argument: $arg" ;;
+    esac
+  done
+  config_json "$project_name"
+}
 
-config_json() {
-  local out rc
-  [ -f "$BOSS_CONFIG" ] || die_json "config_missing" "config file not found: $BOSS_CONFIG"
-  require_cmd python3
-  out="$(python3 - "$BOSS_CONFIG" 2>&1 <<'PY'
-import sys
-try:
-    import tomllib
-except ModuleNotFoundError:
-    sys.exit("python3 >= 3.11 is required to read boss.toml (module tomllib missing)")
-import json
-with open(sys.argv[1], "rb") as f:
-    json.dump(tomllib.load(f), sys.stdout)
-PY
-)"
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    die_json "config_invalid" "cannot parse $BOSS_CONFIG: $out"
+# init_template -- generate a project-local boss.toml and gitignore entries.
+# An existing boss.toml is never modified.
+cmd_init() {
+  local project_name="" arg found="" kind project config
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --project) project_name="${1:-}"; shift ;;
+      -h|--help) usage ;;
+      --*) usage_error "unknown option: $arg" ;;
+      *) usage_error "unexpected argument: $arg" ;;
+    esac
+  done
+  project="$(resolve_project "$project_name")"
+  config="$(project_config_path "$project")"
+  ensure_project_ignores "$project"
+  if [ -f "$config" ]; then
+    jq -nc --arg project "$project" --arg config "$config" \
+      '{status: "exists", project: $project, config: $config, modified: false}'
+    return 0
   fi
-  printf '%s\n' "$out"
-}
-
-apply_template_for() {
-  case "$1" in
-    claude|gemini) printf '/opsx:apply {change}' ;;
-    codex) printf '$openspec-apply-change {change}' ;;
-    *) printf '/opsx-apply {change}' ;;
-  esac
-}
-
-# ensure_config -- generate $BOSS_CONFIG from installed agents on first use;
-# an existing file is never overwritten.
-ensure_config() {
-  [ -f "$BOSS_CONFIG" ] && return 0
-
-  local dir
-  dir="$(dirname "$BOSS_CONFIG")"
-  mkdir -p "$dir" || die_json "config_write" "cannot create config dir: $dir"
-
-  local kinds="claude gemini opencode copilot kilo qwen cursor codex"
-  local found="" kind
-  for kind in $kinds; do
+  for kind in codex claude opencode; do
     if command -v "$kind" >/dev/null 2>&1; then
-      found="$found $kind"
+      found="${found}${found:+ }$kind"
     fi
   done
-  found="${found# }"
-
-  local header
-  header="# Generated by 'boss' on $(date '+%Y-%m-%d %H:%M:%S %Z')."
-
   if [ -z "$found" ]; then
-    if ! {
-      printf '%s\n' "$header"
-      printf '%s\n' "# No supported agent (claude, gemini, opencode, copilot, kilo, qwen, cursor, codex) was found in PATH."
-      printf '%s\n' "# Add a [runners.<name>] entry and set 'default', then run the command again."
-    } >"$BOSS_CONFIG"; then
-      rm -f "$BOSS_CONFIG"
-      die_json "config_write" "cannot write $BOSS_CONFIG; check the directory permissions"
-    fi
-    die_json "no_agent_found" "no supported agent found in PATH; wrote a template to $BOSS_CONFIG -- add a runner and retry"
+    found="opencode"
   fi
 
-  local default_runner
-  case " $found " in
-    *" opencode "*) default_runner="opencode" ;;
-    *) default_runner="${found%% *}" ;;
-  esac
+  local apply_kind="" plan_kind="" review_kind="" boss_kind="" first=""
+  for kind in $found; do
+    [ -n "$first" ] || first="$kind"
+    [ "$kind" = "opencode" ] && apply_kind="opencode"
+    [ "$kind" = "codex" ] && plan_kind="codex"
+    [ "$kind" = "claude" ] && review_kind="claude"
+  done
+  [ -n "$apply_kind" ] || apply_kind="$first"
+  [ -n "$plan_kind" ] || plan_kind="$first"
+  boss_kind="$apply_kind"
+  # Review is enabled only when a distinct harness is available; otherwise the
+  # optional review stage stays off.
+  if [ -z "$review_kind" ] || [ "$review_kind" = "$apply_kind" ]; then
+    review_kind=""
+    for kind in $found; do
+      if [ "$kind" != "$apply_kind" ]; then
+        review_kind="$kind"
+        break
+      fi
+    done
+  fi
 
   {
-    printf '%s\n' "$header"
-    printf '%s\n' "# Edit freely -- boss never overwrites this file."
-    printf '%s\n' "# default: runner used when none is given on the command line."
-    printf '%s\n' "# [runners.<name>]: kind = agent kind, args = extra agent start arguments,"
-    printf '%s\n' "#                  and env = extra environment entries. OpenCode V2 adds"
-    printf '%s\n' "#                  '--auto' when args is absent or empty and never sets the"
-    printf '%s\n' "#                  V1 OPENCODE_CONFIG_CONTENT default; OpenCode V1 keeps the"
-    printf '%s\n' "#                  inline permission default. Explicit args/env always win."
-    printf '%s\n' "#                  apply = OpenSpec apply command template ({change} is replaced)."
-    printf '%s\n' "#                  The template may carry more than the command: free text is sent"
-    printf '%s\n' "#                  to the agent as well, e.g. its commit expectation. Put runner-wide"
-    printf '%s\n' "#                  instructions here, not in every --note."
-    printf '%s\n' "# [projects]: name -> repo path (absolute or ~), so projects can be addressed by name."
-    printf 'default = "%s"\n' "$default_runner"
+    printf '# Project-local boss configuration (generated by boss init).\n'
+    printf '# This file is operator-owned and gitignored; the runtime never rewrites it.\n'
+    printf '# There is no global boss.toml: each project uses only this file.\n\n'
+    printf '[roles]\n'
+    printf 'plan = "%s"\n' "$plan_kind"
+    printf 'apply = "%s"\n' "$apply_kind"
+    [ -n "$review_kind" ] && printf 'review = "%s"\n' "$review_kind"
+    printf 'boss = "%s"\n\n' "$boss_kind"
     for kind in $found; do
-      printf '\n[runners.%s]\n' "$kind"
+      printf '[runners.%s]\n' "$kind"
       printf 'kind = "%s"\n' "$kind"
-      if [ "$kind" = "claude" ]; then
-        printf 'args = ["--permission-mode", "bypassPermissions"]\n'
-      else
-        printf 'args = []\n'
-      fi
-      printf '# apply may carry runner-wide instructions after the command, e.g. whether\n'
-      printf '# the agent should commit its work: apply = "… Commit when done."\n'
-      printf 'apply = "%s"\n' "$(apply_template_for "$kind")"
+      printf 'apply = "%s"\n\n' "$(apply_template_for "$kind")"
     done
-    case " $found " in
-      *" opencode "*)
-        # The published contract defaults the apply role to the cheap DeepSeek
-        # runner. A fresh config therefore carries that runner and the role
-        # mapping; the global default still serves plan/review/boss until the
-        # operator adds their own [roles].
-        printf '\n[runners.opencode-deepseek]\n'
-        printf 'start = "acp"\n'
-        printf 'command = "opencode"\n'
-        printf 'model = "deepseek/deepseek-flash"\n'
-        printf 'effort = "max"\n'
-        printf 'mode = ""\n'
-        printf 'policy = "allow"\n'
-        printf 'isolate = false\n'
-        printf 'apply = "/opsx-apply {change}"\n'
-        printf '\n[roles]\n'
-        printf 'apply = "opencode-deepseek"\n'
-        ;;
+    detect_test_cmd_init "$project"
+  } >"$config" || die_json "config_write" "cannot write $config"
+  ensure_project_ignores "$project"
+  jq -nc --arg project "$project" --arg config "$config" --arg roles "plan=$plan_kind apply=$apply_kind review=${review_kind:-off} boss=$boss_kind" \
+    '{status: "created", project: $project, config: $config, modified: true,
+      gitignored: true, roles: $roles}'
+}
+
+detect_test_cmd_init() {
+  local project="$1"
+  if [ -x "$project/tests/run.sh" ]; then
+    printf '[tests]\ncommand = "./tests/run.sh"\ntimeout_s = 300\n'
+  elif [ -f "$project/package.json" ] && jq -e '.scripts.test' "$project/package.json" >/dev/null 2>&1; then
+    printf '[tests]\ncommand = "npm test"\ntimeout_s = 300\n'
+  elif [ -f "$project/pytest.ini" ] || [ -f "$project/pyproject.toml" ] && grep -q pytest "$project/pyproject.toml" 2>/dev/null; then
+    printf '[tests]\ncommand = "pytest"\ntimeout_s = 300\n'
+  elif [ -f "$project/Makefile" ] && grep -qE '^test:' "$project/Makefile" 2>/dev/null; then
+    printf '[tests]\ncommand = "make test"\ntimeout_s = 300\n'
+  fi
+}
+
+removed_command() {
+  die_json "command_removed" "boss $1 was removed in the single-loop runtime; use boss run, boss status, boss stop, boss test, boss doctor, boss session or boss review" \
+    "$(jq -nc --arg c "$1" '{command: $c}')"
+}
+
+cmd_skills() {
+  local sub="${1:-}" project_name="" json_only=0 arg project
+  [ -n "$sub" ] && shift
+  while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+      --project) project_name="${1:-}"; shift ;;
+      --json) json_only=1 ;;
+      -h|--help) usage ;;
+      --*) usage_error "unknown option: $arg" ;;
+      *) usage_error "unexpected argument: $arg" ;;
     esac
-    printf '\n[projects]\n'
-    printf '# shop = "~/work/shop"\n'
-    printf '\n[missions]\n'
-    printf '# worktrees = "auto"  # auto | always | never; --worktree/--no-worktree override\n'
-    printf '# max_parallel = 1     # hard cap on running applies; > 1 forces worktrees\n'
-    printf '#                      # BOSS_MAX_PARALLEL overrides it for one process\n'
-  } >"$BOSS_CONFIG" || {
-    # A redirect failure must not report success: the next command would read a
-    # missing or half-written config.
-    rm -f "$BOSS_CONFIG"
-    die_json "config_write" "cannot write $BOSS_CONFIG; check the directory permissions"
-  }
-  log "generated config at $BOSS_CONFIG (default runner: $default_runner)"
-}
-
-# resolve_runner [<name>] -- print runner JSON {name, kind, args, apply, ...};
-# uses the default runner when no name is given. An ACP runner carries
-# start = "acp" and must name the command that is started as '<command> acp'.
-resolve_runner() {
-  local name="${1:-}" cfg
-  cfg="$(config_json)" || exit 1
-  model_config_validate "$cfg"
-  if [ -z "$name" ]; then
-    name="$(printf '%s' "$cfg" | jq -r '.default // empty')"
-    [ -n "$name" ] || die_json "no_default_runner" "no default runner configured in $BOSS_CONFIG"
-  fi
-  local runner configured commit start command policy mode model effort profile arg_flags
-  local isolate
-  runner="$(printf '%s' "$cfg" | jq -c --arg n "$name" '.runners[$n]')"
-  if [ "$runner" = "null" ]; then
-    configured="$(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys | join(", ") | if . == "" then "(none)" else . end')"
-    die_json "unknown_runner" "unknown runner '$name'; configured runners: $configured"
-  fi
-  commit="$(printf '%s' "$runner" | jq -r '.commit // "explorer"')"
-  case "$commit" in
-    explorer|agent) ;;
-    *) die_json "invalid_runner_commit" "runner '$name' has invalid commit policy '$commit'; use 'explorer' or 'agent'" ;;
-  esac
-  start="$(printf '%s' "$runner" | jq -r '.start // "herdr"')"
-  case "$start" in
-    herdr|acp) ;;
-    *) die_json "invalid_runner_start" "runner '$name' has invalid start value '$start'; use 'herdr' (default) or 'acp'" ;;
-  esac
-  model="$(printf '%s' "$runner" | jq -r '.model // empty')"
-  effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
-  profile="$(printf '%s' "$runner" | jq -r '.profile // empty')"
-  # A runner that declares model/effort/profile must not also select them in
-  # args: two sources would make the effective value depend on argument order.
-  arg_flags="$(printf '%s' "$runner" | jq -r '(.args // [])[]?')"
-  if [ -n "$model" ] && printf '%s' "$runner" | jq -e '
-      def has_flag($f): (.args // []) | map(tostring)
-        | any(.[]; . == $f or startswith($f + "="));
-      def has_short($f): (.args // []) | map(tostring)
-        | any(.[]; . == $f or startswith($f + "=")
-            or (startswith($f) and length > 2 and (startswith("--") | not)));
-      has_flag("--model") or has_short("-m")' >/dev/null 2>&1; then
-    die_json "invalid_runner_model" "runner '$name' declares model = \"$model\" and also passes a model flag in args"
-  fi
-  if [ -n "$effort" ] && printf '%s' "$runner" | jq -e '
-      def has_flag($f): (.args // []) | map(tostring)
-        | any(.[]; . == $f or startswith($f + "="));
-      def config_has($k): (.args // []) | map(tostring) as $a
-        | any(range(0; ($a | length));
-            ($a[.] as $t
-             | (($t == "-c" or $t == "--config")
-                and (($a[. + 1] // "") | tostring | contains($k)))
-               or (($t | startswith("-c=") or startswith("--config="))
-                   and ($t | contains($k)))
-               or (($t | startswith("-c")) and ($t | length > 2)
-                   and (($t | startswith("--")) | not)
-                   and ($t | contains($k)))));
-      has_flag("--effort") or config_has("model_reasoning_effort")' >/dev/null 2>&1; then
-    die_json "invalid_runner_model" "runner '$name' declares effort = \"$effort\" and also passes --effort or model_reasoning_effort in args"
-  fi
-  if [ -n "$profile" ] && printf '%s' "$runner" | jq -e '
-      def has_flag($f): (.args // []) | map(tostring)
-        | any(.[]; . == $f or startswith($f + "="));
-      def has_short($f): (.args // []) | map(tostring)
-        | any(.[]; . == $f or startswith($f + "=")
-            or (startswith($f) and length > 2 and (startswith("--") | not)));
-      has_flag("--profile") or has_short("-p")' >/dev/null 2>&1; then
-    die_json "invalid_runner_model" "runner '$name' declares profile = \"$profile\" and also passes a profile flag in args"
-  fi
-  if [ -n "$profile" ] && ! printf '%s' "$profile" | grep -q '[^[:space:]]'; then
-    die_json "invalid_runner_model" "runner '$name' has an empty profile"
-  fi
-  # An agent-side fallback would replace the declared model without a warning.
-  if printf '%s\n' "$arg_flags" | grep -qE -- '--fallback-model(=|$)'; then
-    die_json "model_fallback_configured" "runner '$name' enables an agent-side fallback model; remove --fallback-model so a missing model fails instead"
-  fi
-  local command
-  command="$(printf '%s' "$runner" | jq -r '.command // empty')"
-  if printf '%s' "$command" | grep -qE -- '--fallback-model(=|$)'; then
-    die_json "model_fallback_configured" "runner '$name' enables an agent-side fallback model in command; remove --fallback-model so a missing model fails instead"
-  fi
-  [ -z "$model" ] || printf '%s' "$model" | grep -q '[^[:space:]]' \
-    || die_json "invalid_runner_model" "runner '$name' has an empty model"
-  [ -z "$effort" ] || printf '%s' "$effort" | grep -qE '^[A-Za-z0-9_.-]+$' \
-    || die_json "invalid_runner_model" "runner '$name' has invalid effort '$effort'; use the agent's effort id (for example low, medium, high, xhigh)"
-  if [ "$start" = "acp" ]; then
-    [ -n "$command" ] \
-      || die_json "acp_command_missing" "runner '$name' uses start = \"acp\" but has no command; set command = \"opencode\" (boss starts '<command> acp')"
-    policy="$(printf '%s' "$runner" | jq -r '.policy // "allow"')"
-    case "$policy" in
-      allow|ask) ;;
-      *) die_json "invalid_runner_policy" "runner '$name' has invalid policy '$policy'; use 'allow' or 'ask'" ;;
-    esac
-    # There is no per-apply profile builder: an ACP runner uses the global
-    # OpenCode configuration, so isolate = true has nothing to isolate with.
-    isolate="$(runner_is_isolated "$runner")"
-    if [ "$isolate" = "true" ]; then
-      die_json "acp_isolate_unsupported" "runner '$name' sets isolate = true; an OpenCode ACP runner uses the global OpenCode configuration, set isolate = false"
-    fi
-    mode="$(printf '%s' "$runner" | jq -r '.mode // empty')"
-    [ -z "$mode" ] || printf '%s' "$mode" | grep -qE '^[A-Za-z0-9_.-]+$' \
-      || die_json "invalid_runner_mode" "runner '$name' has invalid mode '$mode'; use the agent's mode id or an empty string"
-    if runner_is_opencode_acp "$runner" && [ -n "$mode" ]; then
-      die_json "invalid_runner_mode" "runner '$name' runs OpenCode over ACP, which has no session modes; set mode = \"\""
-    fi
-  fi
-  printf '%s\n' "$runner" | jq -c --arg n "$name" --arg c "$commit" --arg s "$start" \
-    '. + {name: $n, commit: $c, start: $s}
-     | (if $s == "acp" and ((.kind // "") == "") then .kind = "acp" else . end)'
-}
-
-# project_profile_for <config-json> <project-key-or-path> -- the profile named
-# by [projects.<name>] table form (or inline table), or empty for legacy string
-# entries. Matches by registry key, raw path, expanded/canonical path or basename.
-project_profile_for() {
-  local cfg="$1" project="${2:-}" prof key val exp cand
-  [ -n "$project" ] || return 0
-  prof="$(printf '%s' "$cfg" | jq -r --arg k "$project" \
-    '(.projects // {})[$k] | if type == "object" then (.profile // "") else "" end' 2>/dev/null || true)"
-  [ -n "$prof" ] && { printf '%s' "$prof"; return 0; }
-  while IFS=$'\t' read -r key val prof; do
-    [ -n "$key" ] || continue
-    [ -n "$prof" ] || continue
-    exp="$(expand_home "$val" 2>/dev/null || printf '%s' "$val")"
-    cand=""
-    [ -d "$exp" ] && cand="$(canonical_path "$exp" 2>/dev/null || true)"
-    if [ "$val" = "$project" ] || [ "$exp" = "$project" ] || [ "$(basename "$val")" = "$project" ]; then
-      printf '%s' "$prof"
-      return 0
-    fi
-    if [ -n "$cand" ] && [ "$cand" = "$project" ]; then
-      printf '%s' "$prof"
-      return 0
-    fi
-  done < <(printf '%s' "$cfg" | jq -r \
-    '(.projects // {}) | to_entries[]
-     | select((.value | type) == "object")
-     | [(.key), (.value.path // ""), (.value.profile // "")] | @tsv' 2>/dev/null || true)
-  return 0
-}
-
-# profile_name_for [<explicit-profile>] [<project>] -- the selected profile:
-# an explicit --profile wins over BOSS_PROFILE, which wins over the project's
-# configured default profile; empty when none selects one.
-profile_name_for() {
-  local explicit="${1:-}" project="${2:-}" cfg profile=""
-  if [ -n "$explicit" ]; then
-    printf '%s\n' "$explicit"
-  elif [ -n "${BOSS_PROFILE:-}" ]; then
-    printf '%s\n' "$BOSS_PROFILE"
-  elif [ -n "$project" ]; then
-    cfg="$(config_json 2>/dev/null || true)"
-    if [ -n "$cfg" ]; then
-      profile="$(project_profile_for "$cfg" "$project" 2>/dev/null || true)"
-      [ -n "$profile" ] && printf '%s\n' "$profile"
-    fi
-  fi
-}
-
-# profile_validate <config-json> <profile> -- die with unknown_profile when a
-# selected profile is not defined. Structure and agent references are validated
-# by model_config_validate.
-profile_validate() {
-  local cfg="$1" profile="$2" configured
-  [ -n "$profile" ] || return 0
-  if printf '%s' "$cfg" | jq -e --arg p "$profile" '(.profiles // {}) | has($p)' >/dev/null 2>&1; then
-    return 0
-  fi
-  configured="$(printf '%s' "$cfg" | jq -r '(.profiles // {}) | keys | join(", ") | if . == "" then "(none)" else . end')"
-  die_json "unknown_profile" "unknown profile '$profile' in $BOSS_CONFIG; configured profiles: $configured"
-}
-
-# profile_preflight [<explicit-profile>] [<project>] -- validate the config and
-# selected profile before any claim, journal write or early return. A
-# malformed config or an unknown profile fails here with the usual config error.
-profile_preflight() {
-  local profile_explicit="${1:-}" project="${2:-}" cfg profile
-  cfg="$(config_json)" || exit 1
-  model_config_validate "$cfg"
-  profile="$(profile_name_for "$profile_explicit" "$project")"
-  profile_validate "$cfg" "$profile"
-}
-
-# recorded_runner_for_apply <command> <recorded-runner> [<explicit-profile>]
-# [<project>] -- print the explicit-runner argument for resolving an apply that
-# already has a recorded runner (retrigger/resume). A selected profile that
-# resolves the apply role to another runner is refused with
-# profile_runner_conflict before any claim, state or journal write; a profile
-# that resolves the recorded runner keeps the profile's tag and agent override.
-# With no selected profile the recorded runner wins.
-recorded_runner_for_apply() {
-  local command="$1" recorded="$2" profile_explicit="${3:-}" project="${4:-}" profile choice resolved
-  profile="$(profile_name_for "$profile_explicit" "$project")"
-  if [ -n "$profile" ] && [ -n "$recorded" ]; then
-    choice="$(role_resolution_json apply "" "$profile_explicit" "$project")" || exit 1
-    resolved="$(printf '%s' "$choice" | jq -r '.runner // empty')"
-    if [ -n "$resolved" ] && [ "$resolved" != "$recorded" ]; then
-      die_json "profile_runner_conflict" "$command keeps the recorded apply runner '$recorded'; profile '$profile' resolves apply to '$resolved'; use 'boss dispatch <change> --profile $profile' to start a new runner" \
-        "$(jq -nc --arg c "$command" --arg rec "$recorded" --arg p "$profile" --arg r "$resolved" \
-          '{command: $c, recorded_runner: $rec, profile: $p, profile_runner: $r}')"
-    fi
-    printf '\n'
-    return 0
-  fi
-  printf '%s\n' "$recorded"
-}
-
-# role_resolution_json <role> [<explicit-name>] [<explicit-profile>] [<project>]
-# -- the selected runner name and agent identity for a role as compact JSON:
-# {runner, tag, profile_agent, agent_override}. Resolution order is explicit
-# --runner (or caller bullet), selected profile agent, [roles] default, then
-# the global default. An explicit runner uses its name as the tag; a profile
-# agent uses its tag (default: its key); [roles]/default starts untagged.
-role_resolution_json() {
-  local role="$1" explicit="${2:-}" profile_explicit="${3:-}" project="${4:-}" cfg profile
-  local runner_name="" tag="" profile_agent="" agent_override="" entry
-  cfg="$(config_json)" || exit 1
-  model_config_validate "$cfg"
-  profile="$(profile_name_for "$profile_explicit" "$project")"
-  profile_validate "$cfg" "$profile"
-  if [ -n "$explicit" ]; then
-    runner_name="$explicit"
-    tag="$explicit"
-    case "$role" in
-      plan|review)
-        # An explicit runner's name is its identity tag for the tab, sidecar
-        # and review report. It must be a canonical tag and must not collide
-        # with another configured agent tag for the same role.
-        local explicit_norm explicit_conflict
-        explicit_norm="$(normalize_name "$tag")"
-        if [ -z "$explicit_norm" ] || [ "$explicit_norm" != "$tag" ]; then
-          die_json "invalid_runner_tag" "explicit runner '$explicit' cannot be used as a $role tag; use lowercase letters, digits, underscore and hyphen without leading, trailing or repeated hyphens" \
-            "$(jq -nc --arg r "$role" --arg n "$explicit" '{role: $r, runner: $n}')"
-        fi
-        explicit_conflict="$(printf '%s' "$cfg" | jq -r --arg r "$role" --arg t "$tag" '
-          (.agents[$r] // {}) | to_entries[]
-          | select((.value | type) == "object")
-          | select((if ((.value.tag // "") == "") then .key else .value.tag end) == $t)
-          | .key' 2>/dev/null | paste -sd ', ' -)"
-        if [ -n "$explicit_conflict" ]; then
-          die_json "duplicate_runner_tag" "explicit runner tag '$tag' for $role is already used by agents.$role: $explicit_conflict" \
-            "$(jq -nc --arg r "$role" --arg t "$tag" --arg a "$explicit_conflict" '{role: $r, tag: $t, agents: $a}')"
-        fi
-        ;;
-    esac
+  done
+  [ "$sub" = "dir" ] || usage_error "usage: boss skills dir [--project <path>] [--json]"
+  project="$(resolve_project "$project_name")"
+  if [ "$json_only" -eq 1 ]; then
+    jq -nc --arg project "$project" \
+      '{project: {dir: ($project + "/.opencode/skills"), claude: ($project + "/.claude/skills")},
+        global: {opencode: ($ENV.HOME + "/.config/opencode/skills"), claude: ($ENV.HOME + "/.claude/skills")}}'
   else
-    if [ -n "$profile" ]; then
-      profile_agent="$(printf '%s' "$cfg" | jq -r --arg p "$profile" --arg r "$role" \
-        '.profiles[$p][$r] // empty')"
-      if [ -n "$profile_agent" ]; then
-        entry="$(printf '%s' "$cfg" | jq -c --arg r "$role" --arg a "$profile_agent" \
-          '.agents[$r][$a] // empty')"
-        if [ -z "$entry" ] || [ "$entry" = "null" ]; then
-          die_json "unknown_profile_agent" "profile '$profile' role '$role' names unknown agent '$profile_agent'"
-        fi
-        runner_name="$(printf '%s' "$entry" | jq -r '.runner // empty')"
-        tag="$(printf '%s' "$entry" | jq -r --arg a "$profile_agent" \
-          'if (.tag // "") == "" then $a else .tag end')"
-        agent_override="$(printf '%s' "$entry" | jq -r '.agent // empty')"
-      fi
-    fi
-    if [ -z "$runner_name" ]; then
-      runner_name="$(printf '%s' "$cfg" | jq -r --arg r "$role" '.roles[$r] // empty')"
-    fi
-    if [ -z "$runner_name" ]; then
-      runner_name="$(printf '%s' "$cfg" | jq -r '.default // empty')"
-    fi
+    printf 'project opencode: %s/.opencode/skills\n' "$project"
+    printf 'project claude:   %s/.claude/skills\n' "$project"
+    printf 'global opencode:  %s/.config/opencode/skills\n' "$HOME"
+    printf 'global claude:    %s/.claude/skills\n' "$HOME"
   fi
-  jq -nc --arg n "$runner_name" --arg t "$tag" --arg pa "$profile_agent" --arg ov "$agent_override" \
-    '{runner: $n,
-      tag: (if $t == "" then null else $t end),
-      profile_agent: (if $pa == "" then null else $pa end),
-      agent_override: (if $ov == "" then null else $ov end)}'
 }
 
-# role_runner_name <role> [<explicit-name>] [<explicit-profile>] -- the runner
-# name of a role. Prints an empty line when neither the resolution nor a default
-# yields one; resolve_role_runner turns that into the error.
-role_runner_name() {
-  local role="$1" explicit="${2:-}" profile="${3:-}" project="${4:-}" choice
-  choice="$(role_resolution_json "$role" "$explicit" "$profile" "$project")" || exit 1
-  printf '%s' "$choice" | jq -r '.runner // empty'
-}
-
-# resolve_role_runner <role> [<explicit-name>] [<explicit-profile>] [<project>]
-# -- resolve the runner JSON for a role with the order explicit --runner/bullet,
-# selected profile agent, [roles] default, global default. The runner JSON
-# carries the agent tag (.tag), profile agent name (.profile_agent) and any
-# agent override.
-resolve_role_runner() {
-  local role="$1" explicit="${2:-}" profile="${3:-}" project="${4:-}" choice name tag pa ov runner
-  choice="$(role_resolution_json "$role" "$explicit" "$profile" "$project")" || exit 1
-  name="$(printf '%s' "$choice" | jq -r '.runner // empty')"
-  tag="$(printf '%s' "$choice" | jq -r '.tag // empty')"
-  pa="$(printf '%s' "$choice" | jq -r '.profile_agent // empty')"
-  ov="$(printf '%s' "$choice" | jq -r '.agent_override // empty')"
-  [ -n "$name" ] || die_json "no_default_runner" "no runner for role '$role' and no default runner configured in $BOSS_CONFIG"
-  runner="$(resolve_runner "$name")" || exit 1
-  printf '%s' "$runner" | jq -c --arg tag "$tag" --arg pa "$pa" --arg ov "$ov" \
-    '(if $ov != "" then .agent = $ov else . end)
-     | (if $tag != "" then .tag = $tag else . end)
-     | (if $pa != "" then .profile_agent = $pa else . end)'
-}
-
-# resolved_roles_json [<explicit-profile>] [<project>] -- the active profile
-# and the resolved agent for each role as compact JSON, used by 'boss status'.
-# Each role resolves through the same order as a command (profile agent,
-# [roles], default) but no explicit --runner is involved.
-resolved_roles_json() {
-  local profile_explicit="${1:-}" project="${2:-}" cfg profile choice role
-  local runner tag pa ov agent_name runner_agent agents_json='{}' roles_json='{}' names_json='{}'
-  cfg="$(config_json)" || return 1
-  model_config_validate "$cfg"
-  profile="$(profile_name_for "$profile_explicit" "$project")"
-  profile_validate "$cfg" "$profile"
-  for role in plan apply review boss; do
-    choice="$(role_resolution_json "$role" "" "$profile_explicit" "$project")" || return 1
-    runner="$(printf '%s' "$choice" | jq -r '.runner // empty')"
-    tag="$(printf '%s' "$choice" | jq -r '.tag // empty')"
-    pa="$(printf '%s' "$choice" | jq -r '.profile_agent // empty')"
-    ov="$(printf '%s' "$choice" | jq -r '.agent_override // empty')"
-    agent_name="$pa"
-    runner_agent="$ov"
-    if [ -z "$runner_agent" ] && [ -n "$runner" ]; then
-      runner_agent="$(printf '%s' "$cfg" | jq -r --arg n "$runner" \
-        'if ((.runners // {})[$n] | type) == "object" then (.runners[$n].agent // empty) else "" end')"
-    fi
-    agents_json="$(printf '%s' "$agents_json" | jq -c \
-      --arg r "$role" --arg n "$runner" --arg t "$tag" --arg a "$agent_name" --arg ag "$runner_agent" \
-      '. + {($r): {name: (if $a == "" then null else $a end),
-                    runner: (if $n == "" then null else $n end),
-                    tag: (if $t == "" then null else $t end),
-                    agent: (if $ag == "" then null else $ag end)}}')"
-    roles_json="$(printf '%s' "$roles_json" | jq -c --arg r "$role" --arg n "$runner" \
-      '. + {($r): (if $n == "" then null else $n end)}')"
-    names_json="$(printf '%s' "$names_json" | jq -c --arg r "$role" --arg a "$agent_name" \
-      '. + {($r): (if $a == "" then null else $a end)}')"
-  done
-  jq -nc --arg profile "$profile" --argjson agents "$agents_json" \
-    --argjson roles "$roles_json" --argjson names "$names_json" \
-    '{profile: (if $profile == "" then null else $profile end),
-      active_profile: (if $profile == "" then null else $profile end),
-      agents: $agents,
-      resolved_agents: $agents,
-      profile_agents: $names,
-      resolved: $names,
-      roles: $roles}'
-}
-
-# runner_yield_of <runner-json> -- the yield instruction sent to the apply
-# agent: the runner's own text, or the built-in default when the field is
-# absent. An empty string disables the instruction.
-runner_yield_of() {
-  printf '%s' "$1" | jq -r --arg d "$BOSS_APPLY_YIELD_DEFAULT" \
-    'if has("yield") then .yield else $d end'
-}
-
-# runner_commit_block <runner-json> -- fixed commit instruction for the apply
-# prompt. The default policy is 'explorer': only the Explorer commits.
-lessons_global_path() {
-  local cfg path
-  if [ -n "${BOSS_LESSONS_GLOBAL:-}" ]; then
-    expand_home "$BOSS_LESSONS_GLOBAL"
-    return 0
-  fi
-  cfg="$(config_json)" || return 1
-  path="$(printf '%s' "$cfg" | jq -r '.lessons.global // empty')"
-  # shellcheck disable=SC2088  # the tilde is expanded by expand_home
-  [ -n "$path" ] || path="~/.config/openspec-boss/lessons.md"
-  expand_home "$path"
-}
-
-# lessons_project_path <project> -- path of the project's lessons store:
-# '[lessons] project' relative to the project root, or the default
-# openspec/lessons.md. An absolute or ~ path is used as is.
-lessons_project_path() {
-  local project="$1" cfg path
-  cfg="$(config_json)" || return 1
-  path="$(printf '%s' "$cfg" | jq -r '.lessons.project // empty')"
-  [ -n "$path" ] || path="openspec/lessons.md"
-  # shellcheck disable=SC2088  # a literal tilde, expanded by expand_home
-  case "$path" in
-    /*) printf '%s\n' "$path" ;;
-    "~"|"~/"*) expand_home "$path" ;;
-    *) printf '%s/%s\n' "$project" "$path" ;;
-  esac
-}
-
-# journal_project_path <project> -- path of the project's decision journal:
-# '[journal] project' relative to the project root, or the default
-# openspec/journal.md. An absolute or ~ path is used as is.
-journal_project_path() {
-  local project="$1" cfg path
-  cfg="$(config_json)" || return 1
-  path="$(printf '%s' "$cfg" | jq -r '.journal.project // empty')"
-  [ -n "$path" ] || path="openspec/journal.md"
-  # shellcheck disable=SC2088  # a literal tilde, expanded by expand_home
-  case "$path" in
-    /*) printf '%s\n' "$path" ;;
-    "~"|"~/"*) expand_home "$path" ;;
-    *) printf '%s/%s\n' "$project" "$path" ;;
-  esac
-}
-
-# lessons_prompt_block <global-file> <project-file> -- the "known lessons"
-# block for the apply prompt: global lessons first, then project lessons,
-# capped at BOSS_LESSONS_MAX rules and BOSS_LESSONS_MAX_CHARS characters.
-# Prints nothing when neither store yields an active lesson; an unreadable
-# store is logged and skipped.
-lessons_prompt_block() {
-  local gfile="$1" pfile="$2"
-  local max="${BOSS_LESSONS_MAX:-20}" maxchars="${BOSS_LESSONS_MAX_CHARS:-2000}"
-  local -a lines=()
-  local out rc l header len n
-  out="$(lessons_read_active "$gfile")"; rc=$?
-  [ "$rc" -eq 0 ] || log "warning: cannot read lessons file $gfile"
-  while IFS= read -r l; do [ -n "$l" ] && lines+=("$l"); done <<<"$out"
-  out="$(lessons_read_active "$pfile")"; rc=$?
-  [ "$rc" -eq 0 ] || log "warning: cannot read lessons file $pfile"
-  while IFS= read -r l; do [ -n "$l" ] && lines+=("$l"); done <<<"$out"
-  [ "${#lines[@]}" -gt 0 ] || return 0
-
-  header="Verified lessons from earlier runs:"
-  len="${#header}"
-  n=0
-  out="$header"
-  for l in "${lines[@]}"; do
-    [ "$n" -lt "$max" ] || break
-    [ $(( len + ${#l} + 1 )) -le "$maxchars" ] || break
-    out="$out"$'\n'"$l"
-    len=$(( len + ${#l} + 1 ))
-    n=$(( n + 1 ))
-  done
-  [ "$n" -gt 0 ] || return 0
-  printf '%s' "$out"
-}
-
-# lessons_active_json <file> -- the active lessons of a store as a JSON array
-# (empty when the store is missing or unreadable, which is logged).
-lessons_active_json() {
-  local file="$1" out rc
-  out="$(lessons_read_active "$file")"; rc=$?
-  [ "$rc" -eq 0 ] || log "warning: cannot read lessons file $file"
-  printf '%s' "$out" | jq -Rsc 'split("\n") | map(select(length > 0))'
-}
-
-# find_openspec_root <dir> -- nearest ancestor containing openspec/, or empty
-find_openspec_root() {
-  local dir="$1"
-  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
-    if [ -d "$dir/openspec" ]; then
-      printf '%s' "$dir"
-      return 0
-    fi
-    dir="$(dirname "$dir")"
-  done
-  return 1
-}
-
-# resolve_project [<name|path>] -- print the absolute project path.
-# Registry name, existing directory, or upward search from $PWD.
-resolve_project() {
-  local name="${1:-}" cfg project
-  cfg="$(config_json)" || exit 1
-  if [ -z "$name" ]; then
-    project="$(find_openspec_root "$PWD")"
-    if [ -z "$project" ]; then
-      die_json "project_unknown" "cannot derive a project from $PWD (no openspec/ found upwards)"
-    fi
-  else
-    project="$(printf '%s' "$cfg" | jq -r --arg n "$name" '
-      (.projects[$n] // empty)
-      | if type == "string" then .
-        elif type == "object" then (.path // "")
-        else "" end')"
-    if [ -z "$project" ]; then
-      if [ -d "$(expand_home "$name")" ]; then
-        project="$name"
-      else
-        local registered
-        registered="$(printf '%s' "$cfg" | jq -r '(.projects // {}) | keys | join(", ") | if . == "" then "(none)" else . end')"
-        die_json "project_unknown" "unknown project '$name'; registered projects: $registered"
-      fi
-    fi
-  fi
-  local given="$project"
-  project="$(canonical_path "$project")"
-  if [ ! -d "$project/openspec/changes" ]; then
-    if [ -n "$name" ] && [ "$given" != "$name" ]; then
-      die_json "project_invalid" "project '$name' -> '$given' -> '$project' is not an OpenSpec project (missing openspec/changes)"
-    fi
-    die_json "project_invalid" "'$given' -> '$project' is not an OpenSpec project (missing openspec/changes)"
-  fi
-  printf '%s\n' "$project"
-}
-
-# ------------------------------------------------------- worktree settings ---
-
-# mission_worktree_mode -- the configured worktree mode: auto, always or never.
-# An invalid value is a config error, not a silent fallback.
 main() {
   require_cmd jq
   case "${1:-}" in
-    config-json) shift; config_json "$@" ;;
+    init) shift; cmd_init "$@" ;;
+    config-json) shift; config_json_cmd "$@" ;;
+    config) shift; config_json_cmd "$@" ;;
+    run|start|loop) shift; cmd_run "$@" ;;
+    stop) shift; cmd_stop "$@" ;;
+    resume) shift; cmd_resume "$@" ;;
+    status) shift; cmd_status "$@" ;;
+    queue) shift; cmd_queue "$@" ;;
+    goal) shift; cmd_goal "$@" ;;
+    journal) shift; cmd_journal "$@" ;;
     dispatch) shift; cmd_dispatch "$@" ;;
     plan) shift; cmd_plan "$@" ;;
-    job) shift; cmd_job "$@" ;;
-    status) shift; cmd_status "$@" ;;
+    session) shift; cmd_session "$@" ;;
     review) shift; cmd_review "$@" ;;
-    model) shift; cmd_model "$@" ;;
-    wait) shift; cmd_wait "$@" ;;
-    recover) shift; cmd_recover "$@" ;;
-    inbox) shift; cmd_inbox "$@" ;;
-    journal) shift; cmd_journal "$@" ;;
-    acp-event) shift; cmd_acp_event "$@" ;;
-    doctor) shift; cmd_doctor "$@" ;;
     test) shift; cmd_test "$@" ;;
     run-locked) shift; cmd_run_locked "$@" ;;
-    retrigger) shift; cmd_retrigger "$@" ;;
-    retarget) shift; cmd_retarget "$@" ;;
-    finish) shift; cmd_finish "$@" ;;
-    park) shift; cmd_park "$@" ;;
-    resume) shift; cmd_resume "$@" ;;
-    interrupt) shift; cmd_interrupt "$@" ;;
-    answer) shift; cmd_answer "$@" ;;
+    doctor) shift; cmd_doctor "$@" ;;
+    model) shift; cmd_model "$@" ;;
     skills) shift; cmd_skills "$@" ;;
-    claim) shift; cmd_claim "$@" ;;
-    session) shift; cmd_session "$@" ;;
-    mission) shift; cmd_mission "$@" ;;
-    reconcile) shift; cmd_reconcile "$@" ;;
+    mission|job|finish|park|retarget|retrigger|interrupt|answer|inbox|reconcile|wait|recover|claim|acp-event)
+      removed_command "$1" ;;
     -v|--version) boss_version_line ;;
     -h|--help) usage ;;
     "") usage ;;
     *) usage_error "unknown command: ${1:-}" ;;
   esac
+}
+
+boss_version_line() {
+  local dir="${BIN_DIR:-}" commit=""
+  if [ -n "$dir" ]; then
+    commit="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)"
+    if [ -n "$commit" ] && [ -n "$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+      commit="$commit-dirty"
+    fi
+    [ -n "$commit" ] || commit="$(cat "$dir/.boss-runtime-commit" 2>/dev/null || true)"
+  fi
+  if [ -n "$commit" ]; then
+    printf 'boss %s (%s)\n' "$BOSS_VERSION" "$commit"
+  else
+    printf 'boss %s\n' "$BOSS_VERSION"
+  fi
 }
 
 main "$@"

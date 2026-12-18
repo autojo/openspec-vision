@@ -1,3 +1,46 @@
+## 2.0.0
+
+Breaking simplification to one small autonomous loop and one boss skill.
+
+### Changed
+
+- `boss` now runs one serial autonomous loop per project: an optional short
+  `openspec/goal.md`, a visible `openspec/queue.md`, `.boss/state.json` and
+  `.boss/journal.md`, a project-scoped run lock, `boss stop` at the next safe
+  boundary, and crash/restart resume of the active change at its recorded phase.
+- Project configuration is the single gitignored `boss.toml` in the project
+  root. The global `~/.config/openspec-boss/boss.toml`, `[projects]` registry,
+  profiles, named agents and global defaults are removed; a missing project
+  config is rejected and a tracked config gets a `boss doctor` warning. The
+  slim schema has roles, native runner definitions, minimal model metadata,
+  `[tests]` command/timeout and an optional review runner. `boss init` creates
+  the project template and gitignore entries without overwriting an existing
+  file.
+- Codex, Claude Code and OpenCode all start as native Herdr tabs with the same
+  project-config runner arguments (`--kind codex|claude|opencode`). The ACP
+  transport, supervisor, sockets, permission ledger, pre-prompt model gate and
+  ACP-only configuration paths are removed. Model verification happens after
+  the first answer from the harness session record or OpenCode API and reports
+  `confirmed`/`mismatch`/`unverifiable` without fabricating confirmation.
+- One active change runs directly in the project checkout on a
+  `boss/<change>` branch. Worktrees, parallel missions, slots and mission/queue
+  conflict machinery are removed; no worktree is created by the loop.
+- Each change runs exploration (plan worker writes proposal/specs/design/
+  tasks), apply, the hard test gate (positive executed test count required),
+  optional configured review (findings return to the applying worker until
+  clean), commit, OpenSpec archive, fast-forward/merge to the base branch and
+  branch cleanup, then updates queue/journal and continues.
+- `boss status`, `boss queue`, `boss journal` and `boss goal` expose the active
+  change, phase, branch, worker, last test/review result and next queued or
+  derived change in JSON and text.
+- `vision/SKILL.md` and its project-plan/phase requirements are retired; the
+  single `boss/SKILL.md` carries the loop procedure, evidence rules and
+  reporting rules inline. The command wrappers are regenerated for the smaller
+  command surface; removed commands fail cleanly.
+- `BOSS_VERSION` is `2.0.0`; `runtime/MANIFEST.sha256` records the new runtime
+  (`boss-acp`, `boss_acp.py`, `boss_process.py`, `boss-mission.sh`,
+  `boss-jobs.sh` and `boss-waiter` are gone; `boss_state.py` is added).
+
 # Changelog
 
 ## 1.13.0

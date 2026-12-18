@@ -1,5 +1,5 @@
 ---
-description: "Commit or start the plan of an OpenSpec change"
+description: "Start an exploration/planning worker for one change"
 ---
 
-Run `boss plan $ARGUMENTS` and summarize the JSON result for the user. On error, report the error message from stderr.
+Run `boss plan start $ARGUMENTS` and summarize the result JSON for the user. On error, report the error message from stderr.

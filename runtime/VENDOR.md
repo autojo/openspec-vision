@@ -9,40 +9,29 @@ The files in `bin/` and `lib/` are the boss runtime this repository ships.
 
 The runtime is licensed under the MIT license; see `LICENSE` in this directory.
 
-## Local changes since the snapshot
+## Current shape
 
-The snapshot is the starting point, not the current state. Everything below was
-added or changed here and has no upstream counterpart:
+The 2.0.0 rewrite replaced the multi-transport/multi-worktree runtime with one
+serial autonomous loop and native Herdr worker tabs:
 
-- human-task parking, the `waiting_human` state, and the `park` / `resume`
-  commands
-- mission dependency annotations, per-change mission runners, and the
-  `reconcile` gate
-- caller identity and wake routing hardening (`boss retrigger --as`,
-  `boss claim --as`, wake plans, wake events)
-- OpenCode V1/V2 runner support (`--auto` for V2, inline permission env for V1)
-- worktree applies, per-change `touches` locks, parallel missions
-- command modules: `bin/boss` is now the entry point and the command groups
-  live in `bin/boss-{apply,status,review,run,doctor,mission}.sh`
-- state and dispatch locking (`lock_acquire` and friends in `bin/boss-lib.sh`)
-- the deny policy (`BOSS_POLICY_DENY_DEFAULT`, `policy_check`,
-  `--disallowedTools` for claude runners)
-- `run_with_deadline` in `bin/boss-lib.sh`, so the integration test runs on
-  macOS instead of being skipped for the missing `timeout(1)`
-- `boss_cwd_related` compares physical paths, so a project opened through a
-  symlink (macOS `/tmp`, `/var`) is not reported as a caller identity mismatch
-- the ACP transport (`bin/boss-acp` plus `lib/boss_acp.py`): a detached
-  supervisor owns a `<command> acp` child, drives the session and turn,
-  bridges permissions, cancels, resumes with `session/load`, writes the JSONL
-  transcript and exposes a per-apply Unix control socket
+- `bin/boss` is the dispatcher; command modules are `boss-apply.sh`,
+  `boss-status.sh`, `boss-review.sh`, `boss-run.sh`, `boss-test.sh`,
+  `boss-doctor.sh` and `boss-model.sh`, over shared helpers in `boss-lib.sh`.
+- `lib/boss_model.py` reads Claude/Codex session records and the OpenCode API;
+  `lib/boss_state.py` reads and edits the project queue and goal.
+- Project configuration is the gitignored `<project>/boss.toml`; there is no
+  global configuration file or project registry.
+- Project state is `<project>/.boss/` (`state.json`, `journal.md`, `run.lock`).
+- Commands: `init`, `config-json`, `run`, `stop`, `resume`, `status`, `queue`,
+  `goal`, `journal`, `dispatch`, `plan`, `session`, `review`, `test`,
+  `run-locked`, `doctor`, `model` and `skills`.
+- `run_with_deadline` keeps test timeouts portable on macOS. The shared suite
+  lock serialises `boss test` and `boss run-locked`.
 
 ## Updating
 
-Updating the snapshot is a deliberate change, not an automatic sync with the
-source repository:
-
 1. Diff the new snapshot against `bin/` and carry the local changes above.
-2. Run `./tests/run.sh` - the suite covers the local behaviour, not upstream's.
+2. Run `./tests/run.sh` - the suite covers the local behaviour.
 3. Run `./scripts/runtime-manifest.sh --write` and commit the new
    `MANIFEST.sha256` together with the code.
 4. Bump `BOSS_VERSION` when the change is user-visible.

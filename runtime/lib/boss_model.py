@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """boss-model -- read-only model and usage adapters for the boss runtime.
 
-The ACP supervisor reads the model and effort from the agent's own session
-configuration before the first prompt (see boss_acp.py). A native agent has no
-such channel: its model is only visible in the record the agent writes while it
-works. This module reads that record after the first answer and reports what it
-found, without ever starting or prompting an agent itself.
+A native agent reports its model in the session record the harness writes
+while it works (or through the OpenCode session API). This module reads that
+record after the first answer and reports what it found, without ever starting
+or prompting an agent itself.
 
 Usage:
   boss_model.py native-confirm --runner <json> --state <state-file|-> \
@@ -629,7 +628,7 @@ def cmd_native_confirm(args) -> int:
     runner = read_runner(args.runner, args.runner_json)
     state = read_state(args.state)
     model_obj = state.get("model") if isinstance(state.get("model"), dict) else {}
-    declared = model_obj.get("declared") or (state.get("acp") or {}).get("model")
+    declared = model_obj.get("declared")
     effort_declared = model_obj.get("effort_declared")
     if not declared:
         declared = runner.get("model")
@@ -642,11 +641,8 @@ def cmd_native_confirm(args) -> int:
     since = epoch_of_iso(args.since) if args.since else None
     if since is None:
         since = epoch_of_iso(str(state.get("started_at") or ""))
-    start = runner.get("start") or "herdr"
-    kind = runner.get("kind") or ("" if start == "acp" else start)
-    if start == "acp":
-        out = result("unverifiable", message="the ACP transport confirms in the supervisor, not in a session record")
-    elif kind == "claude":
+    kind = runner.get("kind") or ""
+    if kind == "claude":
         root = args.claude_dir or os.environ.get("BOSS_CLAUDE_PROJECTS_DIR") or os.path.join(
             os.path.expanduser("~"), ".claude", "projects"
         )

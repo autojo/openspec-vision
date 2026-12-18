@@ -1,5 +1,5 @@
 ---
-description: "Resume a parked change with a fresh dispatch"
+description: "Resume a paused or stopped autonomous loop"
 ---
 
-Run `boss resume $ARGUMENTS` and summarize the JSON result for the user. On error, report the error message from stderr.
+Run `boss resume $ARGUMENTS` and summarize the loop result JSON for the user. On error, report the error message from stderr.

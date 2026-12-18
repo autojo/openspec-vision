@@ -1,9 +1,9 @@
 ---
 name: "Boss: Model"
-description: "Show runner models, billing and trial state; check a runner or run an authorized trial"
+description: "List runner model metadata or check one runner"
 allowed-tools: Bash(boss:*)
 category: "Boss"
 tags: ["boss", "workflow"]
 ---
 
-Run `boss model $ARGUMENTS` and summarize the JSON result for the user (runner, model, effort, provider, billing, limit, trial state; `check` sends no prompt). On error, report the error message from stderr.
+Run `boss model $ARGUMENTS` and summarize the runner metadata for the user. On error, report the error message from stderr.

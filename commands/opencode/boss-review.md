@@ -1,5 +1,5 @@
 ---
-description: "Gather deterministic review facts for an apply: tasks, validate, tests, git, friction"
+description: "Run or start the optional independent review"
 ---
 
-Run `boss review $ARGUMENTS --json` and summarize the JSON result for the user (tasks, validate, tests, git, friction). Read the changed files yourself to judge whether the diff is plausible. On error, report the error message from stderr.
+Run `boss review $ARGUMENTS --json` and summarize the review verdict and findings for the user. On error, report the error message from stderr.
