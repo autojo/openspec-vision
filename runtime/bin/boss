@@ -26,6 +26,13 @@ for _boss_module in apply status review run doctor model test; do
 done
 unset _boss_module BOSS_SELF BOSS_LINK BOSS_LIB_DIR
 
+release_project_lock_on_exit() {
+  if [ -n "${BOSS_LOCK_PROJECT:-}" ]; then
+    run_lock_release "$BOSS_LOCK_PROJECT" 2>/dev/null || true
+  fi
+}
+trap release_project_lock_on_exit EXIT
+
 usage() {
   cat >&2 <<'EOF'
 boss -- one serial autonomous OpenSpec change loop per project (see README.md)
@@ -88,7 +95,7 @@ cmd_init() {
   ensure_project_ignores "$project"
   if [ -f "$config" ]; then
     jq -nc --arg project "$project" --arg config "$config" \
-      '{status: "exists", project: $project, config: $config, modified: false}'
+      '{status: "exists", project: $project, config: $config, modified: false, pinned: null, warnings: []}'
     return 0
   fi
   for kind in codex claude opencode; do
@@ -134,14 +141,21 @@ cmd_init() {
     for kind in $found; do
       printf '[runners.%s]\n' "$kind"
       printf 'kind = "%s"\n' "$kind"
+      printf '# Pin the model and effort so the boss verifies them after the first answer:\n'
+      printf '# model = "provider/model"\n'
+      printf '# effort = "high"\n'
       printf 'apply = "%s"\n\n' "$(apply_template_for "$kind")"
     done
     detect_test_cmd_init "$project"
   } >"$config" || die_json "config_write" "cannot write $config"
   ensure_project_ignores "$project"
+  local warnings_json
+  warnings_json='["generated runners are unpinned; set model and effort in boss.toml to pin and verify them"]'
+  printf 'warning: generated runners are unpinned; set model and effort in %s\n' "$config" >&2
   jq -nc --arg project "$project" --arg config "$config" --arg roles "plan=$plan_kind apply=$apply_kind review=${review_kind:-off} boss=$boss_kind" \
+    --argjson warnings "$warnings_json" \
     '{status: "created", project: $project, config: $config, modified: true,
-      gitignored: true, roles: $roles}'
+      gitignored: true, pinned: false, warnings: $warnings, roles: $roles}'
 }
 
 detect_test_cmd_init() {
@@ -150,7 +164,7 @@ detect_test_cmd_init() {
     printf '[tests]\ncommand = "./tests/run.sh"\ntimeout_s = 300\n'
   elif [ -f "$project/package.json" ] && jq -e '.scripts.test' "$project/package.json" >/dev/null 2>&1; then
     printf '[tests]\ncommand = "npm test"\ntimeout_s = 300\n'
-  elif [ -f "$project/pytest.ini" ] || [ -f "$project/pyproject.toml" ] && grep -q pytest "$project/pyproject.toml" 2>/dev/null; then
+  elif [ -f "$project/pytest.ini" ] || { [ -f "$project/pyproject.toml" ] && grep -q pytest "$project/pyproject.toml" 2>/dev/null; }; then
     printf '[tests]\ncommand = "pytest"\ntimeout_s = 300\n'
   elif [ -f "$project/Makefile" ] && grep -qE '^test:' "$project/Makefile" 2>/dev/null; then
     printf '[tests]\ncommand = "make test"\ntimeout_s = 300\n'

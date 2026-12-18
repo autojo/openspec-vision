@@ -610,7 +610,7 @@ runner_tab_args() {
           *'#'*) ;;
           *)
             if [ -n "$variant" ]; then model="$model#$variant"
-            elif [ -n "$effort" ] && { [ "$role" = "plan" ] || [ "$role" = "review" ]; }; then model="$model#$effort"; fi
+            elif [ -n "$effort" ]; then model="$model#$effort"; fi
             ;;
         esac
         printf -- '--model\n%s\n' "$model"
@@ -1132,28 +1132,41 @@ verify_worker_model() {
   state_file="$(state_file_for "$project")"
   declared="$(printf '%s' "$runner" | jq -r '.model // empty')"
   effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
-  tmp="$(mktemp)"
-  jq -n --arg d "$declared" --arg e "$effort" --arg s "$started_at" --arg sid "$session_id" \
-    --argjson expect "$(printf '%s' "$runner" | jq -c '.expect // []')" \
-    '{model: {declared: (if $d == "" then null else $d end),
-              effort_declared: (if $e == "" then null else $e end),
-              expect: $expect, status: "pending"},
-      started_at: $s,
-      session_id: (if $sid == "" then null else $sid end),
-      opencode_session_id: (if $sid == "" then null else $sid end),
-      native_session_id: (if $sid == "" then null else $sid end),
-      codex_session_id: (if $sid == "" then null else $sid end),
-      claude_session_id: (if $sid == "" then null else $sid end)}' >"$tmp"
-  result="$(model_native_confirm "$tmp" "$runner" "$started_at" "$session_id")"
-  rm -f "$tmp"
+  if [ -z "$declared" ]; then
+    result="$(jq -nc '{status: "unverifiable", source: null, model: null, effort: null,
+      seen: [], cost_usd: null, tokens: null, unpinned: true,
+      effort_status: "unverifiable",
+      message: "runner declares no model; model verification is unpinned"}')"
+  else
+    tmp="$(mktemp)"
+    jq -n --arg d "$declared" --arg e "$effort" --arg s "$started_at" --arg sid "$session_id" \
+      --argjson expect "$(printf '%s' "$runner" | jq -c '.expect // []')" \
+      '{model: {declared: $d,
+                effort_declared: (if $e == "" then null else $e end),
+                expect: $expect, status: "pending"},
+        started_at: $s,
+        session_id: (if $sid == "" then null else $sid end),
+        opencode_session_id: (if $sid == "" then null else $sid end),
+        native_session_id: (if $sid == "" then null else $sid end),
+        codex_session_id: (if $sid == "" then null else $sid end),
+        claude_session_id: (if $sid == "" then null else $sid end)}' >"$tmp"
+    result="$(model_native_confirm "$tmp" "$runner" "$started_at" "$session_id")"
+    rm -f "$tmp"
+  fi
   mkdir -p "$(dirname "$state_file")" 2>/dev/null || true
   state_update "$project" '
     .model = {
-      declared: $declared,
+      declared: (if $declared == "" then null else $declared end),
       effort_declared: (if $effort == "" then null else $effort end),
       status: ($r.status // "unverifiable"),
-      confirmed: (if ($r.status // "") == "confirmed" then ($r.model // $declared) else null end),
-      effort_confirmed: (if ($r.status // "") == "confirmed" then (if ($r.effort // null) != null then $r.effort else (if $effort == "" then null else $effort end) end) else null end),
+      unpinned: (if ($r.unpinned // false) == true or $declared == "" then true else false end),
+      confirmed: (if $declared != "" and ($r.status // "") == "confirmed" then ($r.model // $declared) else null end),
+      effort_confirmed: (if ($r.status // "") == "confirmed" and ($r.effort // null) != null then $r.effort else null end),
+      effort_status: (if $effort == "" then (if ($r.effort // null) != null then "reported" else "not_declared" end)
+                      elif ($r.status // "") == "mismatch" and ($r.effort // null) != null and $r.effort != $effort then "mismatch"
+                      elif ($r.status // "") == "confirmed" and ($r.effort // null) != null and $r.effort == $effort then "confirmed"
+                      else "unverifiable" end),
+      effort_actual: ($r.effort // null),
       actual: ($r.model // null),
       source: ($r.source // null),
       seen: ($r.seen // []),
@@ -1161,6 +1174,7 @@ verify_worker_model() {
       tokens: ($r.tokens // null),
       billing: (if $billing == "" then null else $billing end),
       provider: (if $provider == "" then null else $provider end),
+      vendor: (if $vendor == "" then null else $vendor end),
       message: ($r.message // ""),
       checked_at: $at
     }
@@ -1170,11 +1184,12 @@ verify_worker_model() {
         model_checked_at: $at
       })})
     | .worker = ((.worker // {}) + {model: .model, model_status: .model.status})
-    | (if $role == "review" then .last_review = ((.last_review // {}) + {model: .model.declared, model_status: .model.status, model_source: .model.source}) else . end)
+    | (if $role == "review" then .last_review = ((.last_review // {}) + {model: .model.declared, model_status: .model.status, model_source: .model.source, effort_status: .model.effort_status}) else . end)
     | .updated_at = $at
   ' --arg role "$role" --argjson r "$result" --arg declared "$declared" --arg effort "$effort" \
     --arg billing "$(printf '%s' "$runner" | jq -r '.billing // empty')" \
     --arg provider "$(printf '%s' "$runner" | jq -r '.provider // empty')" \
+    --arg vendor "$(printf '%s' "$runner" | jq -r '.vendor // empty')" \
     --arg at "$(now_iso)" 8>&- || true
   printf '%s\n' "$result"
 }
@@ -1303,6 +1318,7 @@ next_change_for() {
 # --- project run lock ----------------------------------------------------
 
 RUN_LOCK_HELD=0
+BOSS_LOCK_PROJECT=""
 run_lock_acquire() {
   local project="$1" lock
   lock="$(run_lock_path_for "$project")"
@@ -1315,41 +1331,60 @@ run_lock_acquire() {
     fi
     printf '%s\n' "$$" >"$lock" 2>/dev/null || true
     RUN_LOCK_HELD=1
+    BOSS_LOCK_PROJECT="$project"
     return 0
   fi
-  local d="$lock.d" i=0
+  local d="$lock.d" i=0 pid
   while ! mkdir "$d" 2>/dev/null; do
-    if [ -f "$d/pid" ] && ! kill -0 "$(cat "$d/pid" 2>/dev/null || printf 0)" 2>/dev/null; then
-      rm -rf "$d" 2>/dev/null || true
-      continue
-    fi
+    pid="$(cat "$d/pid" 2>/dev/null || true)"
+    case "$pid" in
+      ''|*[!0-9]*) ;;
+      *)
+        if ! kill -0 "$pid" 2>/dev/null; then
+          rm -rf "$d" 2>/dev/null || true
+          continue
+        fi
+        ;;
+    esac
     i=$((i + 1))
     [ "$i" -lt 20 ] || die_json "run_locked" "another boss process holds the project run lock for $project"
     sleep 0.05 2>/dev/null || sleep 1
   done
   printf '%s\n' "$$" >"$d/pid"
   RUN_LOCK_HELD=1
+  BOSS_LOCK_PROJECT="$project"
 }
 
 run_lock_release() {
-  local project="${1:-}"
+  local project="${1:-$BOSS_LOCK_PROJECT}" d pid
   if command -v flock >/dev/null 2>&1; then
     exec 8>&- || true
   elif [ -n "$project" ]; then
-    rm -rf "$(run_lock_path_for "$project").d" 2>/dev/null || true
+    d="$(run_lock_path_for "$project").d"
+    pid="$(cat "$d/pid" 2>/dev/null || true)"
+    if [ -z "$pid" ] || [ "$pid" = "$$" ]; then
+      rm -rf "$d" 2>/dev/null || true
+    fi
   fi
   RUN_LOCK_HELD=0
+  BOSS_LOCK_PROJECT=""
 }
 
 run_lock_held() {
-  local project="$1" lock
+  local project="$1" lock d pid
   lock="$(run_lock_path_for "$project")"
-  [ -f "$lock" ] || return 1
-  command -v flock >/dev/null 2>&1 || return 0
-  if flock -n "$lock" -c : >/dev/null 2>&1; then
-    return 1
+  if command -v flock >/dev/null 2>&1; then
+    [ -f "$lock" ] || return 1
+    if flock -n "$lock" -c : >/dev/null 2>&1; then
+      return 1
+    fi
+    return 0
   fi
-  return 0
+  d="$lock.d"
+  [ -d "$d" ] || return 1
+  pid="$(cat "$d/pid" 2>/dev/null || true)"
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$pid" 2>/dev/null
 }
 
 # --- shared suite lock ---------------------------------------------------
@@ -1670,4 +1705,22 @@ git_commit_all() {
 
 git_short_sha() {
   git -C "$1" rev-parse --short HEAD 2>/dev/null || true
+}
+
+# git_unrelated_dirty_paths <project> -- paths with uncommitted changes outside
+# boss-owned inputs (openspec/, .boss/, boss.toml). Used to refuse/pause a new
+# change instead of sweeping unrelated operator work into its commit.
+git_unrelated_dirty_paths() {
+  local project="$1" line path
+  git -C "$project" status --porcelain --untracked-files=all 2>/dev/null | while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    path="${line#???}"
+    case "$path" in
+      *" -> "*) path="${path#* -> }" ;;
+    esac
+    case "$path" in
+      openspec/*|reviews/*|.boss/*|boss.toml) continue ;;
+    esac
+    printf '%s\n' "$path"
+  done
 }

@@ -55,8 +55,11 @@ boss init --project /path/to/project
 `boss init` never overwrites an existing `boss.toml`. It adds `.boss/` and
 `boss.toml` to `.gitignore`, detects the harnesses available on `PATH`
 (Codex, Claude Code, OpenCode) and writes a slim configuration that resolves
-those roles. The project file is never modified during normal runs; `boss
-doctor` warns when `boss.toml` is tracked by Git.
+those roles. Generated runners are unpinned: `boss init` warns and leaves
+commented `model`/`effort` fields, because an unpinned runner is reported as
+`unverifiable` with `confirmed` null until the operator pins a model. The
+project file is never modified during normal runs; `boss doctor` warns when
+`boss.toml` is tracked by Git.
 
 The slim schema is:
 

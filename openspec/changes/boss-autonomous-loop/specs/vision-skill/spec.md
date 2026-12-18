@@ -65,3 +65,67 @@
 ### Requirement: The shared run carries the review loop
 **Reason**: The shared vision/boss review loop is replaced by the optional review stage in `boss-autonomous-loop`.
 **Migration**: Enable review by configuring a review runner in `boss.toml`; otherwise green tests suffice.
+
+### Requirement: Direct CLI operation
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Global installation
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Whole skill file set installed
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Installer replaces a symlink at the target
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Idempotent installation
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Install verification
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Uninstall
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Migration documented
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Bundled runtime
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: One-command install
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Runtime installation
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Command wrappers installed
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Herdr integration
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Prerequisite check
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Default boss-skill migration
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.
+
+### Requirement: Runtime attribution
+**Reason**: The vision skill and its installer/planning surface are retired in favour of the single boss skill and project-local configuration.
+**Migration**: Use the single boss skill and project-local boss.toml; see README.md.

@@ -145,7 +145,8 @@ cmd_dispatch() {
   local project runner branch state active base_branch started_at test_cmd prompt agent worker worker_started session_result model_result model_json
   project="$(resolve_project "$project_name")"
   git_repo_check "$project"
-  ensure_project_ignores "$project"
+  mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
+  run_lock_acquire "$project"
   runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
   state="$(state_read_json "$project")"
   active="$(printf '%s' "$state" | jq -r '.active_change // .active.change // empty')"
@@ -162,6 +163,14 @@ cmd_dispatch() {
         worker: ($s.worker // null)}'
     return 0
   fi
+  local dirty_paths dirty_json
+  dirty_paths="$(git_unrelated_dirty_paths "$project")"
+  if [ -n "$dirty_paths" ]; then
+    dirty_json="$(printf '%s\n' "$dirty_paths" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+    die_json "dirty_workspace" "unrelated uncommitted files in $project; commit, stash or remove them before dispatching a new change" \
+      "$(jq -nc --argjson paths "$dirty_json" '{paths: $paths}')"
+  fi
+  ensure_project_ignores "$project"
   base_branch="$(git_current_branch "$project")"
   if [ -z "$base_branch" ] || printf '%s' "$base_branch" | grep -q '^boss/'; then
     base_branch="$(printf '%s' "$state" | jq -r '.base_branch // empty')"
@@ -189,6 +198,9 @@ cmd_dispatch() {
     | .stop_requested = false
     | .started_at = $started
     | .updated_at = $started
+    | .next_change = null
+    | .workers = {}
+    | .worker = null
     | .active ={
         change: $change, phase: "apply", branch: $branch, base_branch: $base,
         started_at: $started, worker: null, last_test: null, last_review: null

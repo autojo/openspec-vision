@@ -15,6 +15,8 @@ cmd_test() {
     esac
   done
   project="$(resolve_project "$project_name")"
+  mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
+  run_lock_acquire "$project"
   out="$(exec 8>&-; test_gate_execute "$project" "$change" test)" || rc=$?
   rc="${rc:-0}"
   if [ -z "$out" ]; then

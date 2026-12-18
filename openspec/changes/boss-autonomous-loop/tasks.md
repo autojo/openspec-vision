@@ -102,41 +102,41 @@
 Review: `reviews/f04b55d8f2b524114b7504a62bcfba38404f0e09-independent-review-deepseek-tab.md`
 (verdict `findings`: 2 P1, 8 P2; P3 findings are accepted gaps for this round).
 
-- [ ] 7.1 (P1) Make the change archives cleanly: keep main specs at their
+- [x] 7.1 (P1) Make the change archives cleanly: keep main specs at their
       pre-change state (or restructure deltas) so `openspec archive
       boss-autonomous-loop --yes` applies every spec add/modify/remove,
       including codex-native-runner changes; add a real archive dry-run/test
       assertion to `tests/run.sh` even when openspec is absent in CI.
-- [ ] 7.2 (P1) Fix goal-derived loop continuation: do not stop with
+- [x] 7.2 (P1) Fix goal-derived loop continuation: do not stop with
       `no_next_change` while a concrete next change was just derived/stored;
       derive a concrete change (or return empty when exhausted), make the stop
       condition depend on no next change, and test a goal-only run without
       `--once`.
-- [ ] 7.3 (P2) Stop fabricating confirmed effort in `verify_worker_model`: only
+- [x] 7.3 (P2) Stop fabricating confirmed effort in `verify_worker_model`: only
       set `effort_confirmed` when the session record names an effort; otherwise
       report null/unverifiable and add a missing-effort fixture.
-- [ ] 7.4 (P2) Do not report an unpinned runner as model-confirmed: return
+- [x] 7.4 (P2) Do not report an unpinned runner as model-confirmed: return
       unverifiable/explicit unpinned with `.confirmed` null when no model is
       declared; make `boss init` generate pinned runners or warn, and test both.
-- [ ] 7.5 (P2) Fix the non-flock run-lock fallback so `run_lock_held` uses the
+- [x] 7.5 (P2) Fix the non-flock run-lock fallback so `run_lock_held` uses the
       same path/liveness check as acquire and `boss stop` works without flock;
       add a no-flock stop fixture.
-- [ ] 7.6 (P2) Remove the silent archive fallback: a failing
+- [x] 7.6 (P2) Remove the silent archive fallback: a failing
       `openspec archive` must pause/report `archive_failed` and keep the active
       change directory rather than moving it and reporting archived; add a
       failing-openspec fixture.
-- [ ] 7.7 (P2) Take the project run lock in every state-mutating command
+- [x] 7.7 (P2) Take the project run lock in every state-mutating command
       (`dispatch`, `review`, `test`) as well as `run`/`resume`, or route them
       through one locked helper, and test dispatch/review/test concurrency
       against an active change.
-- [ ] 7.8 (P2) Clear/recompute `.next_change` when a change starts and exclude
+- [x] 7.8 (P2) Clear/recompute `.next_change` when a change starts and exclude
       the active change from status fallback so status never reports the active
       change as next; add an active-change status assertion.
-- [ ] 7.9 (P2) Resolve the stale `codex-native-runner` requirements: implement
+- [x] 7.9 (P2) Resolve the stale `codex-native-runner` requirements: implement
       vendor/billing reporting, policy_check output, provider gate and diagnostics
       or remove those requirements through a proper spec delta; add tests for
       every requirement that remains.
-- [ ] 7.10 Run syntax checks, `shellcheck -S warning`, `git diff --check`,
+- [x] 7.10 Run syntax checks, `shellcheck -S warning`, `git diff --check`,
       manifest verify, `openspec validate --all --strict`, the archive
       dry-run/check and the full suite through `boss test
       boss-autonomous-loop --project /home/ps/work/vision-skill`; commit all

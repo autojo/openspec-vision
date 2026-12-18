@@ -152,6 +152,8 @@ cmd_review() {
   [ -n "$change" ] || usage_error "usage: boss review [start] <change> [--project <path>] [--runner <name>] [--json]"
   local project runner configured verdict out
   project="$(resolve_project "$project_name")"
+  mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
+  run_lock_acquire "$project"
   if [ -n "$runner_name" ]; then
     runner="$(resolve_runner_json "$project" "$runner_name")" || exit 1
   else

@@ -51,6 +51,8 @@ def result(status: str, **fields) -> dict:
         "seen": [],
         "cost_usd": None,
         "tokens": None,
+        "unpinned": False,
+        "effort_status": None,
         "message": "",
     }
     base.update(fields)
@@ -593,7 +595,15 @@ def confirm(
     expect: list[str] | None = None,
 ) -> dict:
     status = str(record.get("status") or "unverifiable")
-    if status != "confirmed" or not declared:
+    if not declared:
+        record["status"] = "unverifiable"
+        record["unpinned"] = True
+        record["effort_status"] = "unverifiable"
+        record["message"] = "runner declares no model; model verification is unpinned"
+        return record
+    if status != "confirmed":
+        if record.get("effort_status") is None:
+            record["effort_status"] = "unverifiable"
         return record
     model = record.get("model")
     effort = record.get("effort")
@@ -607,13 +617,22 @@ def confirm(
             matched_alias = True
         else:
             record["status"] = "mismatch"
+            record["effort_status"] = "mismatch" if effort_declared and effort is not None else "unverifiable"
             record["message"] = f"declared model {declared!r}, the session record names {model!r}"
             return record
     if effort_declared and effort and effort != effort_declared:
         record["status"] = "mismatch"
+        record["effort_status"] = "mismatch"
         record["message"] = f"declared effort {effort_declared!r}, the session record names {effort!r}"
         return record
     record["status"] = "confirmed"
+    if effort_declared:
+        if effort is None:
+            record["effort_status"] = "unverifiable"
+        else:
+            record["effort_status"] = "confirmed"
+    else:
+        record["effort_status"] = "reported" if effort is not None else "not_declared"
     if matched_alias:
         record["message"] = (
             f"declared model {declared!r} matched {model!r} via expect; "
@@ -621,6 +640,8 @@ def confirm(
         )
     else:
         record["message"] = f"the session record names {model}"
+    if record.get("effort_status") == "unverifiable":
+        record["message"] += "; the session record names no effort, so effort is unverifiable"
     return record
 
 
@@ -642,7 +663,10 @@ def cmd_native_confirm(args) -> int:
     if since is None:
         since = epoch_of_iso(str(state.get("started_at") or ""))
     kind = runner.get("kind") or ""
-    if kind == "claude":
+    if not declared:
+        out = result("unverifiable", unpinned=True, effort_status="unverifiable",
+                     message="runner declares no model; model verification is unpinned")
+    elif kind == "claude":
         root = args.claude_dir or os.environ.get("BOSS_CLAUDE_PROJECTS_DIR") or os.path.join(
             os.path.expanduser("~"), ".claude", "projects"
         )
@@ -691,9 +715,6 @@ def cmd_native_confirm(args) -> int:
             or ""
         )
         out = read_opencode_record(str(session_id))
-        # The OpenCode session API is a detection path only: it can show that
-        # another model ran, but it cannot make a declaration true or false in
-        # advance, so a matching record stays "confirmed" only for quota models.
         out = confirm(declared, effort_declared, out, expect)
     else:
         out = result("unverifiable", message=f"no session-record adapter for kind {kind or 'unknown'}")

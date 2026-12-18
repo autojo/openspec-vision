@@ -118,15 +118,15 @@ explore spelling for a Codex runner and reject `/opsx-` and `/opsx:` spellings.
 ### Requirement: Codex model pinning and billing
 
 The runtime SHALL treat a native `codex` runner with a declared `model` as
-model-pinned and SHALL report its `[models]` provider, vendor and billing
-metadata. A subscription-backed model SHALL be usable with `billing = "quota"`;
-native starts pass the declared model arguments and verify the model after the
-first answer rather than refusing before the prompt.
+model-pinned and SHALL apply the existing catalog provider and vendor gates.
+Subscription-backed models SHALL be usable with `billing = "quota"`; a metered
+native Codex runner SHALL remain refused by the late-confirmation gate.
 
 #### Scenario: Codex counts as pinned
 
 - **WHEN** a Codex runner declares `model = "gpt-6.3-astra"`
-- **THEN** model checks treat it as pinned and `boss model list` does not report it as unpinned
+- **THEN** model checks treat it as pinned and `boss model list` does not report
+  it as unpinned
 
 #### Scenario: Provider gate applies
 
@@ -138,6 +138,11 @@ first answer rather than refusing before the prompt.
 - **WHEN** a Codex runner uses a catalog entry with `billing = "quota"` and the
   model is accepted at start
 - **THEN** dispatch is allowed without a pre-prompt confirmation
+
+#### Scenario: Metered native Codex refused
+
+- **WHEN** a Codex runner declares a catalog model with `billing = "metered"`
+- **THEN** dispatch fails with `model_confirmation_late`
 
 ### Requirement: Codex model verification status
 
@@ -188,16 +193,17 @@ write or modify `~/.codex/config.toml`.
 
 ### Requirement: Codex skill and documentation parity
 
-The single `boss/SKILL.md`, README and CHANGELOG SHALL document Codex as a
-native runner kind with its engine spellings, bypass default,
-`model`/`effort`/`profile` fields and `billing = "quota"` subscription usage.
+The shared RUN block in `boss/SKILL.md` and `vision/SKILL.md`, README and
+CHANGELOG SHALL document Codex as a native runner kind with its engine
+spellings, bypass default, `model`/`effort`/`profile` fields and `billing =
+"quota"` subscription usage; the two shared blocks SHALL stay byte-identical.
 
-#### Scenario: Boss skill names Codex
+#### Scenario: Shared block names Codex
 
-- **WHEN** the boss skill is inspected
+- **WHEN** the shared RUN block is inspected
 - **THEN** it names Codex engine spellings, bypass mode and quota billing
 
-#### Scenario: Single skill documentation
+#### Scenario: Shared block stays identical
 
-- **WHEN** the repository documentation is inspected
-- **THEN** Codex native runner behaviour is documented without a second skill
+- **WHEN** the boss and vision skill files are compared
+- **THEN** the marked shared blocks are byte-identical

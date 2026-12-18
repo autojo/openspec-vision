@@ -93,50 +93,32 @@ cmd_stop() {
 }
 
 cmd_resume() {
-  local -a orig=("$@")
-  local project_name="" arg project
-  while [ $# -gt 0 ]; do
-    arg="$1"; shift
-    case "$arg" in
-      --project) project_name="${1:-}"; shift ;;
-      -h|--help) usage ;;
-      --project=*) project_name="${arg#--project=}" ;;
-      --*) shift ;;
-      *) ;;
-    esac
-  done
-  project="$(resolve_project "$project_name")"
-  mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
-  rm -f "$(stop_file_for "$project")" 2>/dev/null || true
-  if [ -f "$(state_file_for "$project")" ]; then
-    state_update "$project" '.paused = false | .stop_requested = false | .status = (if (.active_change // .active.change // "") == "" then "idle" else "running" end) | .updated_at = $at' --arg at "$(now_iso)"
-  fi
-  journal_append "$project" "resumed"
-  cmd_run "${orig[@]}"
+  # cmd_run takes the project run lock before clearing the pause/stop markers,
+  # so resume obeys the same serialization as a fresh run.
+  cmd_run "$@"
 }
 
 archive_change_and_merge() {
-  local project="$1" change="$2" branch="$3" base="$4" rc=0 out archive_dir active_dir dest short_sha commit_sha merged=false
+  local project="$1" change="$2" branch="$3" base="$4" rc=0 out archive_dir active_dir short_sha commit_sha merged=false
   active_dir="$project/openspec/changes/$change"
-  mkdir -p "$project/openspec/changes/archive" 2>/dev/null || true
   if [ -d "$active_dir" ]; then
-    if command -v openspec >/dev/null 2>&1; then
-      out="$(cd "$project" && openspec archive "$change" --yes 2>&1)" || rc=$?
-      if [ "$rc" -ne 0 ]; then
-        log "openspec archive returned $rc: $(printf '%s' "$out" | tail -n 3)"
-      fi
-    else
-      rc=1
+    if ! command -v openspec >/dev/null 2>&1; then
+      printf 'openspec CLI is not available; cannot archive change %s' "$change"
+      return 1
+    fi
+    out="$(cd "$project" && openspec archive "$change" --yes 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      printf 'openspec archive failed for %s (exit %s): %s' "$change" "$rc" "$(printf '%s' "$out" | tail -n 3)"
+      return 1
     fi
     if [ -d "$active_dir" ]; then
-      dest="$project/openspec/changes/archive/$(date '+%Y-%m-%d')-$change"
-      [ -e "$dest" ] && dest="$dest-$(date '+%H%M%S')"
-      mkdir -p "$project/openspec/changes/archive" 2>/dev/null || true
-      mv "$active_dir" "$dest" 2>/dev/null || die_json "archive_failed" "could not archive change '$change' in $project"
+      printf 'openspec archive reported success but did not archive %s' "$change"
+      return 1
     fi
   fi
+  queue_set_status "$project" "$change" "done"
   archive_dir="$(ls -d "$project"/openspec/changes/archive/*-"$change" 2>/dev/null | head -n 1 || true)"
-  commit_sha="$(git_commit_all "$project" "chore(openspec): archive $change")" || die_json "archive_commit_failed" "could not commit archive changes for $change"
+  commit_sha="$(git_commit_all "$project" "chore(openspec): archive $change")" || { printf 'could not commit archive changes for %s' "$change"; return 1; }
   if [ -z "$commit_sha" ]; then
     commit_sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   fi
@@ -144,19 +126,23 @@ archive_change_and_merge() {
   local current
   current="$(git_current_branch "$project")"
   if [ -n "$base" ] && [ "$current" != "$base" ]; then
-    git -C "$project" checkout "$base" >/dev/null 2>&1 \
-      || die_json "merge_failed" "cannot check out base branch $base in $project"
+    if ! git -C "$project" checkout "$base" >/dev/null 2>&1; then
+      printf 'cannot check out base branch %s in %s' "$base" "$project"
+      return 1
+    fi
   fi
   if [ -n "$branch" ] && git_branch_exists "$project" "$branch"; then
     if ! git -C "$project" merge --ff-only "$branch" >/dev/null 2>&1; then
       if ! git -C "$project" -c user.name="${BOSS_GIT_AUTHOR_NAME:-boss}" \
           -c user.email="${BOSS_GIT_AUTHOR_EMAIL:-boss@localhost}" \
           merge --no-edit "$branch" >/dev/null 2>&1; then
-        die_json "merge_failed" "could not merge change branch $branch into $base in $project"
+        printf 'could not merge change branch %s into %s in %s' "$branch" "$base" "$project"
+        return 1
       fi
     fi
     if ! git -C "$project" merge-base --is-ancestor "$branch" "$base" >/dev/null 2>&1; then
-      die_json "merge_failed" "change branch $branch is not merged into $base in $project"
+      printf 'change branch %s is not merged into %s in %s' "$branch" "$base" "$project"
+      return 1
     fi
     merged=true
     git -C "$project" branch -D "$branch" >/dev/null 2>&1 || {
@@ -192,21 +178,40 @@ cmd_run() {
   project="$(resolve_project "$project_name")"
   apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
   git_repo_check "$project"
-  ensure_project_ignores "$project"
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
   BOSS_RUN_PROJECT="$project"
-  # Starting a run clears an operator pause/stop from a previous invocation; the
-  # active change (if any) resumes at its recorded phase.
-  rm -f "$(stop_file_for "$project")" 2>/dev/null || true
-  if [ ! -f "$(state_file_for "$project")" ]; then
-    state_update "$project" '{status: "running", paused: false, stop_requested: false, active_change: null, phase: null, updated_at: $at}' --arg at "$(now_iso)"
-  else
-    state_update "$project" '.paused = false | .stop_requested = false | .status = (if (.active_change // .active.change // "") == "" then "idle" else "running" end) | .updated_at = $at' --arg at "$(now_iso)"
+  # Refuse/pause a new change on unrelated uncommitted work, while still
+  # allowing a recorded active change to resume its own partial work.
+  project_state="$(state_read_json "$project")"
+  if [ -z "$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')" ]; then
+    local dirty_paths dirty_json
+    dirty_paths="$(git_unrelated_dirty_paths "$project")"
+    if [ -n "$dirty_paths" ]; then
+      dirty_json="$(printf '%s\n' "$dirty_paths" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+      state_update "$project" '
+        .status = "paused" | .paused = true | .stop_requested = false
+        | .last_result = {status: "dirty_workspace", paths: $paths, at: $at}
+        | .updated_at = $at
+      ' --argjson paths "$dirty_json" --arg at "$(now_iso)"
+      journal_append "$project" "paused before starting a change: unrelated uncommitted files in the checkout"
+      outcome="dirty_workspace"
+    fi
   fi
-  journal_append "$project" "loop run started"
+  if [ -z "$outcome" ]; then
+    ensure_project_ignores "$project"
+    # Starting a run clears an operator pause/stop from a previous invocation;
+    # the active change (if any) resumes at its recorded phase.
+    rm -f "$(stop_file_for "$project")" 2>/dev/null || true
+    if [ ! -f "$(state_file_for "$project")" ]; then
+      state_update "$project" '{status: "running", paused: false, stop_requested: false, active_change: null, phase: null, updated_at: $at}' --arg at "$(now_iso)"
+    else
+      state_update "$project" '.paused = false | .stop_requested = false | .status = (if (.active_change // .active.change // "") == "" then "idle" else "running" end) | .updated_at = $at' --arg at "$(now_iso)"
+    fi
+    journal_append "$project" "loop run started"
+  fi
 
-  while :; do
+  while [ -z "$outcome" ]; do
     if stop_requested_now "$project"; then
       honor_stop "$project"
       outcome="stopped"
@@ -233,6 +238,7 @@ cmd_run() {
         state_update "$project" '
           .status = "idle" | .paused = false | .stop_requested = false
           | .active_change = null | .phase = null | .branch = null
+          | .next_change = null
           | .last_result = {status: "no_next_change", at: $at}
           | .updated_at = $at
         ' --arg at "$(now_iso)"
@@ -276,6 +282,7 @@ cmd_run() {
         | .last_test = null
         | .last_review = null
         | .model = null
+        | .next_change = null
         | .active = {
             change: $change, phase: "explore", branch: $branch, base_branch: $base,
             started_at: $started, worker: null, last_test: null, last_review: null
@@ -308,7 +315,7 @@ cmd_run() {
       fi
     fi
 
-    local change_done=0 stop_after_change=0
+    local change_done=0
     while :; do
       if stop_requested_now "$project"; then
         honor_stop "$project"
@@ -491,16 +498,21 @@ cmd_run() {
           fi
           ;;
         archive)
-          local archive_result next_after
-          queue_set_status "$project" "$active" "done"
-          archive_result="$(exec 8>&-; archive_change_and_merge "$project" "$active" "$branch" "$base")" || exit 1
+          local archive_result archive_rc=0 archive_err next_after
+          archive_result="$(exec 8>&-; archive_change_and_merge "$project" "$active" "$branch" "$base")" || archive_rc=$?
+          if [ "$archive_rc" -ne 0 ]; then
+            archive_err="$archive_result"
+            pause_change "$project" "because openspec archive failed for $active" \
+              "$(jq -nc --arg change "$active" --arg error "$archive_err" --arg at "$(now_iso)" \
+                '{status: "archive_failed", change: $change, error: $error, at: $at}')"
+            outcome="archive_failed"
+            stop_loop=1
+            break
+          fi
           close_worker_tabs "$project"
           archived_json="$(printf '%s' "$archived_json" | jq -c --argjson r "$archive_result" '. + [$r]')"
           archived_count=$((archived_count + 1))
           next_after="$(next_change_for "$project")"
-          local was_derived pending_after
-          was_derived="$(state_read_json "$project" | jq -r '.derived_from_goal // false')"
-          pending_after="$(queue_list_json "$project" | jq -r --arg a "$active" '[.[] | select(.change != $a) | select(.status == "pending" or .status == "active")] | length')"
           state_update "$project" '
             .active_change = null
             | .phase = null
@@ -521,9 +533,6 @@ cmd_run() {
             | .updated_at = $at
           ' --argjson r "$archive_result" --arg n "$next_after" --arg at "$(now_iso)"
           journal_append "$project" "archived change $active; merged into ${base:-base}; branch cleaned up"
-          if [ "$was_derived" = "true" ] && [ "$pending_after" = "0" ] 2>/dev/null; then
-            stop_after_change=1
-          fi
           change_done=1
           break
           ;;
@@ -540,10 +549,6 @@ cmd_run() {
       break
     fi
     if [ "$change_done" -eq 1 ]; then
-      if [ "$stop_after_change" -eq 1 ]; then
-        outcome="no_next_change"
-        break
-      fi
       if [ "$max_changes" -gt 0 ] && [ "$archived_count" -ge "$max_changes" ]; then
         outcome="finished"
         break

@@ -1,14 +1,14 @@
 # SHA-256 of the vendored runtime, sorted by file name.
 # Regenerate with scripts/runtime-manifest.sh --write after an
 # intentional change to runtime/bin; CI verifies it.
-50122fee53656c0413b4659ec786cde0b8c6c935e285b6ecb765a16f6541a5a3  runtime/bin/boss
-09484b35fa8acdf13c9f861ac09cdd75466fdaa502b12c9c0701c4a81ea59306  runtime/bin/boss-apply.sh
+7d9c9f8e926a4f4eec6bc4b6ef9e1da4aee3e6a3321878a6e96d234795994a57  runtime/bin/boss
+d9e2ca73d705bfab2e3df512ec8c7357d91d35cd02a394bcfc3250edaf08355b  runtime/bin/boss-apply.sh
 3aaef72591dd46612603ebaf88d3dadcf2a174b3f053f726cf322b053b6b2a0c  runtime/bin/boss-doctor.sh
-9bf457128626786a717c481d2bbd200333407a3bc54ae6e14374e5bdc9e0698e  runtime/bin/boss-lib.sh
-ee625046b51d4f23048cdc3bd66ad0e8011b8592fb6f69f016b590b214c4bf2a  runtime/bin/boss-model.sh
-48874a55b83e7e18b0ee88838fae54acf6f636b31ba46ff72d76f16315cdffd2  runtime/bin/boss-review.sh
-ec8ca8fd555773baed32ce786435c41868534ca02040f7f7562e811006c92ee9  runtime/bin/boss-run.sh
-2ab27f0457289a2e8ac12a82f2e5155aa6054622e5dc132e30e9702dc1bbe4a9  runtime/bin/boss-status.sh
-155a1b22a21b49f87024086732be68c7414d7487841711ab8f81ae3c6c2bd683  runtime/bin/boss-test.sh
-ed92ba9b5e2ce7815b51cc5fdf30f72123114271ab8d56f3b97d6d7caad4c361  runtime/lib/boss_model.py
-674d5b8a201509f5065ac4174a6841176f574e2c3b2244c483a2e3f48983847d  runtime/lib/boss_state.py
+04676558b446ef2e4fb0d465ce37ac9b8abbe1be2ff20f5e507491a304775b28  runtime/bin/boss-lib.sh
+1259827bb502b9f2833e217336d0a6e20af94946dfe649681eea694c9c25c8a7  runtime/bin/boss-model.sh
+bffb51cd2d1ffc0eba0ba69c741c62babe255e10b341dfaaf9f5ae26b81119a0  runtime/bin/boss-review.sh
+b3cd6c55512b4c230c1f387848a9192f7f8768c7312ca8324077455ec0710821  runtime/bin/boss-run.sh
+44256e16f58069583f9d244c1926a843a54297c6c7393543b5015915fdf636b2  runtime/bin/boss-status.sh
+803444f91ac48ebeba2cc2a9efb4c0319d78c5070fd3be17764e70b7b72bf3b6  runtime/bin/boss-test.sh
+db1b551c72ba14f72e47c92a343bdc1e7ee28b1dfd7829ad14629a24ea7711b7  runtime/lib/boss_model.py
+72b29af73b31ffde5f6ae5a13652e04a3cb63155f8f684ddc524f91186ae7022  runtime/lib/boss_state.py

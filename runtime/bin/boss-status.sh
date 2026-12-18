@@ -22,7 +22,8 @@ status_build_json() {
     next_change="$derived"
   fi
   if [ -z "$next_change" ]; then
-    next_change="$(printf '%s' "$state" | jq -r '.next_change // empty')"
+    next_change="$(printf '%s' "$state" | jq -r --arg a "$active_change" '
+      if (.next_change // "") != "" and (.next_change // "") != $a then .next_change else empty end')"
   fi
   local lock_held=false
   run_lock_held "$project" && lock_held=true

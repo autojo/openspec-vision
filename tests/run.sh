@@ -49,12 +49,95 @@ wait_for() {
   return 1
 }
 
+# make_noflock_path <dir> -- a PATH with the usual tools but no flock, so the
+# non-flock project run-lock fallback can be exercised.
+make_noflock_path() {
+  local dir="$1" cmd p
+  mkdir -p "$dir"
+  for cmd in bash env jq python3 git sed awk grep cut tr wc head tail cat mkdir mv rm cp ln mktemp date sleep dirname basename readlink realpath find sort uniq stat touch chmod expr seq uname id hostname sh; do
+    p="$(command -v "$cmd" 2>/dev/null || true)"
+    if [ -n "$p" ] && [ -x "$p" ]; then
+      ln -sf "$p" "$dir/$cmd"
+    fi
+  done
+  ln -sf "$BIN/herdr" "$dir/herdr"
+  ln -sf "$BIN/openspec" "$dir/openspec"
+  rm -f "$dir/flock"
+}
+
+# archive_delta_check -- verify the change delta specs apply against the current
+# main specs without needing the openspec CLI. Also run by tests even when
+# openspec is absent in CI.
+archive_delta_check() {
+  python3 - "$ROOT/openspec" <<'PY'
+import glob, os, re, sys
+root = sys.argv[1]
+change = os.path.join(root, "changes", "boss-autonomous-loop")
+specs = os.path.join(root, "specs")
+retire = False
+for line in open(os.path.join(change, ".openspec.yaml"), encoding="utf-8"):
+    if re.match(r"\s*retire_capabilities:\s*true\s*$", line):
+        retire = True
+
+def reqs(text):
+    parts = re.split(r"^### Requirement: ", text, flags=re.M)
+    out = {}
+    for part in parts[1:]:
+        name = part.splitlines()[0].strip()
+        out[name] = re.findall(r"^#### Scenario: (.+)$", part, re.M)
+    return out
+
+errors = []
+for d in sorted(glob.glob(os.path.join(change, "specs", "*"))):
+    if not os.path.isdir(d):
+        continue
+    cap = os.path.basename(d)
+    delta_path = os.path.join(d, "spec.md")
+    if not os.path.isfile(delta_path):
+        continue
+    main_path = os.path.join(specs, cap, "spec.md")
+    main_reqs = reqs(open(main_path, encoding="utf-8").read()) if os.path.isfile(main_path) else {}
+    text = open(delta_path, encoding="utf-8").read()
+    sections = re.split(r"^## ", text, flags=re.M)
+    removed = set()
+    for sec in sections[1:]:
+        title = sec.splitlines()[0].strip()
+        body = "\n".join(sec.splitlines()[1:])
+        dreq = reqs(body)
+        if title.startswith("REMOVED"):
+            removed.update(dreq)
+            for name in dreq:
+                if name not in main_reqs:
+                    errors.append(f"{cap}: REMOVED requirement not in main spec: {name}")
+        elif title.startswith("ADDED"):
+            for name in dreq:
+                if name in main_reqs:
+                    errors.append(f"{cap}: ADDED requirement already exists: {name}")
+        elif title.startswith("MODIFIED"):
+            for name, scens in dreq.items():
+                if name not in main_reqs:
+                    errors.append(f"{cap}: MODIFIED requirement not in main spec: {name}")
+                elif set(scens) != set(main_reqs[name]):
+                    errors.append(f"{cap}: MODIFIED scenario mismatch: {name}")
+    if main_reqs and set(main_reqs) <= removed and not retire:
+        errors.append(f"{cap}: removes every requirement without retire_capabilities: true")
+if errors:
+    sys.stderr.write("\n".join(errors) + "\n")
+    sys.exit(1)
+print("delta specs apply cleanly")
+PY
+}
+
 # --------------------------------------------------------------- stubs ---
 
 cat >"$BIN/openspec" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in
   archive)
+    if [ "${OPENSPEC_STUB_ARCHIVE_FAIL:-0}" = "1" ]; then
+      printf 'archive validation failed\n' >&2
+      exit 1
+    fi
     change="${2:-}"
     if [ -d "openspec/changes/$change" ]; then
       mkdir -p openspec/changes/archive
@@ -144,7 +227,8 @@ case "${1:-} ${2:-}" in
           printf 'apply saw artifacts=no\n' >>"$log_file"
         fi
         printf 'apply\n' >>"$log_file"
-        printf 'applied\n' >>"$PWD/applied.log"
+        mkdir -p "$PWD/.boss"
+        printf 'applied\n' >>"$PWD/.boss/stub-applied.log"
         if [ -n "${HERDR_APPLY_SLEEP_S:-}" ] && [ "${HERDR_APPLY_SLEEP_S:-0}" -gt 0 ] 2>/dev/null; then
           sleep "$HERDR_APPLY_SLEEP_S"
         fi
@@ -157,7 +241,8 @@ case "${1:-} ${2:-}" in
         ;;
       *"reported findings"*)
         printf 'review-fix\n' >>"$log_file"
-        printf 'review fix applied\n' >>"$PWD/review-fixed.log"
+        mkdir -p "$PWD/.boss"
+        printf 'review fix applied\n' >>"$PWD/.boss/stub-review-fixed.log"
         ;;
       *"Independently review"*)
         printf 'review\n' >>"$log_file"
@@ -465,6 +550,28 @@ runner = "x"
 EOF
 out="$(run_boss config-json --project "$P_OLD")"
 check_eq "schema: optional review runner valid" "x" "$(printf '%s' "$out" | jq -r '.review.runner')"
+cat >"$P_OLD/boss.toml" <<'EOF'
+[roles]
+apply = "codex"
+[runners.codex]
+kind = "codex"
+model = "gpt-6.2-sol"
+effort = "high"
+args = ["-c", "model_reasoning_effort=low"]
+EOF
+err="$(run_boss_fail config-json --project "$P_OLD")"
+check_contains "schema: codex effort duplicate rejected" "invalid_runner_model" "$err"
+cat >"$P_OLD/boss.toml" <<'EOF'
+[roles]
+apply = "codex"
+[runners.codex]
+kind = "codex"
+model = "gpt-6.2-sol"
+profile = "work"
+args = ["-p", "other"]
+EOF
+err="$(run_boss_fail config-json --project "$P_OLD")"
+check_contains "schema: codex profile duplicate rejected" "invalid_runner_model" "$err"
 
 # 3. Generated template/gitignore, immutability and tracked warning.
 new_stub_state init
@@ -472,9 +579,13 @@ P_INIT="$TMP/proj-init"
 mkdir -p "$P_INIT/openspec" "$P_INIT/tests"
 printf '#!/bin/sh\necho 2 passed, 0 failed\n' >"$P_INIT/tests/run.sh"
 chmod +x "$P_INIT/tests/run.sh"
-out="$(run_boss init --project "$P_INIT")"
+out="$(run_boss init --project "$P_INIT" 2>"$STUB/init.err")"
 check_eq "init: created" "created" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "init: gitignored" "true" "$(printf '%s' "$out" | jq -r '.gitignored')"
+check_eq "init: warns unpinned" "false" "$(printf '%s' "$out" | jq -r '.pinned')"
+check_contains "init: warning names unpinned" "unpinned" "$(printf '%s' "$out" | jq -r '.warnings[0]')"
+check_contains "init: stderr warning" "unpinned" "$(cat "$STUB/init.err")"
+check_contains "init: template model comment" "# model =" "$(cat "$P_INIT/boss.toml")"
 check_contains "init: gitignore has .boss" ".boss/" "$(cat "$P_INIT/.gitignore")"
 check_contains "init: gitignore has boss.toml" "boss.toml" "$(cat "$P_INIT/.gitignore")"
 check_contains "init: template has codex runner" 'kind = "codex"' "$(cat "$P_INIT/boss.toml")"
@@ -499,6 +610,11 @@ out="$(run_boss doctor --project "$TMP/proj-tracked" --json)"
 check_eq "doctor: tracked config warns" "warn" "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="config_tracked") | .status')"
 check_contains "doctor: tracked hint names gitignore" "gitignored" "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="config_tracked") | .hint')"
 check_eq "doctor: did not modify config" "$h1" "$(sha256sum "$TMP/proj-tracked/boss.toml" | cut -d' ' -f1)"
+P_PYTEST="$TMP/proj-pytest"
+mkdir -p "$P_PYTEST/openspec"
+printf '[pytest]\n' >"$P_PYTEST/pytest.ini"
+run_boss init --project "$P_PYTEST" >"$STUB/init-pytest.json" 2>/dev/null
+check_contains "init: detects pytest.ini" 'command = "pytest"' "$(cat "$P_PYTEST/boss.toml")"
 
 # 4. Queue, goal, state, status, journal views.
 new_stub_state status
@@ -530,6 +646,10 @@ check_eq "status json: worker" "apply-seeded" "$(printf '%s' "$out" | jq -r '.wo
 check_eq "status json: last test count" "7" "$(printf '%s' "$out" | jq -r '.last_test.count')"
 check_eq "status json: last review" "clean" "$(printf '%s' "$out" | jq -r '.last_review.result')"
 check_eq "status json: next" "queued-next" "$(printf '%s' "$out" | jq -r '.next_change')"
+jq '.next_change = "seeded"' "$P_STAT/.boss/state.json" >"$P_STAT/.boss/state.json.tmp" && mv "$P_STAT/.boss/state.json.tmp" "$P_STAT/.boss/state.json"
+out="$(run_boss status --project "$P_STAT" --json)"
+check_eq "status json: active never reported as next" "null" "$(printf '%s' "$out" | jq -r '.next_change // "null"')"
+jq '.next_change = "queued-next"' "$P_STAT/.boss/state.json" >"$P_STAT/.boss/state.json.tmp" && mv "$P_STAT/.boss/state.json.tmp" "$P_STAT/.boss/state.json"
 text="$(run_boss status --project "$P_STAT")"
 check_contains "status text: active" "seeded" "$text"
 check_contains "status text: phase" "test" "$text"
@@ -558,6 +678,8 @@ out="$(run_boss review start c1 --project "$P_WORK")"
 check_eq "workers: review claude kind" "claude" "$(printf '%s' "$out" | jq -r '.kind')"
 out="$(run_boss review start c1 --project "$P_WORK" --runner opencode)"
 check_eq "workers: review opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
+out="$(run_boss review start c1 --project "$P_WORK" --runner codex)"
+check_eq "workers: review codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
 out="$(run_boss dispatch c1 --project "$P_WORK" --runner codex)"
 check_eq "workers: apply codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
 starts="$(cat "$HERDR_AGENT_START_LOG")"
@@ -567,9 +689,57 @@ check_contains "workers: herdr start --kind opencode" "--kind opencode" "$starts
 check_contains "workers: codex model arg" "--model gpt-6.2-sol" "$starts"
 check_contains "workers: codex effort arg" "model_reasoning_effort=high" "$starts"
 check_contains "workers: codex profile arg" "--profile work" "$starts"
-check_contains "workers: codex bypass or explicit sandbox" "--model gpt-6.2-sol" "$starts"
+check_contains "workers: codex default bypass" "--dangerously-bypass-approvals-and-sandbox" "$starts"
 check_contains "workers: claude model arg" "--model claude-opus-5-5" "$starts"
-check_contains "workers: opencode model arg" "--model deepseek/deepseek-flash" "$starts"
+check_contains "workers: opencode model arg exact with effort" "--model deepseek/deepseek-flash#max" "$starts"
+# Codex plan prompt spelling gate.
+plan_out="$(run_boss plan start c1 --project "$P_WORK")"
+plan_prompt="$(printf '%s' "$plan_out" | jq -r '.prompt')"
+check_contains "codex plan: explore spelling" '$openspec-explore c1' "$plan_prompt"
+check_contains "codex plan: propose spelling" '$openspec-propose c1' "$plan_prompt"
+err="$(run_boss_fail plan start c1 --project "$P_WORK" --prompt "/opsx-explore c1")"; rc=$?
+check_eq "codex plan: wrong spelling rejected" "1" "$rc"
+check_contains "codex plan: wrong spelling token" "plan_prompt_engine" "$err"
+# Codex doctor diagnostics read-only.
+mkdir -p "$HOMEDIR/.codex"
+printf 'sentinel = true\n' >"$HOMEDIR/.codex/config.toml"
+codex_cfg_before="$(cat "$HOMEDIR/.codex/config.toml")"
+doc_out="$(run_boss doctor --project "$P_WORK" --json)"
+check_eq "codex doctor: CLI ok" "ok" "$(printf '%s' "$doc_out" | jq -r '.checks[] | select(.id=="codex_runner:codex") | .status')"
+check_eq "codex doctor: integration ok" "ok" "$(printf '%s' "$doc_out" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .status')"
+check_eq "codex doctor: bypass warn" "warn" "$(printf '%s' "$doc_out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .status')"
+check_contains "codex doctor: bypass hint" "bypass mode" "$(printf '%s' "$doc_out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+check_contains "codex doctor: deny list hint" "command-pattern deny list" "$(printf '%s' "$doc_out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+codex_tilde='~'
+check_contains "codex doctor: config.toml read-only hint" "$codex_tilde/.codex/config.toml" "$(printf '%s' "$doc_out" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+check_eq "codex doctor: config.toml untouched" "$codex_cfg_before" "$(cat "$HOMEDIR/.codex/config.toml")"
+doc_stale="$(HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: current (v11)\ncodex: stale (v1)' run_boss doctor --project "$P_WORK" --json)"
+check_eq "codex doctor: stale integration fails" "fail" "$(printf '%s' "$doc_stale" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .status')"
+check_contains "codex doctor: stale hint" "not current" "$(printf '%s' "$doc_stale" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .hint')"
+doc_unknown="$(HERDR_INTEGRATION_STATUS=$'opencode: current (v13)\nclaude: current (v11)' run_boss doctor --project "$P_WORK" --json)"
+check_eq "codex doctor: unknown integration fails" "fail" "$(printf '%s' "$doc_unknown" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .status')"
+check_contains "codex doctor: unknown hint" "no codex integration (unknown)" "$(printf '%s' "$doc_unknown" | jq -r '.checks[] | select(.id=="codex_integration:codex") | .hint')"
+# Explicit sandbox / bypass precedence.
+sed -i '/^profile = "work"/a args = ["--sandbox", "workspace-write"]' "$P_WORK/boss.toml"
+: >"$STUB/starts-explicit.log"
+HERDR_AGENT_START_LOG="$STUB/starts-explicit.log" run_boss session --project "$P_WORK" --runner codex >/dev/null
+explicit_starts="$(cat "$STUB/starts-explicit.log")"
+check_contains "codex explicit: sandbox kept" "--sandbox workspace-write" "$explicit_starts"
+check_not_contains "codex explicit: no default bypass" "--dangerously-bypass-approvals-and-sandbox" "$explicit_starts"
+doc_explicit="$(run_boss doctor --project "$P_WORK" --json)"
+check_eq "codex doctor: explicit sandbox ok" "ok" "$(printf '%s' "$doc_explicit" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .status')"
+check_contains "codex doctor: explicit sandbox hint" "explicit sandbox/approval flag" "$(printf '%s' "$doc_explicit" | jq -r '.checks[] | select(.id=="codex_bypass:codex") | .hint')"
+# No duplicate bypass flag when args already carry it.
+sed -i 's|^args = \["--sandbox", "workspace-write"\]|args = ["--dangerously-bypass-approvals-and-sandbox"]|' "$P_WORK/boss.toml"
+: >"$STUB/starts-duplicate.log"
+HERDR_AGENT_START_LOG="$STUB/starts-duplicate.log" run_boss session --project "$P_WORK" --runner codex >/dev/null
+dup_starts="$(cat "$STUB/starts-duplicate.log")"
+check_eq "codex duplicate bypass: exactly once" "1" "$(printf '%s' "$dup_starts" | grep -o -- '--dangerously-bypass-approvals-and-sandbox' | wc -l | tr -d ' ')"
+NOCODEX="$TMP/nocodex-bin"
+make_noflock_path "$NOCODEX"
+doc_nocodex="$(env PATH="$NOCODEX" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" bash "$ROOT/runtime/bin/boss" doctor --project "$P_WORK" --json)"
+check_eq "codex doctor: missing CLI fails" "fail" "$(printf '%s' "$doc_nocodex" | jq -r '.checks[] | select(.id=="codex_runner:codex") | .status')"
+check_contains "codex doctor: missing CLI hint" "codex CLI on PATH" "$(printf '%s' "$doc_nocodex" | jq -r '.checks[] | select(.id=="codex_runner:codex") | .hint')"
 check_eq "runtime: no ACP wrapper" "absent" "$([ -e "$ROOT/runtime/bin/boss-acp" ] && echo present || echo absent)"
 check_eq "runtime: no ACP python" "absent" "$([ -e "$ROOT/runtime/lib/boss_acp.py" ] && echo present || echo absent)"
 check_eq "runtime: no ACP process start" "0" "$(grep -R -l 'boss-acp\|boss_acp' "$ROOT/runtime/bin" "$ROOT/runtime/lib" 2>/dev/null | wc -l | tr -d ' ')"
@@ -609,23 +779,46 @@ run_dispatch_model() {
 out="$(run_dispatch_model codex "BOSS_CODEX_SESSIONS_DIR=$STUB/codex")"
 check_eq "model codex: confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model codex: source" "codex_session" "$(printf '%s' "$out" | jq -r '.model.source')"
+check_eq "model codex: effort confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "model codex: effort value" "high" "$(printf '%s' "$out" | jq -r '.model.effort_confirmed')"
 out="$(run_dispatch_model claude "BOSS_CLAUDE_PROJECTS_DIR=$STUB/claude")"
 check_eq "model claude: confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model claude: source" "claude_transcript" "$(printf '%s' "$out" | jq -r '.model.source')"
+check_eq "model claude: missing effort unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "model claude: effort_confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.effort_confirmed // "null"')"
 out="$(run_dispatch_model opencode "OPENCODE_STUB_API_FILE=$STUB/opencode-api.json")"
 check_eq "model opencode: confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model opencode: source" "opencode_session" "$(printf '%s' "$out" | jq -r '.model.source')"
+check_eq "model opencode: effort confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
 out="$(run_dispatch_model codex "BOSS_CODEX_SESSIONS_DIR=$STUB/empty-codex")"
 check_eq "model codex: missing record unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model codex: missing confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
+check_eq "model codex: quota apply continues unverifiable" "started" "$(printf '%s' "$out" | jq -r '.status')"
 mkdir -p "$STUB/unknown-codex"
-printf '{"type":"weird","payload":{"foo":"bar"}}\n' >"$STUB/unknown-codex/r.jsonl"
+printf '{"type":"session_meta","payload":{"id":"ses-stub"}}\n{"type":"weird","payload":{"foo":"bar"}}\n' >"$STUB/unknown-codex/rollout-ses-stub.jsonl"
 out="$(run_dispatch_model codex "BOSS_CODEX_SESSIONS_DIR=$STUB/unknown-codex")"
 check_eq "model codex: unknown record unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
+mkdir -p "$STUB/claude-unknown"
+printf '{"type":"weird","sessionId":"ses-stub"}\n' >"$STUB/claude-unknown/ses-stub.jsonl"
+out="$(run_dispatch_model claude "BOSS_CLAUDE_PROJECTS_DIR=$STUB/claude-unknown")"
+check_eq "model claude: unknown transcript unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
 out="$(run_dispatch_model claude "BOSS_CLAUDE_PROJECTS_DIR=$STUB/no-claude")"
 check_eq "model claude: missing transcript unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
 out="$(run_dispatch_model opencode "OPENCODE_STUB_API_FILE=$STUB/no-opencode.json")"
 check_eq "model opencode: missing api unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
+printf '{"foo":"bar"}\n' >"$STUB/opencode-unknown.json"
+out="$(run_dispatch_model opencode "OPENCODE_STUB_API_FILE=$STUB/opencode-unknown.json")"
+check_eq "model opencode: unknown api unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
+# Codex missing-effort fixture: matching model, no effort in the record.
+cat >"$STUB/codex/2026/12/18/rollout-ses-noeffort.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"ses-noeffort"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-sol"}}
+EOF
+reset_project_branch m1
+out="$(env BOSS_CODEX_SESSIONS_DIR="$STUB/codex" HERDR_STUB_SESSION_ID=ses-noeffort PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner codex)"
+check_eq "model codex: missing effort status" "confirmed" "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "model codex: missing effort unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "model codex: missing effort_confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.effort_confirmed // "null"')"
 # mismatch fixtures
 cat >"$STUB/codex/2026/12/18/rollout-ses-mismatch.jsonl" <<'EOF'
 {"type":"session_meta","payload":{"id":"ses-mismatch"}}
@@ -636,17 +829,51 @@ out="$(env BOSS_CODEX_SESSIONS_DIR="$STUB/codex" HERDR_STUB_SESSION_ID=ses-misma
 check_eq "model codex: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model codex: mismatch confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
 check_eq "model codex: mismatch actual" "other-model" "$(printf '%s' "$out" | jq -r '.model.actual')"
+mkdir -p "$STUB/claude-mismatch"
+printf '{"type":"assistant","sessionId":"ses-mismatch","message":{"model":"other-claude"}}\n' >"$STUB/claude-mismatch/ses-mismatch.jsonl"
 reset_project_branch m1
-out="$(env OPENCODE_STUB_API_FILE="$STUB/opencode-mismatch.json" PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner opencode)"
-mkdir -p "$STUB"
+out="$(env BOSS_CLAUDE_PROJECTS_DIR="$STUB/claude-mismatch" HERDR_STUB_SESSION_ID=ses-mismatch PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner claude)"
+check_eq "model claude: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "model claude: mismatch actual" "other-claude" "$(printf '%s' "$out" | jq -r '.model.actual')"
 printf '{"model":{"id":"other/model"},"variant":"max"}\n' >"$STUB/opencode-mismatch.json"
 reset_project_branch m1
 out="$(env OPENCODE_STUB_API_FILE="$STUB/opencode-mismatch.json" PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner opencode)"
 check_eq "model opencode: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model opencode: mismatch actual" "other/model" "$(printf '%s' "$out" | jq -r '.model.actual')"
-# model list reports codex pinned
+# model list reports pinned + provider/vendor/billing metadata for Codex.
 out="$(run_boss model list --project "$P_MODEL" --json)"
 check_eq "model list: codex pinned" "true" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .pinned')"
+check_eq "model list: codex provider" "openai" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .provider')"
+check_eq "model list: codex vendor" "openai" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .vendor')"
+check_eq "model list: codex billing" "quota" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .billing')"
+out="$(run_boss model check codex --project "$P_MODEL" --json)"
+check_eq "model check: codex ok" "ok" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "model check: codex vendor" "openai" "$(printf '%s' "$out" | jq -r '.vendor')"
+check_eq "model check: codex billing" "quota" "$(printf '%s' "$out" | jq -r '.billing')"
+# Unpinned runner: never fabricate confirmed.
+P_UNPIN="$TMP/proj-unpinned"
+make_project "$P_UNPIN"
+cat >"$P_UNPIN/boss.toml" <<'EOF'
+[roles]
+plan = "opencode"
+apply = "opencode"
+boss = "opencode"
+[runners.opencode]
+kind = "opencode"
+apply = "/opsx-apply {change}"
+[tests]
+command = "echo 1 passed, 0 failed"
+timeout_s = 5
+EOF
+seed_change "$P_UNPIN" "u1"
+git -C "$P_UNPIN" add openspec/changes/u1
+git -C "$P_UNPIN" commit -qm "unpinned fixture"
+out="$(run_boss dispatch u1 --project "$P_UNPIN")"
+check_eq "unpinned: status unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "unpinned: flagged" "true" "$(printf '%s' "$out" | jq -r '.model.unpinned')"
+check_eq "unpinned: confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
+out="$(run_boss model list --project "$P_UNPIN" --json)"
+check_eq "unpinned: model list pinned false" "false" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="opencode") | .pinned')"
 
 # 7. Full serial lifecycle: explore before apply, tests, review findings fix,
 # commit, archive, merge and branch cleanup.
@@ -720,20 +947,23 @@ out="$(run_boss_fail test --project "$P_TEST" --json)"; rc=$?
 check_eq "boss test: zero tests fails" "1" "$rc"
 check_contains "boss test: zero_tests result" "zero_tests" "$out"
 
-# 10. One active change; second dispatch refused; goal-derived change visible.
+# 10. One active change; second dispatch refused; goal-derived continuation.
 new_stub_state serial
 P_SER="$TMP/proj-serial"
 make_project "$P_SER"
 printf -- '- [ ] c1 — pending\n- [ ] c2 — pending\n' >"$P_SER/openspec/queue.md"
-HERDR_APPLY_SLEEP_S=1 run_boss dispatch c1 --project "$P_SER" --no-wait >"$STUB/dispatch.json" &
-bg=$!
-wait_for '[ -f "$P_SER/.boss/state.json" ] && [ "$(jq -r .active_change "$P_SER/.boss/state.json")" = c1 ]'
+buf="$(run_boss dispatch c1 --project "$P_SER" --no-wait)"
+check_eq "serial: first dispatch starts" "started" "$(printf '%s' "$buf" | jq -r '.status')"
 err="$(run_boss_fail dispatch c2 --project "$P_SER")"; rc=$?
 check_eq "serial: second dispatch refused" "1" "$rc"
 check_contains "serial: active_change_exists" "active_change_exists" "$err"
-wait "$bg" 2>/dev/null || true
 check_eq "serial: only one branch" "boss/c1" "$(git -C "$P_SER" branch --format='%(refname:short)' | grep '^boss/' | head -n 1)"
-# goal-derived change visible in queue when started
+check_eq "serial: state next_change cleared on start" "null" "$(jq -r '.next_change // "null"' "$P_SER/.boss/state.json")"
+serial_status="$(run_boss status --project "$P_SER" --json)"
+check_eq "serial: active change reported" "c1" "$(printf '%s' "$serial_status" | jq -r '.active_change')"
+check_eq "serial: next change skips active" "c2" "$(printf '%s' "$serial_status" | jq -r '.next_change')"
+check_not_contains "serial: next change never active" "c1" "$(printf '%s' "$serial_status" | jq -r '.next_change')"
+# goal-derived change visible in queue when started; --once finishes cleanly
 new_stub_state goal
 P_GOAL="$TMP/proj-goal"
 make_project "$P_GOAL"
@@ -741,6 +971,21 @@ printf '# Goal\n\nHarden startup checks\n' >"$P_GOAL/openspec/goal.md"
 out="$(run_boss run --project "$P_GOAL" --once --json)"
 check_contains "goal: derived queue entry visible" "harden-startup-checks" "$(cat "$P_GOAL/openspec/queue.md")"
 check_eq "goal: derived change archived" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_eq "goal --once: outcome finished" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "goal --once: next_change null" "null" "$(printf '%s' "$out" | jq -r '.next_change // "null"')"
+# goal-only run without --once continues until no concrete next change and
+# must not report a derived next_change alongside no_next_change.
+new_stub_state goal-loop
+P_GOAL_LOOP="$TMP/proj-goal-loop"
+make_project "$P_GOAL_LOOP"
+printf '# Goal\n\nHarden startup checks\n' >"$P_GOAL_LOOP/openspec/goal.md"
+out="$(run_boss run --project "$P_GOAL_LOOP" --json)"
+check_eq "goal loop: one archived" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_eq "goal loop: outcome no_next_change" "no_next_change" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "goal loop: next_change null" "null" "$(printf '%s' "$out" | jq -r '.next_change // "null"')"
+goal_status="$(run_boss status --project "$P_GOAL_LOOP" --json)"
+check_eq "goal loop: status next_change null" "null" "$(printf '%s' "$goal_status" | jq -r '.next_change // "null"')"
+check_contains "goal loop: queue marked done" "- [x] harden-startup-checks — done" "$(cat "$P_GOAL_LOOP/openspec/queue.md")"
 
 # 11. Stop at safe boundary, lock conflict, resume without duplicate and crash restart.
 new_stub_state stop
@@ -753,6 +998,15 @@ wait_for '[ -f "$P_STOP/.boss/run.lock" ] && [ -f "$P_STOP/.boss/state.json" ] &
 err="$(run_boss_fail run --project "$P_STOP" --once)"; rc=$?
 check_eq "lock: second run refused" "1" "$rc"
 check_contains "lock: run_locked token" "run_locked" "$err"
+err="$(run_boss_fail dispatch stop-two --project "$P_STOP")"; rc=$?
+check_eq "lock: dispatch refuses while loop active" "1" "$rc"
+check_contains "lock: dispatch run_locked" "run_locked" "$err"
+err="$(run_boss_fail review stop-one --project "$P_STOP" --json)"; rc=$?
+check_eq "lock: review refuses while loop active" "1" "$rc"
+check_contains "lock: review run_locked" "run_locked" "$err"
+err="$(run_boss_fail test --project "$P_STOP" --json)"; rc=$?
+check_eq "lock: test refuses while loop active" "1" "$rc"
+check_contains "lock: test run_locked" "run_locked" "$err"
 stop_out="$(run_boss stop --project "$P_STOP" --json)"
 check_contains "stop: request recorded" "stop_requested" "$stop_out"
 wait "$runpid" 2>/dev/null || true
@@ -786,6 +1040,73 @@ check_eq "crash: resumed and archived same change" "1" "$(printf '%s' "$out" | j
 check_eq "crash: active name same" "crash-one" "$(printf '%s' "$out" | jq -r '.archived[0].change')"
 check_eq "crash: single queue entry" "1" "$(grep -c 'crash-one' "$P_CRASH/openspec/queue.md" || true)"
 check_eq "crash: no duplicate branch" "master" "$(git -C "$P_CRASH" branch --format='%(refname:short)' | head -n 1)"
+
+# 11b. Non-flock run-lock fallback: status sees held, stop reaches the loop,
+# resume cleans up the lock directory.
+new_stub_state noflock
+NOFLOCK="$TMP/noflock-bin"
+make_noflock_path "$NOFLOCK"
+P_NF="$TMP/proj-noflock"
+make_project "$P_NF"
+printf -- '- [ ] nf-one — pending\n' >"$P_NF/openspec/queue.md"
+env PATH="$NOFLOCK" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" \
+  HERDR_ENV=1 BOSS_SUITE_LOCK=off HERDR_APPLY_SLEEP_S=2 \
+  bash "$ROOT/runtime/bin/boss" run --project "$P_NF" --once >"$STUB/nf-run.out" 2>"$STUB/nf-run.err" &
+nfpid=$!
+wait_for '[ -f "$P_NF/.boss/run.lock.d/pid" ] && [ -f "$P_NF/.boss/state.json" ] && [ "$(jq -r ".active_change // empty" "$P_NF/.boss/state.json")" = nf-one ]'
+nf_status="$(env PATH="$NOFLOCK" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_SUITE_LOCK=off BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" status --project "$P_NF" --json)"
+check_eq "noflock: status lock held" "true" "$(printf '%s' "$nf_status" | jq -r '.lock.held')"
+nf_stop="$(env PATH="$NOFLOCK" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_SUITE_LOCK=off BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" stop --project "$P_NF" --json)"
+check_contains "noflock: stop requests boundary" "stop_requested" "$nf_stop"
+check_eq "noflock: stop marker present" "present" "$([ -f "$P_NF/.boss/stop" ] && echo present || echo absent)"
+wait "$nfpid" 2>/dev/null || true
+nf_state="$(cat "$P_NF/.boss/state.json")"
+check_eq "noflock: loop paused" "true" "$(printf '%s' "$nf_state" | jq -r '.paused')"
+check_eq "noflock: active kept" "nf-one" "$(printf '%s' "$nf_state" | jq -r '.active_change')"
+check_eq "noflock: lock dir released" "absent" "$([ -e "$P_NF/.boss/run.lock.d" ] && echo present || echo absent)"
+env PATH="$NOFLOCK" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_SUITE_LOCK=off BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  bash "$ROOT/runtime/bin/boss" resume --project "$P_NF" --once --json >"$STUB/nf-resume.json"
+check_eq "noflock: resume archives same change" "1" "$(jq -r '.archived | length' "$STUB/nf-resume.json")"
+check_eq "noflock: lock dir absent after resume" "absent" "$([ -e "$P_NF/.boss/run.lock.d" ] && echo present || echo absent)"
+
+# 11c. Failing openspec archive pauses/reports archive_failed and keeps the
+# active change directory and branch.
+new_stub_state archivefail
+P_ARCH="$TMP/proj-archive-fail"
+make_project "$P_ARCH"
+printf -- '- [ ] archive-fail — pending\n' >"$P_ARCH/openspec/queue.md"
+out="$(OPENSPEC_STUB_ARCHIVE_FAIL=1 run_boss run --project "$P_ARCH" --once --json)"
+check_eq "archive fail: outcome" "archive_failed" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "archive fail: paused status" "paused" "$(printf '%s' "$out" | jq -r '.status')"
+check_eq "archive fail: active kept" "archive-fail" "$(printf '%s' "$out" | jq -r '.active_change')"
+check_eq "archive fail: phase kept" "archive" "$(printf '%s' "$out" | jq -r '.phase')"
+check_eq "archive fail: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_eq "archive fail: result token" "archive_failed" "$(printf '%s' "$out" | jq -r '.last_result.status')"
+check_eq "archive fail: active change dir kept" "present" "$([ -d "$P_ARCH/openspec/changes/archive-fail" ] && echo present || echo absent)"
+check_eq "archive fail: no archive dir" "0" "$(ls -d "$P_ARCH"/openspec/changes/archive/*-archive-fail 2>/dev/null | wc -l | tr -d ' ')"
+check_eq "archive fail: branch kept" "boss/archive-fail" "$(git -C "$P_ARCH" branch --show-current)"
+check_eq "archive fail: base not merged" "0" "$(git -C "$P_ARCH" log master --oneline --grep='apply archive-fail' | wc -l | tr -d ' ')"
+
+# 11d. Dirty checkout guard: unrelated uncommitted work is not swept into a
+# change commit and is not discarded.
+new_stub_state dirty
+P_DIRTY="$TMP/proj-dirty"
+make_project "$P_DIRTY"
+printf 'original\n' >"$P_DIRTY/notes.txt"
+git -C "$P_DIRTY" add notes.txt
+git -C "$P_DIRTY" commit -qm "add notes"
+printf 'operator edit\n' >"$P_DIRTY/notes.txt"
+printf -- '- [ ] dirty-one — pending\n' >"$P_DIRTY/openspec/queue.md"
+out="$(run_boss run --project "$P_DIRTY" --once --json)"
+check_eq "dirty: outcome dirty_workspace" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "dirty: paused" "true" "$(printf '%s' "$out" | jq -r '.paused')"
+check_eq "dirty: no active change" "null" "$(printf '%s' "$out" | jq -r '.active_change // "null"')"
+check_eq "dirty: nothing archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_contains "dirty: operator edit preserved" "operator edit" "$(cat "$P_DIRTY/notes.txt")"
+check_eq "dirty: no change branch" "0" "$(git -C "$P_DIRTY" branch --format='%(refname:short)' | grep -c '^boss/' || true)"
+err="$(run_boss_fail dispatch dirty-one --project "$P_DIRTY")"; rc=$?
+check_eq "dirty: dispatch refused" "1" "$rc"
+check_contains "dirty: dispatch token" "dirty_workspace" "$err"
 
 # 12. Two changes through archive and continuation, stop after two.
 new_stub_state two
@@ -822,30 +1143,54 @@ check_contains "skill: evidence rule" "zero executed tests" "$skill_text"
 check_contains "skill: reporting rule" "Separate measured proof from inference" "$skill_text"
 check_contains "skill: native workers" "--kind codex" "$skill_text"
 check_contains "skill: unverifiable" "unverifiable" "$skill_text"
+check_contains "skill: codex explore spelling" '$openspec-explore' "$skill_text"
+check_contains "skill: codex propose spelling" '$openspec-propose' "$skill_text"
+check_contains "skill: codex quota billing" 'billing = "quota"' "$skill_text"
+check_contains "docs: README codex spellings" '$openspec-explore' "$(cat "$ROOT/README.md")"
+check_contains "docs: CHANGELOG codex parity" "Codex engine spellings" "$(cat "$ROOT/CHANGELOG.md")"
 help_text="$(run_boss --help 2>&1)"
 for documented in run stop status queue journal doctor test review session; do
   check_contains "skill/help: $documented documented" "boss $documented" "$help_text"
 done
-check_eq "specs: acp removed" "absent" "$([ -d "$ROOT/openspec/specs/acp-runner" ] && echo present || echo absent)"
-check_eq "specs: worktrees removed" "absent" "$([ -d "$ROOT/openspec/specs/boss-worktrees" ] && echo present || echo absent)"
-check_eq "specs: parallel removed" "absent" "$([ -d "$ROOT/openspec/specs/parallel-missions" ] && echo present || echo absent)"
-check_eq "specs: vision removed" "absent" "$([ -d "$ROOT/openspec/specs/vision-skill" ] && echo present || echo absent)"
-check_eq "specs: new loop spec" "present" "$([ -f "$ROOT/openspec/specs/boss-autonomous-loop/spec.md" ] && echo present || echo absent)"
-check_eq "specs: new config spec" "present" "$([ -f "$ROOT/openspec/specs/boss-project-config/spec.md" ] && echo present || echo absent)"
-for dir in "$ROOT"/openspec/specs/*; do
-  [ -d "$dir" ] || continue
-  spec="$(basename "$dir")"
-  case "$spec" in
-    acp-runner|boss-worktrees|parallel-missions|vision-skill) bad "specs: obsolete spec remains: $spec" ;;
-  esac
-done
+# Archive compatibility: main specs stay at their pre-change state until the
+# change is archived, and the deltas apply cleanly (real archive check when the
+# CLI is present; structural delta check always).
+arch_out="$(archive_delta_check 2>&1)"; arc=$?
+check_eq "archive compat: delta check passes" "0" "$arc"
+check_contains "archive compat: delta check message" "delta specs apply cleanly" "$arch_out"
+check_contains "archive compat: retire_capabilities declared" "retire_capabilities: true" "$(cat "$ROOT/openspec/changes/boss-autonomous-loop/.openspec.yaml")"
+check_eq "archive compat: pre-archive acp spec present" "present" "$([ -f "$ROOT/openspec/specs/acp-runner/spec.md" ] && echo present || echo absent)"
+check_eq "archive compat: pre-archive new loop spec absent" "absent" "$([ -e "$ROOT/openspec/specs/boss-autonomous-loop" ] && echo present || echo absent)"
+codex_delta="$(cat "$ROOT/openspec/changes/boss-autonomous-loop/specs/codex-native-runner/spec.md")"
+check_contains "archive compat: codex delta adds metadata requirement" "### Requirement: Codex model pinning and metadata" "$codex_delta"
+check_contains "archive compat: codex delta adds doctor requirement" "### Requirement: Codex doctor diagnostics" "$codex_delta"
+check_not_contains "archive compat: codex delta removes stale policy scenario" "Policy reports bypass boundary" "$codex_delta"
 if [ -n "$REAL_OPENSPEC" ]; then
   validation="$("$REAL_OPENSPEC" validate --all --strict 2>&1)"
   check_eq "specs: openspec validate --all --strict" "0" "$?"
   check_contains "specs: validate passes" "0 failed" "$validation"
+  ARCH_TMP="$TMP/archive-check-copy"
+  rm -rf "$ARCH_TMP"
+  mkdir -p "$ARCH_TMP"
+  cp -r "$ROOT/openspec" "$ARCH_TMP/openspec"
+  archive_out="$(cd "$ARCH_TMP" && "$REAL_OPENSPEC" archive boss-autonomous-loop --yes --json 2>&1)"; arc=$?
+  check_eq "archive dry-run: succeeds" "0" "$arc"
+  check_eq "archive dry-run: archived change named" "boss-autonomous-loop" "$(printf '%s' "$archive_out" | jq -r '.archive.change // empty' 2>/dev/null || true)"
+  specs_after="$(ls "$ARCH_TMP/openspec/specs" | sort | tr '\n' ' ' | sed 's/ $//')"
+  check_eq "archive dry-run: final spec set" "boss-autonomous-loop boss-project-config boss-skill codex-native-runner" "$specs_after"
+  codex_after="$(cat "$ARCH_TMP/openspec/specs/codex-native-runner/spec.md")"
+  check_contains "archive dry-run: codex metadata req present" "### Requirement: Codex model pinning and metadata" "$codex_after"
+  check_contains "archive dry-run: codex doctor req present" "### Requirement: Codex doctor diagnostics" "$codex_after"
+  check_not_contains "archive dry-run: no provider gate scenario" "Provider gate applies" "$codex_after"
+  check_not_contains "archive dry-run: no policy_check scenario" "policy_check" "$codex_after"
+  check_not_contains "archive dry-run: no metered refusal scenario" "Metered native Codex refused" "$codex_after"
+  check_not_contains "archive dry-run: no shared block scenario" "Shared block stays identical" "$codex_after"
+  check_eq "archive dry-run: change archived on disk" "1" "$(ls -d "$ARCH_TMP"/openspec/changes/archive/*-boss-autonomous-loop 2>/dev/null | wc -l | tr -d ' ')"
 else
-  ok
-  ok
+  # Even without the openspec CLI, assert the delta shape that archive will
+  # apply: removed target requirements exist today, added requirements do not,
+  # and the retired capabilities are declared.
+  check_eq "archive compat: structural check without CLI" "0" "$arc"
 fi
 
 # 14. Version, manifest, generated wrappers and installer in a temporary HOME.

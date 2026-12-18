@@ -261,12 +261,14 @@ def derived_change(project: str) -> str:
             existing.add(re.sub(r"^\d{4}-\d{2}-\d{2}-", "", name))
     except OSError:
         pass
-    candidate = slug
-    n = 2
-    while candidate in existing or any(name.endswith("-" + candidate) for name in existing):
-        candidate = f"{slug}-{n}"
-        n += 1
-    return candidate
+    # A goal produces one concrete derived change per distinct spelling. Once
+    # that change exists (queued, active or archived), the goal is exhausted
+    # until the operator writes a new goal or an exploration adds a new queue
+    # item; never synthesise endless numbered duplicate slugs.
+    for name in existing:
+        if name == slug or re.match(re.escape(slug) + r"-[0-9]+$", name):
+            return ""
+    return slug
 
 
 def cmd_goal_get(project: str) -> int:

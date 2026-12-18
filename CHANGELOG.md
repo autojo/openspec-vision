@@ -22,6 +22,10 @@ Breaking simplification to one small autonomous loop and one boss skill.
   ACP-only configuration paths are removed. Model verification happens after
   the first answer from the harness session record or OpenCode API and reports
   `confirmed`/`mismatch`/`unverifiable` without fabricating confirmation.
+  Codex engine spellings are `$openspec-explore`, `$openspec-propose` and
+  `$openspec-apply-change {change}`; Codex bypass mode and `billing = "quota"`
+  subscription usage are documented alongside the read-only doctor diagnostics
+  and the unpinned-runner warning from `boss init`.
 - One active change runs directly in the project checkout on a
   `boss/<change>` branch. Worktrees, parallel missions, slots and mission/queue
   conflict machinery are removed; no worktree is created by the loop.
