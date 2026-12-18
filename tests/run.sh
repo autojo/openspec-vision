@@ -235,6 +235,9 @@ case "${1:-} ${2:-}" in
         if [ -n "${HERDR_APPLY_EDIT_FILE:-}" ]; then
           printf 'worker-edit\n' >>"$PWD/$HERDR_APPLY_EDIT_FILE"
         fi
+        if [ -n "${HERDR_APPLY_TOUCH_FILE:-}" ]; then
+          touch "$HERDR_APPLY_TOUCH_FILE"
+        fi
         if [ -n "${HERDR_APPLY_SLEEP_S:-}" ] && [ "${HERDR_APPLY_SLEEP_S:-0}" -gt 0 ] 2>/dev/null; then
           sleep "$HERDR_APPLY_SLEEP_S"
         fi
@@ -1241,6 +1244,8 @@ check_eq "resumed dirty: owned path recorded" "1" "$(printf '%s' "$resume_state"
 check_eq "resumed dirty: pre-stop operator file not adopted" "0" "$(printf '%s' "$resume_state" | jq -r '(.active.owned_paths // []) | index("operator.txt") != null | if . then "1" else "0" end')"
 out="$(run_boss run --project "$P_RESUME" --once --json)"
 check_eq "resumed dirty: unrelated edit pauses" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_contains "resumed dirty: journal wording" "paused on resume: unrelated uncommitted files in the checkout" "$(cat "$P_RESUME/.boss/journal.md")"
+check_not_contains "resumed dirty: no duplicate paused wording" "paused paused" "$(cat "$P_RESUME/.boss/journal.md")"
 check_eq "resumed dirty: active kept" "resume-one" "$(printf '%s' "$out" | jq -r '.active_change')"
 check_eq "resumed dirty: nothing archived yet" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
 check_contains "resumed dirty: operator edit kept" "operator edit" "$(cat "$P_RESUME/operator.txt")"
@@ -1428,6 +1433,66 @@ err="$(env PATH="$FAILGIT:$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BO
 check_eq "snapshot failure: dispatch fails closed" "1" "$rc"
 check_contains "snapshot failure: dispatch token" "snapshot_error" "$err"
 check_contains "snapshot failure: dispatch diagnostic" "simulated git status failure" "$err"
+
+# 12a. A legitimate dirty file named __snapshot_error__ is a path, not an
+# error sentinel.
+new_stub_state snapshot-name
+P_SN="$TMP/proj-snapshot-name"
+make_project "$P_SN"
+printf -- '- [ ] sn-one — pending\n' >"$P_SN/openspec/queue.md"
+printf 'legit file\n' >"$P_SN/__snapshot_error__"
+out="$(run_boss run --project "$P_SN" --once --json)"
+check_eq "snapshot name: outcome dirty_workspace" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "snapshot name: not snapshot_error" "null" "$(printf '%s' "$out" | jq -r '.last_result.error // "null"')"
+check_eq "snapshot name: active null" "null" "$(printf '%s' "$out" | jq -r '.active_change // "null"')"
+check_eq "snapshot name: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_eq "snapshot name: path reported" "true" "$(printf '%s' "$out" | jq -r '(.last_result.paths // []) | index("__snapshot_error__") != null')"
+check_contains "snapshot name: file kept" "legit file" "$(cat "$P_SN/__snapshot_error__")"
+
+# 12b. Snapshot failure during a worker turn leaves an ownership-unknown
+# marker; a later resume with an operator edit does not adopt or commit it.
+new_stub_state finish-snap
+P_FS="$TMP/proj-finish-snap"
+make_project "$P_FS"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_FS/boss.toml"
+printf 'base\n' >"$P_FS/src.txt"
+git -C "$P_FS" add src.txt
+git -C "$P_FS" commit -qm "add src"
+printf -- '- [ ] fs-one — pending\n' >"$P_FS/openspec/queue.md"
+FAILGIT2="$STUB/failgit"
+mkdir -p "$FAILGIT2"
+cat >"$FAILGIT2/git" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "status" ] && [ -f "$STUB/finish-fail-flag" ]; then
+    printf 'simulated finish snapshot failure\\n' >&2
+    exit 1
+  fi
+done
+exec "$REAL_GIT" "\$@"
+EOF
+chmod +x "$FAILGIT2/git"
+env PATH="$FAILGIT2:$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  HERDR_APPLY_EDIT_FILE=src.txt HERDR_APPLY_TOUCH_FILE="$STUB/finish-fail-flag" \
+  bash "$ROOT/runtime/bin/boss" run --project "$P_FS" --once --json >"$STUB/finsnap.out" 2>"$STUB/finsnap.err"
+finsnap_out="$(cat "$STUB/finsnap.out")"
+check_eq "finish snapshot: outcome snapshot_error" "snapshot_error" "$(printf '%s' "$finsnap_out" | jq -r '.outcome')"
+check_eq "finish snapshot: active kept" "fs-one" "$(printf '%s' "$finsnap_out" | jq -r '.active_change')"
+check_eq "finish snapshot: not archived" "0" "$(printf '%s' "$finsnap_out" | jq -r '.archived | length')"
+check_contains "finish snapshot: baseline error marker" "simulated finish snapshot failure" "$(jq -r '.active.turn_baseline.error // ""' "$P_FS/.boss/state.json")"
+check_eq "finish snapshot: ownership unknown marker" "true" "$(jq -r '.active.turn_baseline.ownership_unknown // false' "$P_FS/.boss/state.json")"
+check_eq "finish snapshot: worker edit not adopted" "0" "$(jq -r '(.active.owned_paths // []) | index("src.txt") != null | if . then "1" else "0" end' "$P_FS/.boss/state.json")"
+rm -f "$STUB/finish-fail-flag"
+printf 'operator edit\n' >"$P_FS/op.txt"
+out="$(run_boss run --project "$P_FS" --once --json)"
+check_eq "finish snapshot resume: pauses snapshot_error" "snapshot_error" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "finish snapshot resume: active kept" "fs-one" "$(printf '%s' "$out" | jq -r '.active_change')"
+check_eq "finish snapshot resume: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_contains "finish snapshot resume: diagnostic" "ownership unknown" "$(printf '%s' "$out" | jq -r '.last_result.error')"
+check_contains "finish snapshot resume: operator edit kept" "operator edit" "$(cat "$P_FS/op.txt")"
+check_eq "finish snapshot resume: operator not adopted" "0" "$(jq -r '(.active.owned_paths // []) | index("op.txt") != null | if . then "1" else "0" end' "$P_FS/.boss/state.json")"
+check_eq "finish snapshot resume: no apply commit merged" "0" "$(git -C "$P_FS" log master --oneline --grep='apply fs-one' | wc -l | tr -d ' ')"
+check_eq "finish snapshot resume: operator not on branch" "0" "$(git -C "$P_FS" cat-file -e boss/fs-one:op.txt 2>/dev/null && echo 1 || echo 0)"
 
 # 12. Two changes through archive and continuation, stop after two.
 new_stub_state two

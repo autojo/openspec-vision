@@ -41,7 +41,13 @@ pause_change() {
 dirty_guard_check_and_pause() {
   local project="$1" context="$2" active="${3:-}" guard kind err paths result
   DIRTY_GUARD_OUTCOME=""
-  guard="$(dirty_guard_result_json "$project")"
+  local ownership_err
+  ownership_err="$(state_read_json "$project" | jq -r '.active.turn_baseline.error // empty' 2>/dev/null || true)"
+  if [ -n "$ownership_err" ]; then
+    guard="$(jq -nc --arg e "ownership unknown after snapshot failure: $ownership_err" '{kind: "error", error: $e}')"
+  else
+    guard="$(dirty_guard_result_json "$project")"
+  fi
   kind="$(printf '%s' "$guard" | jq -r '.kind // "error"')"
   [ "$kind" = "clean" ] && return 0
   if [ "$kind" = "error" ]; then
@@ -231,7 +237,7 @@ cmd_run() {
   local initial_active
   initial_active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
   if [ -n "$initial_active" ]; then
-    if ! dirty_guard_check_and_pause "$project" "paused on resume" "$initial_active"; then
+    if ! dirty_guard_check_and_pause "$project" "on resume" "$initial_active"; then
       outcome="$DIRTY_GUARD_OUTCOME"
     fi
   fi

@@ -246,16 +246,16 @@ Review: `reviews/c4e257db1830c596c9117bd63ea3556ad318738c-independent-review-dee
 Review: `reviews/8e7e696f09c4e4f18c3a41a8b6a64f51bdf49d95-independent-review-deepseek-tab.md`
 (verdict `findings`: 1 P2, 2 P3).
 
-- [ ] 12.1 (P2) Do not leave a stale adoptable `turn_baseline` when
+- [x] 12.1 (P2) Do not leave a stale adoptable `turn_baseline` when
       `state_finish_worker_turn` hits a snapshot error: replace it with an
       error/ownership-unknown marker and make guards pause with a diagnostic
       until resolved; add a fixture with a snapshot failure during a worker
       turn followed by a resume and an operator edit proving the edit is not
       adopted/committed.
-- [ ] 12.2 (P3) Fix the duplicate resume-pause journal wording (`paused paused
+- [x] 12.2 (P3) Fix the duplicate resume-pause journal wording (`paused paused
       on resume`) by passing a context without the leading `paused`, and assert
       the journal text in a test.
-- [ ] 12.3 (P3) Replace the `__snapshot_error__` path-key sentinel with a
+- [x] 12.3 (P3) Replace the `__snapshot_error__` path-key sentinel with a
       wrapper shape (`{ok:true,paths:{...}}` vs error) or non-path key so a
       legitimate dirty file with that name does not trigger snapshot_error; add
       a fixture with such a file dirty, then run syntax checks, shellcheck,
