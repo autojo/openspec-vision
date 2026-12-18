@@ -1,0 +1,20 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1098,
+      "title": "The apply worker tab is never closed after archive when a newer worker (review) overwrote the single `.worker` pointer",
+      "description": "`close_worker_tabs` (`runtime/bin/boss-lib.sh:1098-1106`) only reads three state slots: `.worker`, `.review_worker` and `.plan_worker`. `record_worker_state` (`runtime/bin/boss-apply.sh:25-31`) stores the apply worker under `.workers.apply` but only `.worker` (no dedicated `.apply_worker`), and every role overwrites `.worker = $w`. In a review-enabled change the sequence is plan -> apply -> review, so at archive time `.worker` is the review worker, `.review_worker` is the same review worker and `.plan_worker` is the plan worker; `.workers.apply` is never consulted. The apply tab is therefore leaked on every archived review-enabled change, and the review tab is closed twice. Reproduced in a temporary project with the test stubs (plan=codex, apply=opencode, review=claude): the herdr stub log shows tab creates for `plan-probe-change`, `probe-change` and `review-probe-change`, followed by `tab close tab-review-probe-change` twice and `tab close tab-plan-probe-change` once; `tab close tab-probe-change` never happens even though the state before reset recorded `workers.apply.tab_id = tab-probe-change`. Iterate all values of `.workers` (deduplicating tab ids) or add an explicit apply-worker pointer, and add an assertion that every started worker tab is closed exactly once after archive; `tests/run.sh:963-980` has no tab-close assertion and the stub handles `tab close` at `tests/run.sh:202-204` only by logging it."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 422,
+      "title": "Unvalidated `BOSS_TEST_TIMEOUT_S` override produces empty `boss test` output with exit 0 and breaks the test gate JSON contract",
+      "description": "`config_test_timeout` (`runtime/bin/boss-lib.sh:420-436`) returns the `BOSS_TEST_TIMEOUT_S` environment override verbatim (`422-425`) before any positive-integer validation, unlike the config path which rejects non-integer/zero values (`427-435`). `test_gate_execute` then passes the value to `jq --argjson timeout_s \"$timeout\"` (`1640-1649`), which fails for a non-numeric override. Reproduced in a temporary project whose test command prints `2 passed, 0 failed`: `BOSS_TEST_TIMEOUT_S=abc boss test --project <p> --json` exited 0 with empty stdout and `jq: invalid JSON text passed to --argjson` on stderr. A failing test command only exits 1 with the same empty stdout. In `boss run`, the empty `test_out` makes the loop die with `test_gate_failed` (`runtime/bin/boss-run.sh:430-431`) even though the test command is green. Validate the environment override with the same positive-integer rule as `tests.timeout_s` (or reject it with `invalid_test_timeout`), and add a fixture for a malformed override."
+    }
+  ],
+  "reviewed_sha": "533440cf476b80fce4d5983d0e704ca486796a40"
+}
