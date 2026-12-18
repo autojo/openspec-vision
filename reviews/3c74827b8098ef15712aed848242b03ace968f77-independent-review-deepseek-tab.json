@@ -1,0 +1,27 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1752,
+      "title": "Operator edits to a worker-owned file before the commit are still swept into the apply commit and base branch",
+      "description": "`dirty_unowned_paths_json` exempts dirty paths by path membership in `.active.owned_paths` only, and `state_finish_worker_turn` records only paths, never a fingerprint of the worker's output. Once a worker touches a file (for example tracked `src.txt`), any later content change to that path before the commit - including an operator edit during the test gate - passes the commit and archive guards. Reproduced on a clean temporary Git project with tracked `src.txt`, `HERDR_APPLY_EDIT_FILE=src.txt` and test command `sleep 3; echo 2 passed, 0 failed`: once `phase == test`, appending `operator mid test edit` to `src.txt` left the run finishing with `outcome: finished`, `archived: 1`, and `git show master:src.txt` containing `base / worker-edit / operator mid test edit`. That is the same silent-sweep class as the round-2/3 P2 findings and contradicts task 9.3's goal that later operator edits to previously touched files are not swept into a commit; the new post-commit fixture (`tests/run.sh:1293-1310`) only edits the file after commit, during review. Store a fingerprint per owned path in `state_finish_worker_turn` and have `dirty_unowned_paths_json` treat an owned path whose current fingerprint differs from the worker-turn fingerprint as unowned (or require explicit adoption), and add a fixture that edits an owned file during the test gate. Related accepted residual: because crash recovery compares only the pre-turn baseline with the resumed tree, files edited during the worker turn or while the boss was dead are also adopted as worker-owned work."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 190,
+      "title": "`boss dispatch` does not reset previous change state, so `dispatch --no-wait` and `status` report a stale confirmed model and last results",
+      "description": "`cmd_dispatch` resets `.workers`, `.worker`, `.next_change` and `.active`, but not `.model`, `.last_test`, `.last_review`, `.apply_fix_rounds`, `.plan_worker`, `.review_worker` or `.derived_from_goal`, unlike `cmd_run`'s new-change reset (`runtime/bin/boss-run.sh:281-308`). A completed/archived change leaves `.model`, `.last_test` and `.last_review` behind, and the dispatch output prefers that stale state (`model: ($state.model // $w.model)`, `runtime/bin/boss-apply.sh:248`). Reproduced: dispatch and archive `m1` with a readable Codex record (`model.status: confirmed`), then `boss dispatch m2 --runner codex --no-wait`; the dispatch JSON reports `model.status: confirmed`, `model.actual: gpt-6.2-sol`, while `worker_model.status: pending` and `model_verification: null`. `boss status --json` also reports the old `model.status: confirmed` and `last_test.result: pass` for the new active change. With a different `--runner` the previous harness's confirmed model is reported for the new worker. That contradicts the model-verification promise not to report confirmed without a readable record and leaves status attributing the previous change's test/review to the new one. Clear those fields the same way `cmd_run` does (or at minimum `.model`, `.last_test`, `.last_review`) and add a dispatch-after-archive fixture that does not delete `.boss` first."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1164,
+      "title": "`verify_worker_model` still emits contradictory effort fields for model-mismatch and unpinned runners",
+      "description": "Round 3 made `effort_status` independent of model status, but `effort_confirmed` is still gated on `$r.status == \"confirmed\"` (`runtime/bin/boss-lib.sh:1164`). With the OpenCode mismatch fixture (`tests/run.sh:901-907`: API model `other/model`, variant `max`; declared `deepseek/deepseek-flash`, effort `max`) the dispatch JSON has `.model.status: mismatch`, `.model.effort_status: confirmed`, `.model.effort_actual: max`, but `.model.effort_confirmed: null`, while raw `.model_verification.effort_status` is `confirmed`. Separately, for an unpinned runner with no effort declared (`tests/run.sh:923-945`), the raw verification result hardcodes `effort_status: unverifiable` (`runtime/bin/boss-lib.sh:1136-1139`, `runtime/lib/boss_model.py:666-668`) while the state jq re-derives `.model.effort_status` as `not_declared` from `$effort`/`$r.effort` (`runtime/bin/boss-lib.sh:1165-1168`); a probe returned `.model_verification.effort_status: unverifiable` and `.model.effort_status: not_declared` in the same JSON. The new tests assert only `.effort_status` on the OpenCode mismatch fixture and do not assert effort_status on the unpinned fixture. Derive the state effort status from the raw result (or align the unpinned wording), set `effort_confirmed` whenever effort status is confirmed, and assert both fields."
+    }
+  ],
+  "reviewed_sha": "3c74827b8098ef15712aed848242b03ace968f77"
+}
