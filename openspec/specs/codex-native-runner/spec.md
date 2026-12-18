@@ -115,35 +115,6 @@ explore spelling for a Codex runner and reject `/opsx-` and `/opsx:` spellings.
 - **THEN** its prompt begins with `$openspec-explore` and names
   `$openspec-propose` for the following step
 
-### Requirement: Codex model pinning and billing
-
-The runtime SHALL treat a native `codex` runner with a declared `model` as
-model-pinned and SHALL apply the existing catalog provider and vendor gates.
-Subscription-backed models SHALL be usable with `billing = "quota"`; a metered
-native Codex runner SHALL remain refused by the late-confirmation gate.
-
-#### Scenario: Codex counts as pinned
-
-- **WHEN** a Codex runner declares `model = "gpt-6.3-astra"`
-- **THEN** model checks treat it as pinned and `boss model list` does not report
-  it as unpinned
-
-#### Scenario: Provider gate applies
-
-- **WHEN** a Codex model's provider or vendor is not allowed for the project
-- **THEN** dispatch applies the existing provider gate
-
-#### Scenario: Subscription quota model dispatches
-
-- **WHEN** a Codex runner uses a catalog entry with `billing = "quota"` and the
-  model is accepted at start
-- **THEN** dispatch is allowed without a pre-prompt confirmation
-
-#### Scenario: Metered native Codex refused
-
-- **WHEN** a Codex runner declares a catalog model with `billing = "metered"`
-- **THEN** dispatch fails with `model_confirmation_late`
-
 ### Requirement: Codex model verification status
 
 The runtime SHALL read a Codex session model record when available and report
@@ -167,23 +138,46 @@ kinds. It SHALL NOT report `confirmed` without a readable session record.
 - **THEN** the apply continues and status labels the model as unverifiable, not
   as a confirmed fact
 
-### Requirement: Codex policy and doctor boundary
+### Requirement: Codex model pinning and metadata
 
-For a Codex runner with deny patterns, policy checking SHALL report the bypass
-boundary as unavailable rather than claiming an enforced command deny list.
-Doctor SHALL report missing Codex CLI/Herdr integration read-only and SHALL NOT
-write or modify `~/.codex/config.toml`.
+The runtime SHALL treat a native `codex` runner with a declared `model` as
+model-pinned and SHALL report its `[models]` provider, vendor and billing
+metadata. A subscription-backed model SHALL be usable with `billing = "quota"`.
+Native Codex starts SHALL pass the declared model and effort arguments and
+verify them after the first answer rather than refusing before the prompt.
 
-#### Scenario: Policy reports bypass boundary
+#### Scenario: Codex counts as pinned
 
-- **WHEN** `policy_check` runs for a Codex runner with a non-empty deny list
-- **THEN** its status is `unavailable` and its hint names the bypass/command
-  deny limitation
+- **WHEN** a Codex runner declares `model = "gpt-6.3-astra"`
+- **THEN** model checks treat it as pinned and `boss model list` does not report it as unpinned
 
-#### Scenario: Empty deny list stays off
+#### Scenario: Vendor and billing metadata reported
 
-- **WHEN** a Codex runner has an empty deny list
-- **THEN** `policy_check` reports status `off` like other native kinds
+- **WHEN** a Codex runner's model has a `[models]` entry with provider, vendor
+  and billing
+- **THEN** `boss model list` and `boss model check` report that provider,
+  vendor and billing metadata for the runner
+
+#### Scenario: Subscription quota model dispatches
+
+- **WHEN** a Codex runner uses a catalog entry with `billing = "quota"`
+- **THEN** dispatch is allowed without a pre-prompt confirmation
+
+### Requirement: Codex doctor diagnostics
+
+The runtime SHALL NOT claim an enforced command-pattern deny list for a native
+Codex runner under bypass mode; the bypass boundary is documented as the
+actual harness boundary. `boss doctor` SHALL report a missing Codex CLI, a
+missing or stale Herdr integration and a runner without explicit sandbox or
+approval flags as a bypass-boundary warning, read-only, and SHALL NOT write or
+modify `~/.codex/config.toml`.
+
+#### Scenario: Doctor reports bypass boundary
+
+- **WHEN** `boss doctor` inspects a Codex runner without an explicit sandbox,
+  approval or bypass flag in `args`
+- **THEN** the `codex_bypass:<runner>` check is a warning naming bypass mode and
+  the unenforced command-pattern deny list
 
 #### Scenario: Doctor checks Codex without writing
 
@@ -191,19 +185,25 @@ write or modify `~/.codex/config.toml`.
 - **THEN** it reports missing prerequisites or an outdated integration read-only
   and never edits `~/.codex/config.toml`
 
-### Requirement: Codex skill and documentation parity
+#### Scenario: Explicit sandbox boundary
 
-The shared RUN block in `boss/SKILL.md` and `vision/SKILL.md`, README and
-CHANGELOG SHALL document Codex as a native runner kind with its engine
-spellings, bypass default, `model`/`effort`/`profile` fields and `billing =
-"quota"` subscription usage; the two shared blocks SHALL stay byte-identical.
+- **WHEN** a Codex runner already passes an explicit sandbox, approval or
+  bypass flag in `args`
+- **THEN** the `codex_bypass:<runner>` check is ok and does not add a duplicate
+  bypass flag
 
-#### Scenario: Shared block names Codex
+### Requirement: Codex documentation parity
 
-- **WHEN** the shared RUN block is inspected
+The single `boss/SKILL.md`, README and CHANGELOG SHALL document Codex as a
+native runner kind with its engine spellings, bypass default,
+`model`/`effort`/`profile` fields and `billing = "quota"` subscription usage.
+
+#### Scenario: Boss skill names Codex
+
+- **WHEN** the boss skill is inspected
 - **THEN** it names Codex engine spellings, bypass mode and quota billing
 
-#### Scenario: Shared block stays identical
+#### Scenario: Single skill documentation
 
-- **WHEN** the boss and vision skill files are compared
-- **THEN** the marked shared blocks are byte-identical
+- **WHEN** the repository documentation is inspected
+- **THEN** Codex native runner behaviour is documented without a second skill
