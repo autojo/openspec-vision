@@ -1161,11 +1161,8 @@ verify_worker_model() {
       status: ($r.status // "unverifiable"),
       unpinned: (if ($r.unpinned // false) == true or $declared == "" then true else false end),
       confirmed: (if $declared != "" and ($r.status // "") == "confirmed" then ($r.model // $declared) else null end),
-      effort_confirmed: (if ($r.status // "") == "confirmed" and ($r.effort // null) != null then $r.effort else null end),
-      effort_status: (if $effort == "" then (if ($r.effort // null) != null then "reported" else "not_declared" end)
-                      elif ($r.effort // null) == null then "unverifiable"
-                      elif $r.effort == $effort then "confirmed"
-                      else "mismatch" end),
+      effort_confirmed: (if ($r.effort_status // "") == "confirmed" then ($r.effort // null) else null end),
+      effort_status: ($r.effort_status // "unverifiable"),
       effort_actual: ($r.effort // null),
       actual: ($r.model // null),
       source: ($r.source // null),
@@ -1743,16 +1740,21 @@ git_unrelated_dirty_paths() {
 # dirty_unowned_paths_json <project> -- unrelated dirty paths not recorded as
 # the active change's own work in .active.owned_paths.
 dirty_unowned_paths_json() {
-  local project="$1" dirty owned_json
-  dirty="$(git_unrelated_dirty_paths "$project")"
-  if [ -z "$dirty" ]; then
+  local project="$1" current owned_json fp_json
+  current="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
+  if [ "$current" = "{}" ]; then
     printf '[]\n'
     return 0
   fi
   owned_json="$(state_read_json "$project" | jq -c '.active.owned_paths // []' 2>/dev/null || printf '[]')"
-  printf '%s\n' "$dirty" | jq -Rsc --argjson owned "$owned_json" '
-    split("\n") | map(select(length > 0))
-    | map(select(. as $p | ($owned | index($p)) == null))'
+  fp_json="$(state_read_json "$project" | jq -c '.active.owned_fingerprints // {}' 2>/dev/null || printf '{}')"
+  printf '%s' "$current" | jq -c --argjson owned "$owned_json" --argjson fp "$fp_json" '
+    to_entries
+    | map(select(. as $e |
+        (($owned | index($e.key)) == null)
+        or (($fp[$e.key] // null) == null)
+        or ($fp[$e.key] != $e.value)))
+    | map(.key)'
 }
 
 # worker_dirty_snapshot_json <project> -- map of non-exempt dirty paths to their
@@ -1817,7 +1819,11 @@ state_begin_worker_turn() {
   snapshot="$(worker_dirty_snapshot_json "$project" 2>/dev/null || printf '{}')"
   state_update "$project" '
     .active = ((.active // {}) + {
-      turn_baseline: {dirty: $dirty, owned: (.active.owned_paths // [])}
+      turn_baseline: {
+        dirty: $dirty,
+        owned: (.active.owned_paths // []),
+        owned_fingerprints: (.active.owned_fingerprints // {})
+      }
     })
     | .updated_at = $at
   ' --argjson dirty "$snapshot" --arg at "$(now_iso)" 2>/dev/null || true
@@ -1836,11 +1842,22 @@ state_finish_worker_turn() {
   state_update "$project" '
     ($b.dirty // {}) as $base
     | ($b.owned // []) as $prev
+    | ($b.owned_fingerprints // {}) as $prevfp
     | ($c | keys) as $curpaths
     | ($curpaths | map(select(. as $p |
         (($base | has($p) | not) or ($base[$p] != $c[$p]))))) as $changed
-    | ([ $prev[] | select(. as $p | ($curpaths | index($p)) != null) ] + $changed | unique) as $owned
-    | .active = ((.active // {}) + {owned_paths: $owned, turn_baseline: null})
+    | ([ $prev[] | select(. as $p |
+          ($curpaths | index($p)) != null
+          and ($prevfp[$p] // null) != null
+          and ($base[$p] // null) == $prevfp[$p]
+          and $c[$p] == $prevfp[$p]
+        ) ] + $changed | unique) as $owned
+    | ($owned | map({key: ., value: $c[.]}) | from_entries) as $ownedfp
+    | .active = ((.active // {}) + {
+        owned_paths: $owned,
+        owned_fingerprints: $ownedfp,
+        turn_baseline: null
+      })
     | .updated_at = $at
   ' --argjson b "$baseline" --argjson c "$current" --arg at "$(now_iso)" 2>/dev/null || true
 }

@@ -208,17 +208,17 @@ Review: `reviews/339b2a18bf4b5d0e9f34cab8795571a0f5d6809b-independent-review-dee
 Review: `reviews/3c74827b8098ef15712aed848242b03ace968f77-independent-review-deepseek-tab.md`
 (verdict `findings`: 1 P2, 2 P3).
 
-- [ ] 10.1 (P2) Fingerprint worker-owned paths: store a content fingerprint per
+- [x] 10.1 (P2) Fingerprint worker-owned paths: store a content fingerprint per
       path in `state_finish_worker_turn` and have `dirty_unowned_paths_json`
       treat an owned path whose current fingerprint differs from the
       worker-turn fingerprint as unowned (or require explicit adoption), so an
       operator edit during the test gate is not swept into the apply commit;
       add a fixture editing an owned file during the test gate.
-- [ ] 10.2 (P3) Reset all previous change state in `boss dispatch` (`.model`,
+- [x] 10.2 (P3) Reset all previous change state in `boss dispatch` (`.model`,
       `.last_test`, `.last_review`, `.apply_fix_rounds`, `.plan_worker`,
       `.review_worker`, `.derived_from_goal`) the same way `cmd_run` does, and
       add a dispatch-after-archive fixture that does not delete `.boss`.
-- [ ] 10.3 (P3) Align `verify_worker_model` effort fields: set
+- [x] 10.3 (P3) Align `verify_worker_model` effort fields: set
       `effort_confirmed` whenever effort status is confirmed and derive the
       state effort status consistently with the raw result for mismatch and
       unpinned runners; assert both fields in fixture tests, then run syntax

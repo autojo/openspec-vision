@@ -301,7 +301,7 @@ cmd_run() {
         | .active = {
             change: $change, phase: "explore", branch: $branch, base_branch: $base,
             started_at: $started, worker: null, last_test: null, last_review: null,
-            owned_paths: []
+            owned_paths: [], owned_fingerprints: {}
           }
         | .derived_from_goal = $derived
         | .last_result = {status: "started", change: $change, source: $source, at: $started}
@@ -450,7 +450,7 @@ cmd_run() {
           fi
           commit_sha="$(git_commit_all "$project" "feat(boss): apply $active")" || die_json "commit_failed" "could not commit the applied change $active"
           [ -n "$commit_sha" ] || commit_sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
-          state_update "$project" '.last_result = {status: "committed", change: $c, commit: $s, at: $at} | .active.owned_paths = [] | .active.turn_baseline = null | .updated_at = $at' \
+          state_update "$project" '.last_result = {status: "committed", change: $c, commit: $s, at: $at} | .active.owned_paths = [] | .active.owned_fingerprints = {} | .active.turn_baseline = null | .updated_at = $at' \
             --arg c "$active" --arg s "$commit_sha" --arg at "$(now_iso)"
           journal_append "$project" "committed change $active on $(printf '%s' "$commit_sha" | cut -c1-7)"
           if [ -n "$(review_runner_configured "$project" 2>/dev/null || true)" ]; then

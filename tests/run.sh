@@ -849,6 +849,7 @@ out="$(run_dispatch_model opencode "OPENCODE_STUB_API_FILE=$STUB/opencode-api.js
 check_eq "model opencode: confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model opencode: source" "opencode_session" "$(printf '%s' "$out" | jq -r '.model.source')"
 check_eq "model opencode: effort confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "model opencode: effort_confirmed value" "max" "$(printf '%s' "$out" | jq -r '.model.effort_confirmed')"
 out="$(run_dispatch_model codex "BOSS_CODEX_SESSIONS_DIR=$STUB/empty-codex")"
 check_eq "model codex: missing record unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "model codex: missing confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
@@ -905,6 +906,8 @@ check_eq "model opencode: mismatch" "mismatch" "$(printf '%s' "$out" | jq -r '.m
 check_eq "model opencode: mismatch actual" "other/model" "$(printf '%s' "$out" | jq -r '.model.actual')"
 check_eq "model opencode: mismatch effort stays confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model_verification.effort_status')"
 check_eq "model opencode: mismatch state effort confirmed" "confirmed" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "model opencode: mismatch effort_confirmed set" "max" "$(printf '%s' "$out" | jq -r '.model.effort_confirmed')"
+check_eq "model opencode: mismatch raw effort set" "max" "$(printf '%s' "$out" | jq -r '.model_verification.effort')"
 # model list reports pinned + provider/vendor/billing metadata for Codex.
 out="$(run_boss model list --project "$P_MODEL" --json)"
 check_eq "model list: codex pinned" "true" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="codex") | .pinned')"
@@ -941,6 +944,9 @@ out="$(run_boss dispatch u1 --project "$P_UNPIN")"
 check_eq "unpinned: status unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.status')"
 check_eq "unpinned: flagged" "true" "$(printf '%s' "$out" | jq -r '.model.unpinned')"
 check_eq "unpinned: confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
+check_eq "unpinned: state effort_status unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
+check_eq "unpinned: raw effort_status unverifiable" "unverifiable" "$(printf '%s' "$out" | jq -r '.model_verification.effort_status')"
+check_eq "unpinned: effort_confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.effort_confirmed // "null"')"
 out="$(run_boss model list --project "$P_UNPIN" --json)"
 check_eq "unpinned: model list pinned false" "false" "$(printf '%s' "$out" | jq -r '.runners[] | select(.runner=="opencode") | .pinned')"
 
@@ -1308,6 +1314,69 @@ check_eq "stale ownership: not archived" "0" "$(printf '%s' "$out" | jq -r '.arc
 check_contains "stale ownership: operator edit kept" "operator late edit" "$(cat "$P_STALE/src.txt")"
 stale_base="$(git -C "$P_STALE" rev-parse --verify --quiet master 2>/dev/null || git -C "$P_STALE" rev-parse --verify HEAD~1)"
 check_not_contains "stale ownership: operator edit not on base" "operator late edit" "$(git -C "$P_STALE" show "$stale_base:src.txt")"
+
+# 10a. Operator edit to a worker-owned file during the test gate is not swept
+# into the apply commit.
+new_stub_state owned-edit
+P_OWNED="$TMP/proj-owned-edit"
+make_project "$P_OWNED"
+sed -i 's|^command = .*|command = "sleep 3; echo 2 passed, 0 failed"|' "$P_OWNED/boss.toml"
+printf 'base\n' >"$P_OWNED/src.txt"
+git -C "$P_OWNED" add src.txt
+git -C "$P_OWNED" commit -qm "add src"
+printf -- '- [ ] owned-edit — pending\n' >"$P_OWNED/openspec/queue.md"
+env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  HERDR_APPLY_EDIT_FILE=src.txt \
+  bash "$ROOT/runtime/bin/boss" run --project "$P_OWNED" --once >"$STUB/owned.out" 2>"$STUB/owned.err" &
+opid=$!
+wait_for '[ -f "$P_OWNED/.boss/state.json" ] && [ "$(jq -r ".phase // empty" "$P_OWNED/.boss/state.json")" = test ]'
+check_eq "owned edit: fingerprint recorded" "40" "$(jq -r '.active.owned_fingerprints["src.txt"] // "" | length' "$P_OWNED/.boss/state.json")"
+printf 'operator mid test edit\n' >>"$P_OWNED/src.txt"
+wait "$opid" 2>/dev/null || true
+owned_out="$(cat "$STUB/owned.out")"
+check_eq "owned edit: outcome dirty_workspace" "dirty_workspace" "$(printf '%s' "$owned_out" | jq -r '.outcome')"
+check_eq "owned edit: active kept" "owned-edit" "$(printf '%s' "$owned_out" | jq -r '.active_change')"
+check_eq "owned edit: phase commit" "commit" "$(printf '%s' "$owned_out" | jq -r '.phase')"
+check_eq "owned edit: not archived" "0" "$(printf '%s' "$owned_out" | jq -r '.archived | length')"
+check_contains "owned edit: worker edit kept" "worker-edit" "$(cat "$P_OWNED/src.txt")"
+check_contains "owned edit: operator edit kept" "operator mid test edit" "$(cat "$P_OWNED/src.txt")"
+owned_base="$(git -C "$P_OWNED" rev-parse --verify --quiet master 2>/dev/null || git -C "$P_OWNED" rev-parse HEAD)"
+check_not_contains "owned edit: operator edit not on base" "operator mid test edit" "$(git -C "$P_OWNED" show "$owned_base:src.txt")"
+
+# 10b. Dispatch after an archive resets all previous change state without
+# deleting .boss.
+new_stub_state dispatch-reset
+P_DRESET="$TMP/proj-dispatch-reset"
+make_project "$P_DRESET" "" $'[roles]\nplan = "codex"\napply = "codex"\nboss = "codex"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_DRESET/boss.toml"
+mkdir -p "$STUB/codex/2026/12/18"
+cat >"$STUB/codex/2026/12/18/rollout-ses-stub.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"ses-stub"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-sol","reasoning_effort":"high"}}
+EOF
+printf -- '- [ ] m1 — pending\n' >"$P_DRESET/openspec/queue.md"
+out="$(BOSS_CODEX_SESSIONS_DIR="$STUB/codex" run_boss run --project "$P_DRESET" --once --json)"
+check_eq "dispatch reset: first change archived" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "dispatch reset: previous model confirmed" "confirmed" "$(jq -r '.model.status' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: previous test recorded" "pass" "$(jq -r '.last_test.result' "$P_DRESET/.boss/state.json")"
+seed_change "$P_DRESET" "m2"
+printf -- '- [ ] m2 — pending\n' >>"$P_DRESET/openspec/queue.md"
+out="$(BOSS_CODEX_SESSIONS_DIR="$STUB/codex" run_boss dispatch m2 --project "$P_DRESET" --runner codex --no-wait)"
+check_eq "dispatch reset: output model pending" "pending" "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "dispatch reset: output model confirmed null" "null" "$(printf '%s' "$out" | jq -r '.model.confirmed // "null"')"
+check_eq "dispatch reset: output worker model pending" "pending" "$(printf '%s' "$out" | jq -r '.worker_model.status')"
+check_eq "dispatch reset: no stale model verification" "null" "$(printf '%s' "$out" | jq -r '.model_verification // "null"')"
+check_eq "dispatch reset: state model cleared" "null" "$(jq -r '.model // "null"' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: state last_test cleared" "null" "$(jq -r '.last_test // "null"' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: state last_review cleared" "null" "$(jq -r '.last_review // "null"' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: state fix rounds cleared" "0" "$(jq -r '.apply_fix_rounds' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: state derived flag cleared" "false" "$(jq -r '.derived_from_goal' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: state plan worker cleared" "null" "$(jq -r '.plan_worker // "null"' "$P_DRESET/.boss/state.json")"
+check_eq "dispatch reset: state review worker cleared" "null" "$(jq -r '.review_worker // "null"' "$P_DRESET/.boss/state.json")"
+out="$(run_boss status --project "$P_DRESET" --json)"
+check_eq "dispatch reset: status model pending" "pending" "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "dispatch reset: status last_test cleared" "null" "$(printf '%s' "$out" | jq -r '.last_test // "null"')"
+check_eq "dispatch reset: status last_review cleared" "null" "$(printf '%s' "$out" | jq -r '.last_review // "null"')"
 
 # 12. Two changes through archive and continuation, stop after two.
 new_stub_state two

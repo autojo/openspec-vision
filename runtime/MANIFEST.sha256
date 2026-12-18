@@ -2,12 +2,12 @@
 # Regenerate with scripts/runtime-manifest.sh --write after an
 # intentional change to runtime/bin; CI verifies it.
 7d9c9f8e926a4f4eec6bc4b6ef9e1da4aee3e6a3321878a6e96d234795994a57  runtime/bin/boss
-464a39b049cf11f0e0f4a4606d1f9d73a185772b9fb20b99f3ddc4b666925fe2  runtime/bin/boss-apply.sh
+121b6465e200b0fb76d7c57f62b7bfc025ce70f8e669b471be636c1314d75fb6  runtime/bin/boss-apply.sh
 3aaef72591dd46612603ebaf88d3dadcf2a174b3f053f726cf322b053b6b2a0c  runtime/bin/boss-doctor.sh
-e4351c96aff847357aa9e2d4e6304ba03c78be446882f817bf6c8f4b257a38e5  runtime/bin/boss-lib.sh
+ee3f24c3fe6c4f06313567d26adfdac3ab5178c512334206c353ee07d1bd0b60  runtime/bin/boss-lib.sh
 fa584e2a66355836ca6307bf9861e1d325c606224392bc367670123c31398bd5  runtime/bin/boss-model.sh
 bffb51cd2d1ffc0eba0ba69c741c62babe255e10b341dfaaf9f5ae26b81119a0  runtime/bin/boss-review.sh
-557ad349d8a1f6cf7a74975c6259490d4c170ced89ba2dca3807ccf5a540b204  runtime/bin/boss-run.sh
+7e6580e816c3b524631439b2084f7ced78a6cc19d1a7833ac744fddaa812ca31  runtime/bin/boss-run.sh
 44256e16f58069583f9d244c1926a843a54297c6c7393543b5015915fdf636b2  runtime/bin/boss-status.sh
 803444f91ac48ebeba2cc2a9efb4c0319d78c5070fd3be17764e70b7b72bf3b6  runtime/bin/boss-test.sh
 8f5f556a993e045ed7f968a59b03f0d372fcab4ba4a6d0392a40df9cf0544add  runtime/lib/boss_model.py

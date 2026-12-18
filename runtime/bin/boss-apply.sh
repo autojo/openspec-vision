@@ -201,10 +201,17 @@ cmd_dispatch() {
     | .next_change = null
     | .workers = {}
     | .worker = null
+    | .review_worker = null
+    | .plan_worker = null
+    | .apply_fix_rounds = 0
+    | .last_test = null
+    | .last_review = null
+    | .model = null
+    | .derived_from_goal = false
     | .active ={
         change: $change, phase: "apply", branch: $branch, base_branch: $base,
         started_at: $started, worker: null, last_test: null, last_review: null,
-        owned_paths: []
+        owned_paths: [], owned_fingerprints: {}
       }
     | .last_result = {status: "dispatched", change: $change, at: $started}
   ' --arg change "$change" --arg branch "$branch" --arg base "$base_branch" --arg started "$started_at"
