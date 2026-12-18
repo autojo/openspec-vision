@@ -1,0 +1,27 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1912,
+      "title": "Snapshot failure in state_finish_worker_turn leaves a stale adoptable baseline, so a later resume attributes operator edits to the worker and commits them",
+      "description": "Round 5 changed `state_finish_worker_turn` (`runtime/bin/boss-lib.sh:1900-1936`) to return without clearing `.active.turn_baseline` when the current working-tree snapshot errors (`1911-1914`), with the comment that snapshot errors are left fail-closed (`1897-1899`). The baseline kept is the normal pre-turn baseline `{dirty, owned, owned_fingerprints}` (`1882-1891`). The run continues after the failed finish; the pre-commit/pre-archive guard then either pauses `snapshot_error` (snapshot still failing) or `dirty_workspace` (snapshot recovered, worker edits are not in `owned_paths`). On the next `boss run`/`boss resume`, `cmd_run` calls `state_finish_worker_turn` at `runtime/bin/boss-run.sh:227` before any guard, so with the snapshot working again that stale baseline compares the current tree against the pre-turn tree and records every path changed since then as worker-owned. Any operator edit made while the run was paused is therefore adopted into `.active.owned_paths` and committed/merged by `git_commit_all` (`boss-run.sh:468-476`). Reproduced in a temporary project: calling `state_finish_worker_turn` with `git status` failing on a tree containing a worker edit left `.active.turn_baseline` at `{dirty:{},owned:[],owned_fingerprints:{}}`; after adding an operator edit to `op.txt` and restoring git, the next `state_finish_worker_turn` stored `owned_paths:[\"op.txt\",\"src.txt\"]`; an end-to-end `boss run --once --json` from the resulting active change state returned `outcome:finished`, `archived:1`, and `git show master:op.txt` was `operator-edit` (both edits merged). Round-5 fixture 11j (`tests/run.sh:1397-1430`) only exercises the no-active-change guard and dispatch, not a worker-turn finish error or a resumed active change. Do not leave an adoptable stale baseline on a failed finish snapshot: replace it with an error/ownership-unknown marker (as `state_begin_worker_turn` does at `boss-lib.sh:1867-1880`) and have guards pause with a diagnostic until the operator resolves it, and add a fixture with a snapshot failure during a worker turn followed by a resume and an operator edit."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 234,
+      "title": "Resume pause journals the duplicate wording \"paused paused on resume\"",
+      "description": "`cmd_run` passes the context string `\"paused on resume\"` to `dirty_guard_check_and_pause` (`runtime/bin/boss-run.sh:234`). For an active change that helper calls `pause_change` (`boss-run.sh:53` and `boss-run.sh:68`), and `pause_change` already prefixes its journal message with `\"paused \"` (`boss-run.sh:35`). The resulting journal entry is `paused paused on resume: unrelated uncommitted files in the checkout; active change c1 phase test` (or `paused paused on resume: working-tree snapshot failed: ...` for a snapshot error), a wording regression from the previous `paused on resume: ...` entry. Reproduced in a temporary project with an active change and an operator edit; `.boss/journal.md` contained the duplicated text. Pass a context without the leading `paused` (for example `on resume`) or remove the prefix from the resume call."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1824,
+      "title": "The snapshot error sentinel collides with a legitimate dirty file named `__snapshot_error__`",
+      "description": "`worker_dirty_snapshot_json` represents a successful snapshot as a path-to-fingerprint object and an error as an object containing the same key namespace (`runtime/bin/boss-lib.sh:1751-1752`, `1787-1802`). Callers detect failure only by `has(\"__snapshot_error__\")` (`boss-lib.sh:1824`, `1867`, `1912`). A project with a dirty or untracked file literally named `__snapshot_error__` therefore produces a successful snapshot like `{\"__snapshot_error__\":\"<sha1>\"}` which is interpreted as a snapshot failure. Reproduced in a temporary project with an untracked file `__snapshot_error__`: `boss run --once --json` returned `outcome:snapshot_error` and `last_result.error` was the file's SHA-1 `6fcf9dfbd479ed82697fee719b9f8c610a11ff2a` instead of a diagnostic, blocking the loop. This fails closed, but with a confusing diagnostic and no way to run while that file is dirty. Return a wrapper shape (for example `{ok:true,paths:{...}}` vs `{error:...}`) or use a key that cannot be a path."
+    }
+  ],
+  "reviewed_sha": "8e7e696f09c4e4f18c3a41a8b6a64f51bdf49d95"
+}
