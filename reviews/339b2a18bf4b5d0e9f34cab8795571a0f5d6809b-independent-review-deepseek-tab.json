@@ -1,0 +1,48 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 190,
+      "title": "Crash during an active apply leaves the change's own uncommitted work unowned, so resume pauses with dirty_workspace instead of resuming the change",
+      "description": "The new resume guard compares dirty paths against `.active.owned_paths`, but `state_refresh_owned_paths` is called only after a worker turn returns (`runtime/bin/boss-run.sh:377`, `runtime/bin/boss-apply.sh:233`). A SIGKILL while the apply worker is editing tracked files therefore leaves `owned_paths: []` while the working tree is dirty. Reproduced on a clean temporary Git project with tracked `src.txt`: start `boss run --once` with `HERDR_APPLY_EDIT_FILE=src.txt HERDR_APPLY_SLEEP_S=5`, kill -9 once `phase == apply` and `src.txt` contains `worker-edit`; state has `owned_paths: []`, and the next `boss run --once --json` returns `outcome: dirty_workspace`, `active_change: crash-dirty`, `archived: []`, `paths: [\"src.txt\"]`. That contradicts the `boss-autonomous-loop` Stop and crash recovery scenario (\"resumes that change at its recorded phase\") and the README crash-recoverable promise; resuming the active change now requires manually committing/stashing its work or editing state. The crash fixture at `tests/run.sh:1086-1102` never writes a tracked file, so it cannot catch this. Record/adopt the active change's own uncommitted work across a crash (for example a baseline snapshot plus worker-turn diffs, or an explicit resume-own-work path) and add a crash fixture with a worker edit."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1761,
+      "title": "state_refresh_owned_paths adopts unrelated operator files into owned_paths, so a later resume or commit silently commits them",
+      "description": "`state_refresh_owned_paths` snapshots every non-exempt dirty path from `git_unrelated_dirty_paths` and adds it to `.active.owned_paths` at each call (after apply/test/fix turns and in `honor_stop`, `runtime/bin/boss-run.sh:40`). Any unrelated operator file created while a worker or the test command runs, or before `boss stop`, is therefore reclassified as the active change's own work. Reproduced: on a project with tracked `src.txt`, run the loop with a 3s test command and `HERDR_APPLY_EDIT_FILE=src.txt`; while `phase == test` create untracked `operator.txt` (`operator pre-stop edit`), call `boss stop`, and wait for the pause. State has `owned_paths: [\"operator.txt\",\"src.txt\"]`; after running `boss run --once --json`, `outcome` is `finished`, `archived` is 1, `git show master:operator.txt` returns `operator pre-stop edit`, and the apply commit contains `operator.txt`. Round-2 task 8.2 required excluding only the active change's own recorded work; this sweeps unrelated edits into the base branch. Do not adopt arbitrary dirty paths at refresh/stop time (attribute only paths actually changed by the worker turn, or require explicit adoption), and add a fixture that creates the operator file before the stop/test completion; the current `tests/run.sh:1208` creates it only after `boss stop` has completed."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1766,
+      "title": "owned_paths is append-only and never cleared after commit, so later operator edits to previously touched files are committed silently",
+      "description": "`state_refresh_owned_paths` unions new paths into `.active.owned_paths`, and neither the commit phase (`runtime/bin/boss-run.sh:452-462`) nor the archive phase ever clears or replaces that list. Once a file was changed by any worker turn, any later operator edit to that path is exempt from every `dirty_unowned_paths_json` guard for the rest of the change. Reproduced with a review-enabled project whose first apply edited and committed `src.txt`: during the second test round (after review findings and the apply fix), I wrote `operator late edit` to `src.txt`; state still had `owned_paths: [\"src.txt\"]`, the run finished with `outcome: finished` and `archived: 1`, and `git show master:src.txt` was `operator late edit`; no `dirty_workspace` pause occurred. Reset `owned_paths` to the current worker-dirty set after each turn and clear it when a commit succeeds (or compare against the committed tree), and add a post-commit stale-ownership fixture."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 294,
+      "title": "Exploration gate still accepts a change without design.md though the spec requires exploration to create proposal, specs, design and tasks",
+      "description": "`artifacts_ready` checks only `proposal.md`, `tasks.md` and `specs/*.md`/`specs.md`; `artifacts_ready_json.ready` is `$proposal and $specs and $tasks` even though it computes `$design` (line 314). The `boss-autonomous-loop` Per-change exploration requirement (`openspec/changes/boss-autonomous-loop/specs/boss-autonomous-loop/spec.md:51-61`) requires proposal, specs, design and tasks, and the boss skill and README say the same. The test stub always writes `design.md` (`tests/run.sh:218`), so no test catches a plan worker that omits it. Require `design.md` in both checks, or explicitly document it as optional and update the spec and skill."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_model.py",
+      "line": 620,
+      "title": "confirm reports effort_status mismatch on a model mismatch even when the recorded effort matches the declaration",
+      "description": "When the recorded model differs, the early return sets `effort_status = \"mismatch\" if effort_declared and effort is not None else \"unverifiable\"` without comparing `effort` with `effort_declared`. A fixture with declared model and effort `high` whose record names another model but effort `high` yields raw `model_verification.effort_status: \"mismatch\"` although the effort matched; state-level `.model.effort_status` is separately re-derived as unverifiable, so the output contradicts itself. Compute the effort status independently of the model status and assert it in the mismatch fixtures."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 1172,
+      "title": "New dirty-guard fixtures do not exercise the failure modes they are named for",
+      "description": "The 'dirty second' fixture creates its operator file after the first `boss run --max-changes 1` has exited (`tests/run.sh:1172-1186`), so it starts a fresh run with no active change rather than a second change inside one running loop. The 'resumed dirty' fixture creates `operator.txt` only after `boss stop` has completed (line 1208), so `state_refresh_owned_paths` never sees it at stop time and misses the adoption bug above. The crash fixture (lines 1086-1102) never sets `HERDR_APPLY_EDIT_FILE`, so it does not leave tracked dirty work on crash. The stale-ownership case also has no fixture. Add cases that edit during a multi-change run, create unrelated files before stop/test completion, crash after a worker edit, and edit a previously worker-owned file after commit."
+    }
+  ],
+  "reviewed_sha": "339b2a18bf4b5d0e9f34cab8795571a0f5d6809b"
+}

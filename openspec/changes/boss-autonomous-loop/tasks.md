@@ -170,6 +170,39 @@ Review: `reviews/c2170f847b2900cf279fd7147509ce00eaea69b9-independent-review-dee
       boss-autonomous-loop --project /home/ps/work/vision-skill`; commit all
       fixes.
 
+## 9. Independent review round 3 fixes
+
+Review: `reviews/339b2a18bf4b5d0e9f34cab8795571a0f5d6809b-independent-review-deepseek-tab.md`
+(verdict `findings`: 3 P2, 3 P3).
+
+- [ ] 9.1 (P2) Make crash recovery own the active change's own uncommitted
+      work: record/adopt the active change's worker edits across a crash (baseline
+      snapshot plus worker-turn diffs or an explicit resume-own-work path) so a
+      SIGKILL during apply does not resume with `dirty_workspace`; add a crash
+      fixture with a tracked worker edit.
+- [ ] 9.2 (P2) Stop `state_refresh_owned_paths` adopting unrelated operator
+      files into `owned_paths` at refresh/stop time: attribute only paths
+      actually changed by the worker turn (or require explicit adoption), and
+      add a fixture creating an untracked operator file before test completion
+      and `boss stop`.
+- [ ] 9.3 (P2) Replace append-only `owned_paths`: reset it to the current
+      worker-dirty set after each turn and clear it when a commit succeeds (or
+      compare against the committed tree) so later operator edits to previously
+      touched files are not swept into a commit; add a post-commit
+      stale-ownership fixture.
+- [ ] 9.4 (P3) Require `design.md` in both exploration artifact checks
+      (`artifacts_ready` and `artifacts_ready_json.ready`) or document it as
+      optional in spec/skill; add a missing-design fixture.
+- [ ] 9.5 (P3) Compute model `effort_status` independently of model mismatch in
+      `confirm()` and assert it in mismatch fixtures.
+- [ ] 9.6 (P3) Strengthen dirty-guard fixtures to cover edits during a
+      multi-change run, unrelated files created before stop/test completion,
+      crash after a worker edit, and edits to previously worker-owned files
+      after a commit; then run syntax checks, shellcheck, manifest verify,
+      validate, archive dry-run/check and full suite through `boss test
+      boss-autonomous-loop --project /home/ps/work/vision-skill`; commit all
+      fixes.
+
 ## Workflow follow-up
 
 - After independent review and merge, run `./install.sh` from the merged base,
