@@ -1,0 +1,13 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1744,
+      "title": "Dirty-workspace guard now fails open when the working-tree snapshot errors (regression from routing `dirty_unowned_paths_json` through `worker_dirty_snapshot_json`)",
+      "description": "Round 4 changed `dirty_unowned_paths_json` (`runtime/bin/boss-lib.sh:1742-1758`) from `git_unrelated_dirty_paths` to `worker_dirty_snapshot_json` (`runtime/bin/boss-lib.sh:1762-1812`). That Python helper runs `git status --porcelain -z` with `text=True` (`runtime/bin/boss-lib.sh:1768-1771`), ignores the git exit status, and its caller replaces any failure with `{}` via `|| printf '{}'` (`runtime/bin/boss-lib.sh:1744`), which `dirty_unowned_paths_json` then treats as 'no dirty paths' (`1745-1747`). With `-z`, git emits raw filename bytes, so any non-UTF-8 path makes `text=True` raise `UnicodeDecodeError` and exit 1; a failing `git status` also yields `{}`. Before c4e257d, `git_unrelated_dirty_paths` quoted such paths (`\"\\377.txt\"`) and returned a non-empty list, so the guard paused safely. Reproduced on a clean temporary Git project with a tracked file named `$'\\xff.txt'` modified by the operator: `dirty_unowned_paths_json` returned `[]` while `git_unrelated_dirty_paths` returned the quoted path, and an end-to-end `boss run --once --json` returned `{\"outcome\":\"finished\",\"archived\":1}` with the operator's `operator edit` merged onto `master` (commits `feat(boss): apply probe-change` and `chore(openspec): archive probe-change`). The same fail-open now disables the resume (`boss-run.sh:193`), new-change (`boss-run.sh:228`), commit (`boss-run.sh:442`) and archive (`boss-run.sh:527`) guards; `boss dispatch` still uses `git_unrelated_dirty_paths` and refuses the same project (`boss-apply.sh:167`). The new fixture 10a (`tests/run.sh:1318-1344`) only edits ASCII `src.txt`, so it cannot catch this. Treat snapshot errors as a failure/pause instead of `[]` (check the git/subprocess return code and propagate an error sentinel so callers pause with a diagnostic), decode snapshots without strict UTF-8 (e.g. bytes/surrogateescape), and add a fixture with a non-UTF-8 dirty path or simulated snapshot failure."
+    }
+  ],
+  "reviewed_sha": "c4e257db1830c596c9117bd63ea3556ad318738c"
+}
