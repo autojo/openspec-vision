@@ -229,6 +229,9 @@ case "${1:-} ${2:-}" in
         printf 'apply\n' >>"$log_file"
         mkdir -p "$PWD/.boss"
         printf 'applied\n' >>"$PWD/.boss/stub-applied.log"
+        if [ -n "${HERDR_APPLY_EDIT_FILE:-}" ]; then
+          printf 'worker-edit\n' >>"$PWD/$HERDR_APPLY_EDIT_FILE"
+        fi
         if [ -n "${HERDR_APPLY_SLEEP_S:-}" ] && [ "${HERDR_APPLY_SLEEP_S:-0}" -gt 0 ] 2>/dev/null; then
           sleep "$HERDR_APPLY_SLEEP_S"
         fi
@@ -615,6 +618,28 @@ mkdir -p "$P_PYTEST/openspec"
 printf '[pytest]\n' >"$P_PYTEST/pytest.ini"
 run_boss init --project "$P_PYTEST" >"$STUB/init-pytest.json" 2>/dev/null
 check_contains "init: detects pytest.ini" 'command = "pytest"' "$(cat "$P_PYTEST/boss.toml")"
+# init followed by run must not pause because init wrote .gitignore lines.
+new_stub_state init-run
+P_INITRUN="$TMP/proj-init-run"
+mkdir -p "$P_INITRUN/openspec" "$P_INITRUN/tests"
+printf '# project ignores\n*.tmp\n' >"$P_INITRUN/.gitignore"
+printf 'schema: spec-driven\n' >"$P_INITRUN/openspec/config.yaml"
+printf '#!/bin/sh\necho 2 passed, 0 failed\n' >"$P_INITRUN/tests/run.sh"
+chmod +x "$P_INITRUN/tests/run.sh"
+git -C "$P_INITRUN" init -q
+git -C "$P_INITRUN" config user.name T
+git -C "$P_INITRUN" config user.email t@e
+git -C "$P_INITRUN" add .gitignore openspec/config.yaml tests/run.sh
+git -C "$P_INITRUN" commit -qm init
+run_boss init --project "$P_INITRUN" >"$STUB/init-run.json" 2>/dev/null
+check_contains "init-run: init wrote gitignore" "boss.toml" "$(cat "$P_INITRUN/.gitignore")"
+check_contains "init-run: gitignore is dirty" " M .gitignore" "$(git -C "$P_INITRUN" status --porcelain)"
+printf -- '- [ ] init-run-one — pending\n' >"$P_INITRUN/openspec/queue.md"
+out="$(run_boss run --project "$P_INITRUN" --once --json)"
+check_eq "init-run: not dirty_workspace" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "init-run: archived one" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
+init_base="$(git -C "$P_INITRUN" branch --show-current)"
+check_eq "init-run: gitignore committed on base" "present" "$(git -C "$P_INITRUN" show "$init_base:.gitignore" | grep -q '^boss.toml$' && echo present || echo absent)"
 
 # 4. Queue, goal, state, status, journal views.
 new_stub_state status
@@ -670,28 +695,57 @@ out="$(run_boss session --project "$P_WORK")"
 check_eq "workers: session codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
 out="$(run_boss session --project "$P_WORK" --runner claude)"
 check_eq "workers: session claude kind" "claude" "$(printf '%s' "$out" | jq -r '.kind')"
-out="$(run_boss session --project "$P_WORK" --runner opencode)"
+out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-session.log" run_boss session --project "$P_WORK" --runner opencode)"
 check_eq "workers: session opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
+oc_session_starts="$(cat "$STUB/start-oc-session.log")"
+check_contains "workers: session opencode --kind" "--kind opencode" "$oc_session_starts"
+check_contains "workers: session opencode exact effort" "--model deepseek/deepseek-flash#max" "$oc_session_starts"
 out="$(run_boss plan start c1 --project "$P_WORK")"
 check_eq "workers: plan codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
+out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-plan.log" run_boss plan start c1 --project "$P_WORK" --runner opencode)"
+check_eq "workers: plan opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
+oc_plan_starts="$(cat "$STUB/start-oc-plan.log")"
+check_contains "workers: plan opencode --kind" "--kind opencode" "$oc_plan_starts"
+check_contains "workers: plan opencode exact effort" "--model deepseek/deepseek-flash#max" "$oc_plan_starts"
 out="$(run_boss review start c1 --project "$P_WORK")"
 check_eq "workers: review claude kind" "claude" "$(printf '%s' "$out" | jq -r '.kind')"
-out="$(run_boss review start c1 --project "$P_WORK" --runner opencode)"
+out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-review.log" run_boss review start c1 --project "$P_WORK" --runner opencode)"
 check_eq "workers: review opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
+oc_review_starts="$(cat "$STUB/start-oc-review.log")"
+check_contains "workers: review opencode --kind" "--kind opencode" "$oc_review_starts"
+check_contains "workers: review opencode exact effort" "--model deepseek/deepseek-flash#max" "$oc_review_starts"
 out="$(run_boss review start c1 --project "$P_WORK" --runner codex)"
 check_eq "workers: review codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
 out="$(run_boss dispatch c1 --project "$P_WORK" --runner codex)"
 check_eq "workers: apply codex kind" "codex" "$(printf '%s' "$out" | jq -r '.kind')"
+P_OC_APPLY="$TMP/proj-workers-oc-apply"
+make_project "$P_OC_APPLY"
+seed_change "$P_OC_APPLY" "oc1"
+git -C "$P_OC_APPLY" add openspec/changes/oc1
+git -C "$P_OC_APPLY" commit -qm "seed oc1"
+out="$(HERDR_AGENT_START_LOG="$STUB/start-oc-apply.log" run_boss dispatch oc1 --project "$P_OC_APPLY" --runner opencode)"
+check_eq "workers: apply opencode kind" "opencode" "$(printf '%s' "$out" | jq -r '.kind')"
+oc_apply_starts="$(cat "$STUB/start-oc-apply.log")"
+check_contains "workers: apply opencode --kind" "--kind opencode" "$oc_apply_starts"
+check_contains "workers: apply opencode exact effort" "--model deepseek/deepseek-flash#max" "$oc_apply_starts"
+P_CL_APPLY="$TMP/proj-workers-cl-apply"
+make_project "$P_CL_APPLY"
+seed_change "$P_CL_APPLY" "cl1"
+git -C "$P_CL_APPLY" add openspec/changes/cl1
+git -C "$P_CL_APPLY" commit -qm "seed cl1"
+out="$(HERDR_AGENT_START_LOG="$STUB/start-cl-apply.log" run_boss dispatch cl1 --project "$P_CL_APPLY" --runner claude)"
+check_eq "workers: apply claude kind" "claude" "$(printf '%s' "$out" | jq -r '.kind')"
+cl_apply_starts="$(cat "$STUB/start-cl-apply.log")"
+check_contains "workers: apply claude --kind" "--kind claude" "$cl_apply_starts"
+check_contains "workers: apply claude model arg" "--model claude-opus-5-5" "$cl_apply_starts"
 starts="$(cat "$HERDR_AGENT_START_LOG")"
 check_contains "workers: herdr start --kind codex" "--kind codex" "$starts"
 check_contains "workers: herdr start --kind claude" "--kind claude" "$starts"
-check_contains "workers: herdr start --kind opencode" "--kind opencode" "$starts"
 check_contains "workers: codex model arg" "--model gpt-6.2-sol" "$starts"
 check_contains "workers: codex effort arg" "model_reasoning_effort=high" "$starts"
 check_contains "workers: codex profile arg" "--profile work" "$starts"
 check_contains "workers: codex default bypass" "--dangerously-bypass-approvals-and-sandbox" "$starts"
 check_contains "workers: claude model arg" "--model claude-opus-5-5" "$starts"
-check_contains "workers: opencode model arg exact with effort" "--model deepseek/deepseek-flash#max" "$starts"
 # Codex plan prompt spelling gate.
 plan_out="$(run_boss plan start c1 --project "$P_WORK")"
 plan_prompt="$(printf '%s' "$plan_out" | jq -r '.prompt')"
@@ -850,6 +904,10 @@ out="$(run_boss model check codex --project "$P_MODEL" --json)"
 check_eq "model check: codex ok" "ok" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "model check: codex vendor" "openai" "$(printf '%s' "$out" | jq -r '.vendor')"
 check_eq "model check: codex billing" "quota" "$(printf '%s' "$out" | jq -r '.billing')"
+text="$(run_boss model check codex --project "$P_MODEL")"
+check_contains "model check text: provider" "provider=openai" "$text"
+check_contains "model check text: vendor" "vendor=openai" "$text"
+check_contains "model check text: billing" "billing=quota" "$text"
 # Unpinned runner: never fabricate confirmed.
 P_UNPIN="$TMP/proj-unpinned"
 make_project "$P_UNPIN"
@@ -929,6 +987,7 @@ for mode in zero timeout red; do
   esac
   check_eq "gate $mode: result" "$expected" "$(printf '%s' "$out" | jq -r '.last_test.result')"
   check_eq "gate $mode: active kept" "gate-$mode" "$(printf '%s' "$out" | jq -r '.active_change')"
+  check_eq "gate $mode: next_change excludes active" "null" "$(printf '%s' "$out" | jq -r '.next_change // "null"')"
   check_eq "gate $mode: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
   check_contains "gate $mode: returned to worker" "test-fix" "$(cat "$HERDR_STUB_LOG")"
   check_eq "gate $mode: branch kept" "boss/gate-$mode" "$(git -C "$P_GATE" branch --show-current)"
@@ -1012,6 +1071,7 @@ check_contains "stop: request recorded" "stop_requested" "$stop_out"
 wait "$runpid" 2>/dev/null || true
 state="$(cat "$P_STOP/.boss/state.json")"
 check_eq "stop: paused state" "true" "$(printf '%s' "$state" | jq -r '.paused')"
+check_eq "stop: run json next_change skips active" "stop-two" "$(jq -r '.next_change // "null"' "$STUB/run1.out")"
 check_eq "stop: active change kept" "stop-one" "$(printf '%s' "$state" | jq -r '.active_change')"
 check_eq "stop: branch kept inspectable" "boss/stop-one" "$(git -C "$P_STOP" branch --show-current)"
 check_eq "stop: queue still active" "1" "$(run_boss queue --project "$P_STOP" --json | jq '[.queue[] | select(.status=="active")] | length')"
@@ -1079,6 +1139,7 @@ out="$(OPENSPEC_STUB_ARCHIVE_FAIL=1 run_boss run --project "$P_ARCH" --once --js
 check_eq "archive fail: outcome" "archive_failed" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "archive fail: paused status" "paused" "$(printf '%s' "$out" | jq -r '.status')"
 check_eq "archive fail: active kept" "archive-fail" "$(printf '%s' "$out" | jq -r '.active_change')"
+check_eq "archive fail: next_change excludes active" "null" "$(printf '%s' "$out" | jq -r '.next_change // "null"')"
 check_eq "archive fail: phase kept" "archive" "$(printf '%s' "$out" | jq -r '.phase')"
 check_eq "archive fail: not archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
 check_eq "archive fail: result token" "archive_failed" "$(printf '%s' "$out" | jq -r '.last_result.status')"
@@ -1107,6 +1168,56 @@ check_eq "dirty: no change branch" "0" "$(git -C "$P_DIRTY" branch --format='%(r
 err="$(run_boss_fail dispatch dirty-one --project "$P_DIRTY")"; rc=$?
 check_eq "dirty: dispatch refused" "1" "$rc"
 check_contains "dirty: dispatch token" "dirty_workspace" "$err"
+
+# 11e. Dirty guard before a second new change branch.
+new_stub_state dirty-second
+P_D2="$TMP/proj-dirty-second"
+make_project "$P_D2"
+printf -- '- [ ] two-a — pending\n- [ ] two-b — pending\n' >"$P_D2/openspec/queue.md"
+out="$(run_boss run --project "$P_D2" --max-changes 1 --json)"
+check_eq "dirty second: first archived" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
+printf 'mid-run edit\n' >"$P_D2/operator-midrun.txt"
+out="$(run_boss run --project "$P_D2" --once --json)"
+check_eq "dirty second: guard outcome" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "dirty second: nothing archived" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_eq "dirty second: active stays null" "null" "$(printf '%s' "$out" | jq -r '.active_change // "null"')"
+check_contains "dirty second: operator file kept" "mid-run edit" "$(cat "$P_D2/operator-midrun.txt")"
+check_eq "dirty second: no second branch" "0" "$(git -C "$P_D2" branch --format='%(refname:short)' | grep -c '^boss/two-b$' || true)"
+check_contains "dirty second: second item still pending" "two-b" "$(cat "$P_D2/openspec/queue.md")"
+
+# 11f. Resumed active change allows its own recorded work but rejects unrelated
+# operator edits.
+new_stub_state resumed-dirty
+P_RESUME="$TMP/proj-resumed-dirty"
+make_project "$P_RESUME"
+sed -i 's|^command = .*|command = "sleep 3; echo 2 passed, 0 failed"|' "$P_RESUME/boss.toml"
+printf 'base\n' >"$P_RESUME/src.txt"
+git -C "$P_RESUME" add src.txt
+git -C "$P_RESUME" commit -qm "add src"
+printf -- '- [ ] resume-one — pending\n' >"$P_RESUME/openspec/queue.md"
+env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+  HERDR_APPLY_EDIT_FILE=src.txt bash "$ROOT/runtime/bin/boss" run --project "$P_RESUME" --once \
+  >"$STUB/resume-run.out" 2>"$STUB/resume-run.err" &
+rpid=$!
+wait_for '[ -f "$P_RESUME/.boss/state.json" ] && [ "$(jq -r ".phase // empty" "$P_RESUME/.boss/state.json")" = test ]'
+run_boss stop --project "$P_RESUME" --json >"$STUB/resume-stop.json"
+wait "$rpid" 2>/dev/null || true
+resume_state="$(cat "$P_RESUME/.boss/state.json")"
+check_eq "resumed dirty: stop paused" "true" "$(printf '%s' "$resume_state" | jq -r '.paused')"
+check_eq "resumed dirty: owned path recorded" "1" "$(printf '%s' "$resume_state" | jq -r '(.active.owned_paths // []) | index("src.txt") != null | if . then "1" else "0" end')"
+printf 'operator edit\n' >"$P_RESUME/operator.txt"
+out="$(run_boss run --project "$P_RESUME" --once --json)"
+check_eq "resumed dirty: unrelated edit pauses" "dirty_workspace" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "resumed dirty: active kept" "resume-one" "$(printf '%s' "$out" | jq -r '.active_change')"
+check_eq "resumed dirty: nothing archived yet" "0" "$(printf '%s' "$out" | jq -r '.archived | length')"
+check_contains "resumed dirty: operator edit kept" "operator edit" "$(cat "$P_RESUME/operator.txt")"
+check_contains "resumed dirty: own work still uncommitted" "worker-edit" "$(cat "$P_RESUME/src.txt")"
+rm -f "$P_RESUME/operator.txt"
+out="$(run_boss resume --project "$P_RESUME" --once --json)"
+check_eq "resumed dirty: own work resumes and archives" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "resumed dirty: archived one" "1" "$(printf '%s' "$out" | jq -r '.archived | length')"
+resume_base="$(git -C "$P_RESUME" branch --show-current)"
+check_contains "resumed dirty: own work merged" "worker-edit" "$(git -C "$P_RESUME" show "$resume_base:src.txt")"
 
 # 12. Two changes through archive and continuation, stop after two.
 new_stub_state two
@@ -1178,6 +1289,11 @@ if [ -n "$REAL_OPENSPEC" ]; then
   check_eq "archive dry-run: archived change named" "boss-autonomous-loop" "$(printf '%s' "$archive_out" | jq -r '.archive.change // empty' 2>/dev/null || true)"
   specs_after="$(ls "$ARCH_TMP/openspec/specs" | sort | tr '\n' ' ' | sed 's/ $//')"
   check_eq "archive dry-run: final spec set" "boss-autonomous-loop boss-project-config boss-skill codex-native-runner" "$specs_after"
+  skill_purpose="$(awk '/^## Purpose/{flag=1;next}/^## /{flag=0}flag' "$ARCH_TMP/openspec/specs/boss-skill/spec.md")"
+  check_contains "archive dry-run: boss-skill purpose updated" "single self-contained" "$skill_purpose"
+  check_not_contains "archive dry-run: boss-skill purpose no missions" "missions" "$skill_purpose"
+  check_not_contains "archive dry-run: boss-skill purpose no vision" "vision" "$skill_purpose"
+  check_not_contains "archive dry-run: boss-skill purpose no shared run" "shared run" "$skill_purpose"
   codex_after="$(cat "$ARCH_TMP/openspec/specs/codex-native-runner/spec.md")"
   check_contains "archive dry-run: codex metadata req present" "### Requirement: Codex model pinning and metadata" "$codex_after"
   check_contains "archive dry-run: codex doctor req present" "### Requirement: Codex doctor diagnostics" "$codex_after"

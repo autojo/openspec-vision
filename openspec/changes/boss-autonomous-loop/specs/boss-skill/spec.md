@@ -1,5 +1,12 @@
 # Spec Delta
 
+## Purpose
+
+Provide the single self-contained `boss` skill for autonomous OpenSpec work:
+goal and visible queue intake, the serial change loop, native Herdr workers,
+tests, optional review, archive and stop/recovery, with evidence and reporting
+rules inline.
+
 ## REMOVED Requirements
 
 ### Requirement: Standalone Explorer skill

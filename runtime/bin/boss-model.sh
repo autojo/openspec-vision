@@ -94,7 +94,13 @@ cmd_model() {
   if [ "$json_only" -eq 1 ]; then
     printf '%s\n' "$out"
   else
-    printf '%s\n' "$out" | jq -r '"runner: " + .runner + " (" + .status + ")" + (if .message != "" then " -- " + .message else "" end)'
+    printf '%s\n' "$out" | jq -r '"runner: " + .runner + " (" + .status + ")"
+      + (if .model then " model=" + .model else "" end)
+      + (if .effort then " effort=" + .effort else "" end)
+      + (if .provider then " provider=" + .provider else "" end)
+      + (if .vendor then " vendor=" + .vendor else "" end)
+      + (if .billing then " billing=" + .billing else "" end)
+      + (if .message != "" then " -- " + .message else "" end)'
   fi
   [ "$pinned" = "true" ]
 }

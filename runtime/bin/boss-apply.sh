@@ -203,7 +203,8 @@ cmd_dispatch() {
     | .worker = null
     | .active ={
         change: $change, phase: "apply", branch: $branch, base_branch: $base,
-        started_at: $started, worker: null, last_test: null, last_review: null
+        started_at: $started, worker: null, last_test: null, last_review: null,
+        owned_paths: []
       }
     | .last_result = {status: "dispatched", change: $change, at: $started}
   ' --arg change "$change" --arg branch "$branch" --arg base "$base_branch" --arg started "$started_at"
@@ -229,6 +230,7 @@ cmd_dispatch() {
       state_update "$project" '.workers.apply.session_id = $sid | .worker.session_id = $sid' --arg sid "$session_id"
     fi
     model_result="$(verify_worker_model "$project" apply "$runner" "$worker_started" "$session_id")" || model_result="null"
+    state_refresh_owned_paths "$project"
   fi
   state="$(state_read_json "$project")"
   journal_append "$project" "apply worker $(printf '%s' "$worker" | jq -r '.agent') started for $change (kind $(printf '%s' "$runner" | jq -r '.kind'))"

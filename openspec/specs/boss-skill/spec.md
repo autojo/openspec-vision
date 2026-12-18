@@ -1,9 +1,10 @@
 # boss-skill Specification
 
 ## Purpose
-Provide a standalone boss skill that runs OpenSpec changes and missions from one
-session without the large-project planning phase, shipped from the same
-repository as the vision skill and driven by one shared run procedure.
+Provide the single self-contained `boss` skill for autonomous OpenSpec work:
+goal and visible queue intake, the serial change loop, native Herdr workers,
+tests, optional review, archive and stop/recovery, with evidence and reporting
+rules inline.
 
 ## Requirements
 

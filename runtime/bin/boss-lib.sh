@@ -1315,6 +1315,20 @@ next_change_for() {
   return 0
 }
 
+# next_change_for_excluding <project> <active-change> -- next queued change
+# other than the active one; never reports the active change as next.
+next_change_for_excluding() {
+  local project="$1" active="${2:-}" q next
+  if [ -n "$active" ]; then
+    q="$(queue_list_json "$project")"
+    next="$(printf '%s' "$q" | jq -r --arg a "$active" '
+      [ .[] | select(.change != $a) | select(.status == "pending" or .status == "active") | .change ] | .[0] // empty')"
+    printf '%s\n' "$next"
+    return 0
+  fi
+  next_change_for "$project"
+}
+
 # --- project run lock ----------------------------------------------------
 
 RUN_LOCK_HELD=0
@@ -1708,8 +1722,9 @@ git_short_sha() {
 }
 
 # git_unrelated_dirty_paths <project> -- paths with uncommitted changes outside
-# boss-owned inputs (openspec/, .boss/, boss.toml). Used to refuse/pause a new
-# change instead of sweeping unrelated operator work into its commit.
+# boss-owned inputs (openspec/, reviews/, .boss/, boss.toml, .gitignore). Used
+# to refuse/pause a new change instead of sweeping unrelated operator work into
+# its commit.
 git_unrelated_dirty_paths() {
   local project="$1" line path
   git -C "$project" status --porcelain --untracked-files=all 2>/dev/null | while IFS= read -r line; do
@@ -1719,8 +1734,36 @@ git_unrelated_dirty_paths() {
       *" -> "*) path="${path#* -> }" ;;
     esac
     case "$path" in
-      openspec/*|reviews/*|.boss/*|boss.toml) continue ;;
+      openspec/*|reviews/*|.boss/*|boss.toml|.gitignore) continue ;;
     esac
     printf '%s\n' "$path"
   done
+}
+
+# dirty_unowned_paths_json <project> -- unrelated dirty paths not recorded as
+# the active change's own work in .active.owned_paths.
+dirty_unowned_paths_json() {
+  local project="$1" dirty owned_json
+  dirty="$(git_unrelated_dirty_paths "$project")"
+  if [ -z "$dirty" ]; then
+    printf '[]\n'
+    return 0
+  fi
+  owned_json="$(state_read_json "$project" | jq -c '.active.owned_paths // []' 2>/dev/null || printf '[]')"
+  printf '%s\n' "$dirty" | jq -Rsc --argjson owned "$owned_json" '
+    split("\n") | map(select(length > 0))
+    | map(select(. as $p | ($owned | index($p)) == null))'
+}
+
+# state_refresh_owned_paths <project> -- record the active change's own dirty
+# work paths so a resume or commit guard can distinguish it from unrelated
+# operator edits.
+state_refresh_owned_paths() {
+  local project="$1" paths_json
+  [ -f "$(state_file_for "$project")" ] || return 0
+  paths_json="$(git_unrelated_dirty_paths "$project" | jq -Rsc 'split("\n") | map(select(length > 0))' 2>/dev/null || printf '[]')"
+  state_update "$project" '
+    .active = ((.active // {}) + {owned_paths: (((.active.owned_paths // []) + $paths) | unique)})
+    | .updated_at = $at
+  ' --argjson paths "$paths_json" --arg at "$(now_iso)" 2>/dev/null || true
 }

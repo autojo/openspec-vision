@@ -147,23 +147,23 @@ Review: `reviews/f04b55d8f2b524114b7504a62bcfba38404f0e09-independent-review-dee
 Review: `reviews/c2170f847b2900cf279fd7147509ce00eaea69b9-independent-review-deepseek-tab.md`
 (verdict `findings`: 2 P2, 4 P3).
 
-- [ ] 8.1 (P2) Treat the `.gitignore` lines written by `ensure_project_ignores`
+- [x] 8.1 (P2) Treat the `.gitignore` lines written by `ensure_project_ignores`
       as boss-owned by the dirty-workspace guard (or document/test a commit
       after init) so `boss init` followed by `boss run` does not immediately
       pause with `dirty_workspace`; add an init-then-run fixture.
-- [ ] 8.2 (P2) Run the dirty-workspace guard before every new change branch and
+- [x] 8.2 (P2) Run the dirty-workspace guard before every new change branch and
       for resumed active changes (excluding only the active change's own
       recorded work) so unrelated operator edits cannot be swept into an
       apply/archive commit; add dirty-second-change and resumed-change fixtures.
-- [ ] 8.3 (P3) Include provider, vendor and billing metadata in the default
+- [x] 8.3 (P3) Include provider, vendor and billing metadata in the default
       `boss model check` text output as well as JSON, and test the text output.
-- [ ] 8.4 (P3) Update the `boss-skill` main spec Purpose so after archive it no
+- [x] 8.4 (P3) Update the `boss-skill` main spec Purpose so after archive it no
       longer claims vision, missions or a shared run procedure, and assert the
       archived Purpose in the archive dry-run test.
-- [ ] 8.5 (P3) Exclude the active change from the `boss run --json` next-change
+- [x] 8.5 (P3) Exclude the active change from the `boss run --json` next-change
       fallback on paused/stopped/archive_failed outcomes, and assert a paused
       outcome never reports active_change == next_change.
-- [ ] 8.6 (P3) Isolate the OpenCode exact-effort start-log assertion per role so
+- [x] 8.6 (P3) Isolate the OpenCode exact-effort start-log assertion per role so
       it proves apply/session (and plan/review) map `#effort` correctly, then
       run syntax checks, shellcheck, manifest verify, validate, archive
       dry-run/check and the full suite through `boss test

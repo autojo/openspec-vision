@@ -37,6 +37,7 @@ pause_change() {
 
 honor_stop() {
   local project="$1" active phase result
+  state_refresh_owned_paths "$project"
   rm -f "$(stop_file_for "$project")" 2>/dev/null || true
   state_update "$project" '.paused = true | .stop_requested = false | .status = "paused" | .updated_at = $at' --arg at "$(now_iso)"
   active="$(state_read_json "$project" | jq -r '.active_change // .active.change // empty')"
@@ -181,20 +182,20 @@ cmd_run() {
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
   BOSS_RUN_PROJECT="$project"
-  # Refuse/pause a new change on unrelated uncommitted work, while still
-  # allowing a recorded active change to resume its own partial work.
+  # Refuse/pause a resumed active change when unrelated uncommitted work
+  # exists; only the active change's own recorded work is allowed.
   project_state="$(state_read_json "$project")"
-  if [ -z "$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')" ]; then
-    local dirty_paths dirty_json
-    dirty_paths="$(git_unrelated_dirty_paths "$project")"
-    if [ -n "$dirty_paths" ]; then
-      dirty_json="$(printf '%s\n' "$dirty_paths" | jq -Rsc 'split("\n") | map(select(length > 0))')"
+  local initial_active initial_dirty_json
+  initial_active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
+  if [ -n "$initial_active" ]; then
+    initial_dirty_json="$(dirty_unowned_paths_json "$project")"
+    if [ "$initial_dirty_json" != "[]" ]; then
       state_update "$project" '
         .status = "paused" | .paused = true | .stop_requested = false
         | .last_result = {status: "dirty_workspace", paths: $paths, at: $at}
         | .updated_at = $at
-      ' --argjson paths "$dirty_json" --arg at "$(now_iso)"
-      journal_append "$project" "paused before starting a change: unrelated uncommitted files in the checkout"
+      ' --argjson paths "$initial_dirty_json" --arg at "$(now_iso)"
+      journal_append "$project" "paused on resume: unrelated uncommitted files in the checkout"
       outcome="dirty_workspace"
     fi
   fi
@@ -221,6 +222,18 @@ cmd_run() {
     local active phase base branch
     active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
     if [ -z "$active" ]; then
+      local unowned_json
+      unowned_json="$(dirty_unowned_paths_json "$project")"
+      if [ "$unowned_json" != "[]" ]; then
+        state_update "$project" '
+          .status = "paused" | .paused = true | .stop_requested = false
+          | .last_result = {status: "dirty_workspace", paths: $paths, at: $at}
+          | .updated_at = $at
+        ' --argjson paths "$unowned_json" --arg at "$(now_iso)"
+        journal_append "$project" "paused before starting a change: unrelated uncommitted files in the checkout"
+        outcome="dirty_workspace"
+        break
+      fi
       local next source derived_flag=false
       next="$(queue_next_change "$project")"
       source="queue"
@@ -285,7 +298,8 @@ cmd_run() {
         | .next_change = null
         | .active = {
             change: $change, phase: "explore", branch: $branch, base_branch: $base,
-            started_at: $started, worker: null, last_test: null, last_review: null
+            started_at: $started, worker: null, last_test: null, last_review: null,
+            owned_paths: []
           }
         | .derived_from_goal = $derived
         | .last_result = {status: "started", change: $change, source: $source, at: $started}
@@ -360,6 +374,7 @@ cmd_run() {
           test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
           apply_prompt="$(compose_apply_prompt "$project" "$active" "$apply_runner" "$branch" "$test_cmd")"
           model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt")" || exit 1
+          state_refresh_owned_paths "$project"
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -379,6 +394,7 @@ cmd_run() {
           set_state_phase "$project" test
           test_out="$(exec 8>&-; test_gate_execute "$project" "$active" test)" || test_rc=$?
           test_rc="${test_rc:-0}"
+          state_refresh_owned_paths "$project"
           if [ -z "$test_out" ]; then
             die_json "test_gate_failed" "test gate could not run for $active"
           fi
@@ -408,6 +424,7 @@ cmd_run() {
             fix_prompt="$(compose_test_fix_prompt "$active" "$test_result" "$test_count" "$test_tail" "$(printf '%s' "$test_out" | jq -r '.command')")"
             journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1)))"
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
+            state_refresh_owned_paths "$project"
             state_update "$project" '.apply_fix_rounds = ((.apply_fix_rounds // 0) + 1) | .updated_at = $at' --arg at "$(now_iso)"
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
@@ -422,7 +439,16 @@ cmd_run() {
           fi
           ;;
         commit)
-          local commit_sha
+          local commit_sha commit_unowned
+          commit_unowned="$(dirty_unowned_paths_json "$project")"
+          if [ "$commit_unowned" != "[]" ]; then
+            pause_change "$project" "before commit: unrelated uncommitted files in the checkout" \
+              "$(jq -nc --arg change "$active" --argjson paths "$commit_unowned" --arg at "$(now_iso)" \
+                '{status: "dirty_workspace", change: $change, paths: $paths, at: $at}')"
+            outcome="dirty_workspace"
+            stop_loop=1
+            break
+          fi
           commit_sha="$(git_commit_all "$project" "feat(boss): apply $active")" || die_json "commit_failed" "could not commit the applied change $active"
           [ -n "$commit_sha" ] || commit_sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
           state_update "$project" '.last_result = {status: "committed", change: $c, commit: $s, at: $at} | .updated_at = $at' \
@@ -477,6 +503,7 @@ cmd_run() {
             fix_prompt="$(compose_review_fix_prompt "$active" "$finding_text")"
             journal_append "$project" "returning review findings for $active to the apply worker"
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
+            state_refresh_owned_paths "$project"
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -498,7 +525,16 @@ cmd_run() {
           fi
           ;;
         archive)
-          local archive_result archive_rc=0 archive_err next_after
+          local archive_result archive_rc=0 archive_err next_after archive_unowned
+          archive_unowned="$(dirty_unowned_paths_json "$project")"
+          if [ "$archive_unowned" != "[]" ]; then
+            pause_change "$project" "before archive: unrelated uncommitted files in the checkout" \
+              "$(jq -nc --arg change "$active" --argjson paths "$archive_unowned" --arg at "$(now_iso)" \
+                '{status: "dirty_workspace", change: $change, paths: $paths, at: $at}')"
+            outcome="dirty_workspace"
+            stop_loop=1
+            break
+          fi
           archive_result="$(exec 8>&-; archive_change_and_merge "$project" "$active" "$branch" "$base")" || archive_rc=$?
           if [ "$archive_rc" -ne 0 ]; then
             archive_err="$archive_result"
@@ -565,7 +601,10 @@ cmd_run() {
   phase_out="$(printf '%s' "$final_state" | jq -r '.phase // empty')"
   branch_out="$(printf '%s' "$final_state" | jq -r '.branch // empty')"
   next_out="$(printf '%s' "$final_state" | jq -r '.next_change // empty')"
-  [ -n "$next_out" ] || next_out="$(next_change_for "$project")"
+  if [ -n "$active_out" ] && [ "$next_out" = "$active_out" ]; then
+    next_out=""
+  fi
+  [ -n "$next_out" ] || next_out="$(next_change_for_excluding "$project" "$active_out")"
   journal_append "$project" "loop run ended: ${outcome:-done}"
   run_lock_release "$project"
   jq -nc --arg project "$project" --arg status "$final_status" \
