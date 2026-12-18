@@ -114,6 +114,12 @@ cmd_plan() {
   project="$(resolve_project "$project_name")"
   runner="$(resolve_role_runner "$project" plan "$runner_name")" || exit 1
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
+  mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
+  if quota_manual_block "$project" "$runner" "pre_start" "$scope" "explore"; then
+    quota_manual_blocked_json "$project" "$scope" | jq -c --arg scope "$scope" --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
+      '. + {scope: $scope, role: "plan", runner: $runner, kind: $kind}'
+    return 0
+  fi
   plan_prompt="$(plan_prompt_for "$kind" "$scope" "$prompt")" || exit 1
   agent="$(role_agent_name plan "$scope")"
   worker="$(exec 8>&-; start_worker_tab "$project" plan "$runner" "plan-$(normalize_name "$scope")" "$agent" "$project")" || exit 1
@@ -167,6 +173,10 @@ cmd_dispatch() {
       '{change: $change, project: $project, status: $status,
         active_change: $s.active_change, phase: $s.phase, branch: $s.branch,
         worker: ($s.worker // null)}'
+    return 0
+  fi
+  if quota_manual_block "$project" "$runner" "pre_start" "$change" "apply"; then
+    quota_manual_blocked_json "$project" "$change"
     return 0
   fi
   local dirty_guard dirty_kind dirty_paths dirty_err
@@ -280,9 +290,11 @@ cmd_dispatch() {
 # worker to create or update the change artifacts, wait, and verify its model.
 run_exploration() {
   local project="$1" change="$2" runner="$3" branch="$4"
-  local kind prompt agent worker worker_started worker_session worker_wait_sid session_id model_result
+  local kind prompt agent worker worker_started worker_session worker_wait_sid session_id model_result resume_note
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   prompt="$(compose_explore_prompt "$kind" "$change")"
+  resume_note="$(quota_resume_note_for "$project" "explore")"
+  if [ -n "$resume_note" ]; then prompt="$prompt"$'\n'"$resume_note"; fi
   agent="$(role_agent_name plan "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" plan plan "$runner" "plan-$(normalize_name "$change")" "$agent" "$project")" || exit 1
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
@@ -307,7 +319,11 @@ run_exploration() {
 run_apply_prompt() {
   local project="$1" change="$2" runner="$3" prompt="$4"
   local kind agent worker worker_started worker_session worker_wait_sid session_id model_result
+  local current_phase resume_note
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
+  current_phase="$(state_read_json "$project" | jq -r '.phase // "apply"')"
+  resume_note="$(quota_resume_note_for "$project" "$current_phase")"
+  if [ -n "$resume_note" ]; then prompt="$prompt"$'\n'"$resume_note"; fi
   agent="$(apply_agent_name "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"

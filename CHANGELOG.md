@@ -1,3 +1,42 @@
+## 2.1.0
+
+### Added
+
+- Read-only subscription quota monitoring for Claude Code (`kind = "claude"`)
+  and Codex (`kind = "codex"`) runners via `boss_quota.py`: bounded Codex
+  session rollout `rate_limits` (`primary` 5h, `secondary` week) and the
+  Claude statusline state (`five_hour`/`seven_day`), normalized with missing,
+  malformed or stale sources reported as `unknown` and never written by the
+  runtime.
+- Optional project `[quota]` configuration (`enabled`,
+  `five_hour_stop_percent` default 90, `week_stop_percent` default 97,
+  `poll_s` default 60, optional `[quota.claude]`/`[quota.codex]` overrides)
+  with validated named errors and resolved defaults in `boss config-json` and
+  the `boss init` template.
+- Quota preflight before creating a branch and before every
+  explore/apply/test-fix/review/review-fix worker start, plus a post-turn
+  check after worker-turn ownership bookkeeping. A blocked check records
+  `waiting_quota` with provider, blocking windows, thresholds, source,
+  observed time and `resume_at`, preserves the active phase/queue position and
+  runs no tests, fix rounds, review, commit or archive.
+- `boss run` waits inside the same run for the quota reset in `poll_s` chunks,
+  honours `boss stop` during the wait, journals pause/resume, and automatically
+  resumes the same active change/phase or queued change without a manual
+  `boss resume`. Persisted `waiting_quota`, `resume_at` and change/phase
+  context survive a crash/reboot while the project run lock stays held during
+  the wait.
+- `boss status --json`/text and `boss run --json` expose the quota object
+  (provider, windows, thresholds, observed time, source, blocked/unknown,
+  `waiting_quota`, `resume_at`), including truthful stopped-while-waiting
+  output. `boss doctor` checks configured Claude/Codex quota source
+  availability, shape, freshness and blocked/unknown state read-only and
+  reports the legacy Claude `usage-guard.sh` hook as informational status.
+- `boss/SKILL.md`, `README.md` and this changelog document quota-aware waiting,
+  thresholds, unknown-data behavior, automatic resume, status/run fields and
+  the operator migration note for `usage-guard.sh`. `BOSS_VERSION` is `2.1.0`;
+  the runtime manifest includes `runtime/lib/boss_quota.py` and the installer
+  installs it.
+
 ## 2.0.0
 
 Breaking simplification to one small autonomous loop and one boss skill.

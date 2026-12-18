@@ -28,7 +28,7 @@ symlinks:
 - the runtime from `runtime/bin/` and `runtime/lib/` into `~/.local/bin`:
   `boss`, `boss-lib.sh`, `boss-apply.sh`, `boss-status.sh`, `boss-review.sh`,
   `boss-run.sh`, `boss-doctor.sh`, `boss-model.sh`, `boss-test.sh`,
-  `boss_model.py` and `boss_state.py`;
+  `boss_model.py`, `boss_state.py` and `boss_quota.py`;
 - the generated OpenCode/Claude command wrappers from `commands/`;
 - the OpenCode `boss-*` agent profiles;
 - the Herdr integrations for `opencode`, `claude` and `codex`.
@@ -67,7 +67,9 @@ The slim schema is:
   names;
 - `[runners.<name>]` — native runner definitions;
 - `[models."<id>"]` — minimal model/provider/vendor/billing metadata;
-- `[tests]` — `command` and optional `timeout_s` (and `suite_lock`).
+- `[tests]` — `command` and optional `timeout_s` (and `suite_lock`);
+- optional `[quota]` — subscription quota thresholds, poll interval and
+  optional `[quota.claude]` / `[quota.codex]` overrides.
 
 Old global-only tables (`[projects]`, `[profiles]`, `[agents]`, `[missions]`,
 top-level `default`, `[model_providers]`, and ACP fields such as `start =
@@ -80,7 +82,7 @@ A runner entry looks like this:
 plan = "codex"
 apply = "opencode-deepseek"
 review = "claude-review" # optional; omit to disable independent review
-boss = "opencode"
+boss = "opencode-deepseek"
 
 [runners.opencode-deepseek]
 kind = "opencode"
@@ -115,6 +117,18 @@ billing = "quota"
 [tests]
 command = "./tests/run.sh"
 timeout_s = 300
+
+[quota]
+enabled = true
+five_hour_stop_percent = 90
+week_stop_percent = 97
+poll_s = 60
+
+[quota.claude]
+week_stop_percent = 97
+
+[quota.codex]
+five_hour_stop_percent = 90
 ```
 
 Runner fields:
@@ -140,6 +154,47 @@ explicit sandbox, approval or bypass flag is already present. Codex OpenSpec
 spellings are `$openspec-explore`, `$openspec-propose` and the existing
 `$openspec-apply-change {change}`.
 
+### Subscription quota monitoring
+
+Claude Code (`kind = "claude"`) and Codex (`kind = "codex"`) runners observe
+subscription quota read-only before work starts and after every worker turn.
+Codex quota is read from bounded session rollout `rate_limits` records
+(`primary` five-hour and `secondary` weekly windows); Claude quota is read from
+the existing statusline state file (`~/.claude/state/rate-limits.json`, for
+example `five_hour` and `seven_day` windows). Provider files are never written
+or modified by the runtime, and OpenCode/DeepSeek runners are not
+quota-monitored.
+
+The optional project `[quota]` table accepts:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `true` | Enable quota gating (`false` lets work proceed) |
+| `five_hour_stop_percent` | `90` | Stop threshold for the 5-hour window |
+| `week_stop_percent` | `97` | Stop threshold for the weekly window |
+| `poll_s` | `60` | Wait-loop re-probe interval in seconds |
+| `[quota.claude]` | inherits defaults | Optional `five_hour_stop_percent` / `week_stop_percent` overrides |
+| `[quota.codex]` | inherits defaults | Optional `five_hour_stop_percent` / `week_stop_percent` overrides |
+
+Thresholds are integer percentages in `1..100`; `poll_s` is a positive
+integer. A provider is blocked when an observable window is at or above its
+threshold before its reset time, or when the provider reports a reached limit.
+The wait target is the latest reset of all blocking windows. Missing, malformed
+or stale quota data is reported as `unknown`: the start is allowed with a
+visible warning in `boss status`, the journal and `boss doctor` rather than
+deadlocking the project. A recorded reset time in the past makes that window
+fresh; a missing window is `unknown`, never zero.
+
+When blocked, `boss run` persists `waiting_quota` in `.boss/state.json`,
+creates no branch, tab or worker on a blocked start, keeps an active change's
+phase/branch/partial work intact, sleeps in `poll_s` chunks until the reset,
+and resumes the same active change/phase or next queued change automatically
+without a manual `boss resume`. `boss stop` during the wait ends it at the next
+check and leaves the waiting state inspectable; a restarted `boss run` resumes
+the persisted wait. `boss status`, `boss run --json`, the journal and
+`boss doctor` expose provider, window, used percent, threshold, observed time,
+source, `waiting_quota` and `resume_at`.
+
 ## Loop inputs and state
 
 Durable operator inputs inside the project:
@@ -151,9 +206,10 @@ Durable operator inputs inside the project:
 Runtime state, ignored through `.gitignore`:
 
 - `.boss/state.json` — active change, phase, branch, worker, model
-  verification, last test result, last review result and last result.
-  Crash-recoverable: a restart reads it and resumes the same active change at
-  its recorded phase instead of starting a duplicate.
+  verification, last test result, last review result, quota state/wait
+  (`waiting_quota`) and last result. Crash-recoverable: a restart reads it and
+  resumes the same active change at its recorded phase instead of starting a
+  duplicate, including a persisted quota wait.
 - `.boss/journal.md` — human-readable history of starts, tests, reviews,
   archives, stops and resumes.
 - `.boss/run.lock` — project-scoped run lock; a second boss process driving the
@@ -191,9 +247,16 @@ and leaves the branch, queue and state inspectable. `boss resume` (or a new
 `boss run`) clears the pause and resumes the same active change.
 
 `boss status --json` exposes `active_change`, `phase`, `branch`, `worker`,
-`last_test`, `last_review`, `next_change`, `queue`, `goal`, `journal_tail` and
-`paused`. `boss queue` and `boss journal` provide the queue and journal views.
-`boss status` also prints a readable text summary.
+`last_test`, `last_review`, `quota`, `waiting_quota`, `resume_at`,
+`next_change`, `queue`, `goal`, `journal_tail` and `paused`. The `quota` object
+reports provider snapshots, windows, thresholds, observed time, source,
+blocked/unknown state, blocking windows, `waiting_quota` and `resume_at`.
+`boss run --json` includes the same quota fields, including when stopped
+during a wait (`status: paused`, `outcome: stopped` with the waiting state
+preserved). `boss queue` and `boss journal` provide the queue and journal views.
+`boss status` also prints readable text lines such as
+`quota codex: ok (5h 41%, week 30%)` and
+`quota wait: claude week 100% (threshold 97%) until ...`.
 
 Removed commands from the old multi-transport surface (`mission`, `job`,
 `finish`, `park`, `retarget`, `retrigger`, `interrupt`, `answer`, `inbox`,
@@ -253,9 +316,11 @@ prompt.
 
 `boss doctor --project <path> --json` checks the project config, warns when
 `boss.toml` is tracked by Git, checks the configured test command and options,
-checks the harness binaries and Herdr integrations read-only, and reports the
-shared suite lock state. It never writes `~/.codex/config.toml` or rewrites
-`boss.toml`.
+checks the harness binaries and Herdr integrations read-only, checks configured
+Claude/Codex quota sources for availability, shape, freshness and
+unknown/stale/blocked status, reports the legacy Claude `usage-guard.sh` hook
+as informational status, and reports the shared suite lock state. It never
+writes provider files, `~/.codex/config.toml` or `boss.toml`.
 
 `boss test` runs the configured project test command in the project checkout
 under the shared suite lock and reports `result` (`pass`, `fail`, `timeout` or
@@ -276,6 +341,17 @@ proof from inference, correct earlier wrong statements with their
 consequences, name the configured review model and its findings when review
 runs, and never ask the operator to touch a resource while an operation is
 reading or writing it.
+
+## Migration notes
+
+### Claude `usage-guard.sh`
+
+The old global Claude hook `~/.claude/hooks/usage-guard.sh` is not read or
+rewritten by the boss runtime, and `boss doctor` reports it only as
+informational legacy status. Once the boss `[quota]` guard is active for a
+project, the operator retires or narrows the legacy hook so the two guards do
+not duplicate or conflict. Do not rewrite it from the runtime; the runtime
+never changes it automatically.
 
 ## Maintenance
 

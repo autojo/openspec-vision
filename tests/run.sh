@@ -42,7 +42,7 @@ check_not_contains() {
 }
 wait_for() {
   local i=0
-  while [ "$i" -lt 100 ]; do
+  while [ "$i" -lt 300 ]; do
     if eval "$1" >/dev/null 2>&1; then return 0; fi
     i=$((i + 1))
     sleep 0.05 2>/dev/null || sleep 1
@@ -211,6 +211,9 @@ case "${1:-} ${2:-}" in
   "agent prompt")
     [ -f "$cwd_file" ] && cd "$(cat "$cwd_file")"
     text="${4:-}"
+    if [ -n "${HERDR_PROMPT_TEXT_LOG:-}" ]; then
+      printf '%s\n---PROMPT---\n' "$text" >>"$HERDR_PROMPT_TEXT_LOG"
+    fi
     case "$text" in
       *"Explore the change"*)
         printf 'explore\n' >>"$log_file"
@@ -243,6 +246,10 @@ case "${1:-} ${2:-}" in
         fi
         if [ -n "${HERDR_APPLY_SLEEP_S:-}" ] && [ "${HERDR_APPLY_SLEEP_S:-0}" -gt 0 ] 2>/dev/null; then
           sleep "$HERDR_APPLY_SLEEP_S"
+        fi
+        if [ -n "${HERDR_CLAUDE_EXHAUST_FILE:-}" ] && { [ -z "${HERDR_CLAUDE_EXHAUST_MARKER:-}" ] || [ ! -f "$HERDR_CLAUDE_EXHAUST_MARKER" ]; }; then
+          python3 -c 'import json,sys,time; now=int(time.time()); reset=now+int(sys.argv[2]); json.dump({"at":time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "rate_limits":{"five_hour":{"used_percentage":95,"resets_at":reset},"seven_day":{"used_percentage":20,"resets_at":now+3600}}}, open(sys.argv[1],"w"))' "$HERDR_CLAUDE_EXHAUST_FILE" "${HERDR_CLAUDE_EXHAUST_RESET_S:-3}"
+          if [ -n "${HERDR_CLAUDE_EXHAUST_MARKER:-}" ]; then : >"$HERDR_CLAUDE_EXHAUST_MARKER"; fi
         fi
         ;;
       *"test gate for change"*)
@@ -1662,10 +1669,690 @@ else
 fi
 fi
 
-# 14. Version, manifest, generated wrappers and installer in a temporary HOME.
+# 15. Subscription quota monitoring: adapters, evaluator, config, gating,
+# waiting/stop/resume, status/run output and doctor.
+new_stub_state quota
+QSTUB="$STUB"
+QNOW=2000000000
+QOBS="$(python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))' "$QNOW")"
+QCFG='{"enabled":true,"five_hour_stop_percent":90,"week_stop_percent":97,"poll_s":60,"claude":{"five_hour_stop_percent":90,"week_stop_percent":97},"codex":{"five_hour_stop_percent":90,"week_stop_percent":97}}'
+QCFG_OVERRIDE='{"enabled":true,"five_hour_stop_percent":90,"week_stop_percent":97,"poll_s":60,"claude":{"five_hour_stop_percent":90,"week_stop_percent":95},"codex":{"five_hour_stop_percent":90,"week_stop_percent":97}}'
+QCFG_DISABLED='{"enabled":false,"five_hour_stop_percent":90,"week_stop_percent":97,"poll_s":60,"claude":{"five_hour_stop_percent":90,"week_stop_percent":97},"codex":{"five_hour_stop_percent":90,"week_stop_percent":97}}'
+quota_py() {
+  local codex_dir="$1" claude_file="$2"; shift 2
+  env BOSS_CODEX_SESSIONS_DIR="$codex_dir" BOSS_CLAUDE_RATE_LIMITS_FILE="$claude_file" \
+    python3 "$ROOT/runtime/lib/boss_quota.py" "$@"
+}
+quota_boss() {
+  local codex_dir="$1" claude_file="$2" now="$3"; shift 3
+  env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+    BOSS_CODEX_SESSIONS_DIR="$codex_dir" BOSS_CLAUDE_RATE_LIMITS_FILE="$claude_file" BOSS_QUOTA_NOW="$now" \
+    bash "$ROOT/runtime/bin/boss" "$@"
+}
+quota_boss_bg() {
+  local codex_dir="$1" claude_file="$2" now="$3"; shift 3
+  exec env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
+    BOSS_CODEX_SESSIONS_DIR="$codex_dir" BOSS_CLAUDE_RATE_LIMITS_FILE="$claude_file" BOSS_QUOTA_NOW="$now" \
+    bash "$ROOT/runtime/bin/boss" "$@"
+}
+write_claude_quota_file() {
+  local file="$1" u5="$2" uw="$3" r5="$4" rw="$5" at="${6:-}"
+  [ -n "$at" ] || at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  mkdir -p "$(dirname "$file")"
+  jq -nc --arg at "$at" --argjson u5 "$u5" --argjson uw "$uw" --argjson r5 "$r5" --argjson rw "$rw" \
+    '{at: $at, rate_limits: {five_hour: {used_percentage: $u5, resets_at: $r5}, seven_day: {used_percentage: $uw, resets_at: $rw}}}' >"$file"
+}
+write_codex_quota_file() {
+  local file="$1" u5="$2" uw="$3" r5="$4" rw="$5" at="${6:-}"
+  [ -n "$at" ] || at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  mkdir -p "$(dirname "$file")"
+  jq -nc --arg at "$at" --argjson u5 "$u5" --argjson uw "$uw" --argjson r5 "$r5" --argjson rw "$rw" \
+    '{timestamp: $at, type: "event_msg", payload: {info: {rate_limits: {primary: {used_percent: $u5, window_minutes: 300, resets_at: $r5}, secondary: {used_percent: $uw, window_minutes: 10080, resets_at: $rw}}}}}' >"$file"
+}
+quota_tree_state() {
+  local dir="$1" f
+  find "$dir" -type f 2>/dev/null | sort | while IFS= read -r f; do
+    [ -n "$f" ] && sha256sum "$f"
+  done
+}
+seed_quota_active_apply() {
+  local project="$1" change="$2" branch base started
+  branch="boss/$(printf '%s' "$change" | tr '[:upper:]' '[:lower:]' | sed -e 's/[^a-z0-9_-]/-/g')"
+  base="$(git -C "$project" branch --show-current)"
+  if git -C "$project" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$project" checkout -q "$branch"
+  else
+    git -C "$project" checkout -q -b "$branch" "$base"
+  fi
+  started="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+  mkdir -p "$project/.boss"
+  jq -n --arg change "$change" --arg branch "$branch" --arg base "$base" --arg started "$started" '
+    {version: 1, active_change: $change, phase: "apply", branch: $branch,
+     base_branch: $base, status: "running", paused: false, stop_requested: false,
+     started_at: $started, updated_at: $started, workers: {}, worker: null,
+     review_worker: null, plan_worker: null, apply_fix_rounds: 0, last_test: null,
+     last_review: null, model: null, next_change: null, derived_from_goal: false,
+     active: {change: $change, phase: "apply", branch: $branch, base_branch: $base,
+       started_at: $started, worker: null, last_test: null, last_review: null,
+       owned_paths: [], owned_fingerprints: {}},
+     last_result: {status: "started", change: $change, source: "queue", at: $started}}' \
+    >"$project/.boss/state.json"
+}
+
+# 15a. Read-only adapters: Codex rollouts and Claude statusline state.
+QAD="$QSTUB/adapters"
+mkdir -p "$QAD/codex/2026/12/18" "$QAD/claude"
+QAD_CLAUDE="$QAD/claude/rate-limits.json"
+cat >"$QAD/codex/2026/12/18/rollout-a.jsonl" <<EOF
+{"timestamp":"$QOBS","type":"event_msg","payload":{"info":{"rate_limits":{"primary":{"used_percent":41,"window_minutes":300,"resets_at":$((QNOW + 3600))},"secondary":{"used_percent":30,"window_minutes":10080,"resets_at":$((QNOW + 7200))}}}}}
+EOF
+write_claude_quota_file "$QAD_CLAUDE" 45 30 "$((QNOW + 3600))" "$((QNOW + 7200))" "$QOBS"
+out="$(quota_py "$QAD/codex" "$QAD_CLAUDE" evaluate --kind codex --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: codex eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: codex five hour used" "41" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+check_eq "quota adapter: codex five hour window" "300" "$(printf '%s' "$out" | jq -r '.windows.five_hour.window_minutes')"
+check_eq "quota adapter: codex five hour reset" "$((QNOW + 3600))" "$(printf '%s' "$out" | jq -r '.windows.five_hour.resets_at')"
+check_eq "quota adapter: codex week used" "30" "$(printf '%s' "$out" | jq -r '.windows.week.used_percent')"
+check_eq "quota adapter: codex week window" "10080" "$(printf '%s' "$out" | jq -r '.windows.week.window_minutes')"
+check_eq "quota adapter: codex remaining" "59" "$(printf '%s' "$out" | jq -r '.windows.five_hour.remaining_percent')"
+check_contains "quota adapter: codex source" "rollout-a.jsonl" "$(printf '%s' "$out" | jq -r '.source')"
+check_eq "quota adapter: codex observed" "$QOBS" "$(printf '%s' "$out" | jq -r '.observed_at')"
+out="$(quota_py "$QAD/codex" "$QAD_CLAUDE" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: claude eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: claude five hour used" "45" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+check_eq "quota adapter: claude week used" "30" "$(printf '%s' "$out" | jq -r '.windows.week.used_percent')"
+check_eq "quota adapter: claude reset" "$((QNOW + 7200))" "$(printf '%s' "$out" | jq -r '.windows.week.resets_at')"
+check_eq "quota adapter: claude observed" "$QOBS" "$(printf '%s' "$out" | jq -r '.observed_at')"
+check_eq "quota adapter: claude source" "$QAD_CLAUDE" "$(printf '%s' "$out" | jq -r '.source')"
+
+# Missing and malformed sources/windows are unknown, never zero.
+tmp_missing="$QSTUB/adapters-missing"
+out="$(quota_py "$tmp_missing/codex" "$tmp_missing/claude.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: missing source unknown" "unknown" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: missing five hour null" "null" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent // "null"')"
+check_eq "quota adapter: missing week null" "null" "$(printf '%s' "$out" | jq -r '.windows.week.used_percent // "null"')"
+check_contains "quota adapter: missing warning" "missing" "$(printf '%s' "$out" | jq -r '.warnings | join(" ")')"
+QONE="$QSTUB/claude-one-window.json"
+jq -nc --arg at "$QOBS" --argjson r "$((QNOW + 3600))" '{at: $at, rate_limits: {five_hour: {used_percentage: 10, resets_at: $r}}}' >"$QONE"
+out="$(quota_py "$QSTUB/no-codex" "$QONE" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: present window used" "10" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+check_eq "quota adapter: missing window unknown" "unknown" "$(printf '%s' "$out" | jq -r '.windows.week.status')"
+check_eq "quota adapter: missing window null used" "null" "$(printf '%s' "$out" | jq -r '.windows.week.used_percent // "null"')"
+check_eq "quota adapter: missing window null remaining" "null" "$(printf '%s' "$out" | jq -r '.windows.week.remaining_percent // "null"')"
+QBAD="$QSTUB/claude-malformed.json"
+printf '{not-json\n' >"$QBAD"
+out="$(quota_py "$QSTUB/no-codex" "$QBAD" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: malformed unknown" "unknown" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_contains "quota adapter: malformed warning" "malformed" "$(printf '%s' "$out" | jq -r '.warnings | join(" ")')"
+QBIGC="$QSTUB/claude-oversized.json"
+python3 - "$QBIGC" <<'PY'
+import sys
+open(sys.argv[1], "w").write('{"pad":"' + ("x" * (1024 * 1024 + 100)) + '"}')
+PY
+out="$(quota_py "$QSTUB/no-codex" "$QBIGC" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: oversized claude unknown" "unknown" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_contains "quota adapter: oversized claude bound" "exceeds" "$(printf '%s' "$out" | jq -r '.warnings | join(" ")')"
+QBIGX="$QSTUB/codex-oversized/2026/rollout-big.jsonl"
+mkdir -p "$(dirname "$QBIGX")"
+python3 - "$QBIGX" "$QOBS" "$((QNOW + 3600))" <<'PY'
+import sys
+path, obs, reset = sys.argv[1], sys.argv[2], int(sys.argv[3])
+with open(path, "w") as fh:
+    fh.write('{"timestamp":"%s","payload":{"info":{"rate_limits":{"primary":{"used_percent":41,"resets_at":%d}}}}}\n' % (obs, reset))
+    filler = '{"type":"filler","pad":"' + ("y" * 900) + '"}\n'
+    while fh.tell() < 2 * 1024 * 1024:
+        fh.write(filler)
+PY
+out="$(quota_py "$QSTUB/codex-oversized" "$QSTUB/no-claude" evaluate --kind codex --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: oversized codex unknown" "unknown" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: oversized codex bounded null" "null" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent // "null"')"
+
+# Past reset time makes a window fresh (used reset to zero, no stale block).
+QEXP="$QSTUB/claude-expired.json"
+write_claude_quota_file "$QEXP" 99 99 "$((QNOW - 100))" "$((QNOW - 50))" "$QOBS"
+out="$(quota_py "$QSTUB/no-codex" "$QEXP" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: expired reset eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: expired reset fresh five hour" "0" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+check_eq "quota adapter: expired reset fresh week" "0" "$(printf '%s' "$out" | jq -r '.windows.week.used_percent')"
+check_eq "quota adapter: expired reset flag" "true" "$(printf '%s' "$out" | jq -r '.windows.five_hour.reset_passed')"
+QXEXP="$QSTUB/codex-expired-reached/2026/rollout.jsonl"
+mkdir -p "$(dirname "$QXEXP")"
+cat >"$QXEXP" <<EOF
+{"timestamp":"$QOBS","payload":{"info":{"rate_limit_reached_type":"primary","rate_limits":{"primary":{"used_percent":100,"resets_at":$((QNOW - 10))},"secondary":{"used_percent":10,"resets_at":$((QNOW + 1000))}}}}}
+EOF
+out="$(quota_py "$QSTUB/codex-expired-reached" "$QSTUB/no-claude" evaluate --kind codex --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: reached past reset eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: reached past reset fresh" "0" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+
+# Explicit limit-reached flags block even without percentages.
+QLIM="$QSTUB/claude-limit-reached.json"
+jq -nc --arg at "$QOBS" '{at: $at, rate_limits: {rate_limit_reached_type: "five_hour"}}' >"$QLIM"
+out="$(quota_py "$QSTUB/no-codex" "$QLIM" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: claude reached blocked" "blocked" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: claude reached flag" "true" "$(printf '%s' "$out" | jq -r '.blocking_windows[0].reached')"
+check_eq "quota adapter: claude reached no percent" "null" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent // "null"')"
+QX_LIM="$QSTUB/codex-limit-reached/2026/rollout.jsonl"
+mkdir -p "$(dirname "$QX_LIM")"
+jq -nc --arg at "$QOBS" '{timestamp: $at, payload: {info: {rate_limit_reached_type: "primary", rate_limits: {}}}}' >"$QX_LIM"
+out="$(quota_py "$QSTUB/codex-limit-reached" "$QSTUB/no-claude" evaluate --kind codex --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: codex reached blocked" "blocked" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: codex reached flag" "true" "$(printf '%s' "$out" | jq -r '.blocking_windows[0].reached')"
+
+# Read-only: adapter checks never change provider files.
+QAD_BEFORE="$(quota_tree_state "$QAD")"
+quota_py "$QAD/codex" "$QAD_CLAUDE" evaluate --kind codex --now "$QNOW" --config-json "$QCFG" >/dev/null
+quota_py "$QAD/codex" "$QAD_CLAUDE" evaluate --kind claude --now "$QNOW" --config-json "$QCFG" >/dev/null
+QAD_AFTER="$(quota_tree_state "$QAD")"
+check_eq "quota adapter: provider files untouched" "$QAD_BEFORE" "$QAD_AFTER"
+
+# 15b. Shared eligibility evaluator fixtures.
+QEV="$QSTUB/evaluator"
+mkdir -p "$QEV"
+write_claude_quota_file "$QEV/below.json" 89 96 "$((QNOW + 100))" "$((QNOW + 1000))" "$QOBS"
+out="$(quota_py "$QSTUB/no-codex" "$QEV/below.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota eval: below threshold eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: below threshold no blocking" "0" "$(printf '%s' "$out" | jq -r '.blocking_windows | length')"
+check_eq "quota eval: thresholds defaults" "90/97/60" "$(printf '%s' "$out" | jq -r '"\(.thresholds.five_hour_stop_percent)/\(.thresholds.week_stop_percent)/\(.thresholds.poll_s)"')"
+check_eq "quota eval: source and observed" "$QEV/below.json|$QOBS" "$(printf '%s' "$out" | jq -r '"\(.source)|\(.observed_at)"')"
+check_eq "quota eval: below threshold resume null" "null" "$(printf '%s' "$out" | jq -r '.resume_at // "null"')"
+write_claude_quota_file "$QEV/at.json" 90 10 "$((QNOW + 100))" "$((QNOW + 1000))" "$QOBS"
+out="$(quota_py "$QSTUB/no-codex" "$QEV/at.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota eval: threshold reached blocked" "blocked" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: threshold blocking window" "claude/five_hour/90/90" "$(printf '%s' "$out" | jq -r '.blocking_windows[0] | "\(.provider)/\(.window)/\(.used_percent)/\(.threshold_percent)"')"
+check_eq "quota eval: threshold resume_at" "$((QNOW + 100))" "$(printf '%s' "$out" | jq -r '.resume_at')"
+write_codex_quota_file "$QEV/multi/2026/rollout.jsonl" 95 99 "$((QNOW + 100))" "$((QNOW + 500))" "$QOBS"
+out="$(quota_py "$QEV/multi" "$QSTUB/no-claude" evaluate --kind codex --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota eval: multiple windows blocked" "blocked" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: multiple blocking count" "2" "$(printf '%s' "$out" | jq -r '.blocking_windows | length')"
+check_eq "quota eval: max reset chosen" "$((QNOW + 500))" "$(printf '%s' "$out" | jq -r '.resume_at')"
+write_claude_quota_file "$QEV/override.json" 10 96 "$((QNOW + 100))" "$((QNOW + 1000))" "$QOBS"
+out="$(quota_py "$QSTUB/no-codex" "$QEV/override.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota eval: default allows week 96" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+out="$(quota_py "$QSTUB/no-codex" "$QEV/override.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG_OVERRIDE")"
+check_eq "quota eval: override blocks week 96" "blocked" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: override threshold value" "95" "$(printf '%s' "$out" | jq -r '.blocking_windows[0].threshold_percent')"
+out="$(quota_py "$QSTUB/no-codex" "$QEV/override.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG_DISABLED")"
+check_eq "quota eval: disabled allows work" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: disabled threshold flag" "false" "$(printf '%s' "$out" | jq -r '.thresholds.enabled')"
+write_claude_quota_file "$QEV/expired.json" 99 99 "$((QNOW - 100))" "$((QNOW - 50))" "$QOBS"
+out="$(quota_py "$QSTUB/no-codex" "$QEV/expired.json" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota eval: expired reset eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: expired reset fresh" "0" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+out="$(quota_py "$QSTUB/no-codex" "$QSTUB/no-claude" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota eval: unknown data" "unknown" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota eval: unknown flag" "true" "$(printf '%s' "$out" | jq -r '.unknown')"
+check_contains "quota eval: unknown warning" "unknown" "$(printf '%s' "$out" | jq -r '.warnings | join(" ")')"
+
+# 15c. Project [quota] config validation, defaults and template keys.
+QCFGPROJ="$TMP/proj-quota-config"
+mkdir -p "$QCFGPROJ/openspec"
+write_quota_cfg() {
+  local extra="${1:-}" tests_extra="${2:-}"
+  cat >"$QCFGPROJ/boss.toml" <<EOF
+[roles]
+apply = "codex"
+[runners.codex]
+kind = "codex"
+model = "m"
+[tests]
+command = "echo 1 passed, 0 failed"
+timeout_s = 5
+$tests_extra
+$extra
+EOF
+}
+write_quota_cfg "" ""
+out="$(run_boss config-json --project "$QCFGPROJ")"
+check_eq "quota config: default enabled" "true" "$(printf '%s' "$out" | jq -r '.quota.enabled')"
+check_eq "quota config: default five hour" "90" "$(printf '%s' "$out" | jq -r '.quota.five_hour_stop_percent')"
+check_eq "quota config: default week" "97" "$(printf '%s' "$out" | jq -r '.quota.week_stop_percent')"
+check_eq "quota config: default poll" "60" "$(printf '%s' "$out" | jq -r '.quota.poll_s')"
+check_eq "quota config: defaults inherited claude" "90/97" "$(printf '%s' "$out" | jq -r '"\(.quota.claude.five_hour_stop_percent)/\(.quota.claude.week_stop_percent)"')"
+check_eq "quota config: defaults inherited codex" "90/97" "$(printf '%s' "$out" | jq -r '"\(.quota.codex.five_hour_stop_percent)/\(.quota.codex.week_stop_percent)"')"
+write_quota_cfg $'[quota]\nenabled = true\nfive_hour_stop_percent = 80\nweek_stop_percent = 95\npoll_s = 5\n[quota.claude]\nweek_stop_percent = 90\n[quota.codex]\nfive_hour_stop_percent = 85' ""
+out="$(run_boss config-json --project "$QCFGPROJ")"
+check_eq "quota config: overrides accepted" "true/80/95/5" "$(printf '%s' "$out" | jq -r '"\(.quota.enabled)/\(.quota.five_hour_stop_percent)/\(.quota.week_stop_percent)/\(.quota.poll_s)"')"
+check_eq "quota config: claude override" "80/90" "$(printf '%s' "$out" | jq -r '"\(.quota.claude.five_hour_stop_percent)/\(.quota.claude.week_stop_percent)"')"
+check_eq "quota config: codex override" "85/95" "$(printf '%s' "$out" | jq -r '"\(.quota.codex.five_hour_stop_percent)/\(.quota.codex.week_stop_percent)"')"
+write_quota_cfg $'[quota]\nenabled = false' ""
+out="$(run_boss config-json --project "$QCFGPROJ")"
+check_eq "quota config: disabled accepted" "false" "$(printf '%s' "$out" | jq -r '.quota.enabled')"
+qbad=0
+for snippet in \
+  $'[quota]\nfive_hour_stop_percent = 0' \
+  $'[quota]\nfive_hour_stop_percent = 101' \
+  $'[quota]\nfive_hour_stop_percent = 90.5' \
+  $'[quota]\npoll_s = 0' \
+  $'[quota]\npoll_s = 1.5' \
+  $'[quota]\nenabled = "yes"' \
+  $'[quota]\nunknown_key = 1' \
+  $'[quota]\nclaude = "x"' \
+  $'[quota.claude]\nweek_stop_percent = 0' \
+  $'[quota.claude]\npoll_s = 5'; do
+  qbad=$((qbad + 1))
+  write_quota_cfg "$snippet" ""
+  err="$(run_boss_fail config-json --project "$QCFGPROJ")"; rc=$?
+  check_eq "quota config: invalid $qbad rejected" "1" "$rc"
+  check_contains "quota config: invalid $qbad token" "invalid_quota_config" "$err"
+done
+cat >"$QCFGPROJ/boss.toml" <<'EOF'
+quota = "nope"
+[roles]
+apply = "codex"
+[runners.codex]
+kind = "codex"
+model = "m"
+EOF
+err="$(run_boss_fail config-json --project "$QCFGPROJ")"; rc=$?
+check_eq "quota config: non-table quota rejected" "1" "$rc"
+check_contains "quota config: non-table token" "invalid_quota_config" "$err"
+write_quota_cfg "" $'quota = true'
+err="$(run_boss_fail config-json --project "$QCFGPROJ")"; rc=$?
+check_eq "quota config: tests quota rejected" "1" "$rc"
+check_contains "quota config: tests quota token" "invalid_quota_config" "$err"
+QINIT="$TMP/proj-quota-init"
+mkdir -p "$QINIT/openspec"
+run_boss init --project "$QINIT" >/dev/null 2>&1
+qinit_cfg="$(cat "$QINIT/boss.toml")"
+for qkey in '# [quota]' '# enabled = true' '# five_hour_stop_percent = 90' '# week_stop_percent = 97' '# poll_s = 60' '# [quota.claude]' '# [quota.codex]'; do
+  check_contains "quota template: $qkey" "$qkey" "$qinit_cfg"
+done
+
+# 15d. Blocked queued start waits inside boss run, creates nothing while
+# waiting, then starts that same queue item after reset.
+new_stub_state quota-queued
+P_QQ="$TMP/proj-quota-queued"
+make_project "$P_QQ" $'[quota]\npoll_s = 1' $'[roles]\nplan = "claude"\napply = "claude"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QQ/boss.toml"
+printf -- '- [ ] quota-queued — pending\n' >"$P_QQ/openspec/queue.md"
+QQ_CODEX="$QSTUB/no-codex-queued"
+QQ_CLAUDE="$QSTUB/queued-claude.json"
+QNOW_Q="$(date +%s)"
+QRESET_Q=$((QNOW_Q + 3600))
+write_claude_quota_file "$QQ_CLAUDE" 95 20 "$QRESET_Q" "$((QNOW_Q + 7200))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+quota_boss_bg "$QQ_CODEX" "$QQ_CLAUDE" "" run --project "$P_QQ" --once --json >"$STUB/queued.out" 2>"$STUB/queued.err" &
+qpid=$!
+wait_for '[ -f "$P_QQ/.boss/state.json" ] && [ "$(jq -r ".status // empty" "$P_QQ/.boss/state.json")" = waiting_quota ]'
+qq_state="$(cat "$P_QQ/.boss/state.json" 2>/dev/null || printf '{}')"
+check_eq "quota queued: waiting status" "waiting_quota" "$(printf '%s' "$qq_state" | jq -r '.status // empty')"
+check_eq "quota queued: active null while waiting" "null" "$(printf '%s' "$qq_state" | jq -r '.active_change // "null"')"
+check_eq "quota queued: no phase while waiting" "null" "$(printf '%s' "$qq_state" | jq -r '.phase // "null"')"
+check_eq "quota queued: pause reason" "quota_exhausted" "$(printf '%s' "$qq_state" | jq -r '.pause_reason // empty')"
+check_eq "quota queued: wait context" "pre_start" "$(printf '%s' "$qq_state" | jq -r '.quota_wait.context // empty')"
+check_eq "quota queued: wait change" "quota-queued" "$(printf '%s' "$qq_state" | jq -r '.quota_wait.change // empty')"
+check_eq "quota queued: wait phase" "explore" "$(printf '%s' "$qq_state" | jq -r '.quota_wait.phase // empty')"
+check_eq "quota queued: wait provider" "claude" "$(printf '%s' "$qq_state" | jq -r '.quota_wait.provider // empty')"
+check_eq "quota queued: wait window" "five_hour/95/90" "$(printf '%s' "$qq_state" | jq -r '.quota_wait.blocking_windows[0] | "\(.window)/\(.used_percent)/\(.threshold_percent)"')"
+check_eq "quota queued: wait resume_at" "$QRESET_Q" "$(printf '%s' "$qq_state" | jq -r '.quota_wait.resume_at')"
+check_eq "quota queued: queue stays pending" "pending" "$(run_boss queue --project "$P_QQ" --json | jq -r '.queue[] | select(.change=="quota-queued") | .status')"
+check_eq "quota queued: no branch while waiting" "0" "$(git -C "$P_QQ" branch --format='%(refname:short)' | grep -c '^boss/' || true)"
+check_eq "quota queued: no tab while waiting" "0" "$(grep -c '^tab create ' "$HERDR_STUB_LOG" || true)"
+check_eq "quota queued: no worker while waiting" "0" "$([ -s "$HERDR_AGENT_START_LOG" ] && echo 1 || echo 0)"
+check_contains "quota queued: pause journal" "quota pause waiting_quota (pre_start)" "$(cat "$P_QQ/.boss/journal.md")"
+check_contains "quota queued: pause window detail" "provider=claude window=five_hour used=95% threshold=90%" "$(cat "$P_QQ/.boss/journal.md")"
+# Simulate the reset arriving: the stale window's reset time is now past.
+write_claude_quota_file "$QQ_CLAUDE" 10 20 "$((QNOW_Q - 1))" "$((QNOW_Q + 3600))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+wait "$qpid" 2>/dev/null; qrc=$?
+check_eq "quota queued: run exits zero" "0" "$qrc"
+qout="$(cat "$STUB/queued.out")"
+check_eq "quota queued: archived after reset" "finished" "$(printf '%s' "$qout" | jq -r '.outcome')"
+check_eq "quota queued: one archived" "1" "$(printf '%s' "$qout" | jq -r '.archived | length')"
+check_eq "quota queued: same change archived" "quota-queued" "$(printf '%s' "$qout" | jq -r '.archived[0].change')"
+check_eq "quota queued: run quota provider" "claude" "$(printf '%s' "$qout" | jq -r '.quota.provider')"
+check_eq "quota queued: run quota windows" "0" "$(printf '%s' "$qout" | jq -r '.quota.windows.five_hour.used_percent')"
+check_eq "quota queued: run quota thresholds" "90/97/1" "$(printf '%s' "$qout" | jq -r '"\(.quota.thresholds.five_hour_stop_percent)/\(.quota.thresholds.week_stop_percent)/\(.quota.thresholds.poll_s)"')"
+check_eq "quota queued: run quota observed" "present" "$([ -n "$(printf '%s' "$qout" | jq -r '.quota.observed_at // empty')" ] && echo present || echo absent)"
+check_eq "quota queued: run quota source" "$QQ_CLAUDE" "$(printf '%s' "$qout" | jq -r '.quota.source')"
+check_eq "quota queued: run not blocked" "false" "$(printf '%s' "$qout" | jq -r '.quota.blocked')"
+check_eq "quota queued: run not unknown" "false" "$(printf '%s' "$qout" | jq -r '.quota.unknown')"
+check_eq "quota queued: run not waiting" "false" "$(printf '%s' "$qout" | jq -r '.waiting_quota')"
+check_eq "quota queued: run resume_at null" "null" "$(printf '%s' "$qout" | jq -r '.resume_at // "null"')"
+check_eq "quota queued: branch cleaned" "master" "$(git -C "$P_QQ" branch --show-current)"
+check_eq "quota queued: single queue entry" "1" "$(grep -c 'quota-queued' "$P_QQ/openspec/queue.md" || true)"
+check_contains "quota queued: queue done" "- [x] quota-queued — done" "$(cat "$P_QQ/openspec/queue.md")"
+check_contains "quota queued: resume journal" "quota resume: provider claude reset $QRESET_Q resumed change quota-queued phase explore (context pre_start;" "$(cat "$P_QQ/.boss/journal.md")"
+
+# 15e. A worker turn that exhausts quota keeps the phase, runs no tests or
+# commit, waits for the short reset and re-prompts with the resume note.
+new_stub_state quota-active
+P_QA="$TMP/proj-quota-active"
+make_project "$P_QA" $'[quota]\npoll_s = 1' $'[roles]\nplan = "opencode"\napply = "claude"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QA/boss.toml"
+printf -- '- [ ] quota-active — pending\n' >"$P_QA/openspec/queue.md"
+seed_quota_active_apply "$P_QA" "quota-active"
+QA_CODEX="$QSTUB/no-codex-active"
+QA_CLAUDE="$QSTUB/active-claude.json"
+QNOW_A="$(date +%s)"
+write_claude_quota_file "$QA_CLAUDE" 10 10 "$((QNOW_A + 3600))" "$((QNOW_A + 7200))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+QA_PROMPTS="$STUB/active-prompts.log"
+QA_MARKER="$STUB/active-exhausted-once"
+: >"$QA_PROMPTS"
+export HERDR_PROMPT_TEXT_LOG="$QA_PROMPTS" HERDR_CLAUDE_EXHAUST_FILE="$QA_CLAUDE" \
+  HERDR_CLAUDE_EXHAUST_MARKER="$QA_MARKER" HERDR_CLAUDE_EXHAUST_RESET_S=3600
+quota_boss_bg "$QA_CODEX" "$QA_CLAUDE" "" run --project "$P_QA" --once --json >"$STUB/active.out" 2>"$STUB/active.err" &
+apid=$!
+unset HERDR_PROMPT_TEXT_LOG HERDR_CLAUDE_EXHAUST_FILE HERDR_CLAUDE_EXHAUST_MARKER HERDR_CLAUDE_EXHAUST_RESET_S
+wait_for '[ -f "$P_QA/.boss/state.json" ] && [ "$(jq -r ".status // empty" "$P_QA/.boss/state.json")" = waiting_quota ] && [ "$(jq -r ".phase // empty" "$P_QA/.boss/state.json")" = apply ]'
+qa_state="$(cat "$P_QA/.boss/state.json" 2>/dev/null || printf '{}')"
+check_eq "quota active: waiting status" "waiting_quota" "$(printf '%s' "$qa_state" | jq -r '.status // empty')"
+check_eq "quota active: phase stays apply" "apply" "$(printf '%s' "$qa_state" | jq -r '.phase // empty')"
+check_eq "quota active: active change kept" "quota-active" "$(printf '%s' "$qa_state" | jq -r '.active_change // empty')"
+check_eq "quota active: branch kept" "boss/quota-active" "$(git -C "$P_QA" branch --show-current)"
+check_eq "quota active: wait context" "post_turn" "$(printf '%s' "$qa_state" | jq -r '.quota_wait.context // empty')"
+check_eq "quota active: wait phase" "apply" "$(printf '%s' "$qa_state" | jq -r '.quota_wait.phase // empty')"
+check_eq "quota active: wait change" "quota-active" "$(printf '%s' "$qa_state" | jq -r '.quota_wait.change // empty')"
+check_eq "quota active: wait window" "five_hour/95/90" "$(printf '%s' "$qa_state" | jq -r '.quota_wait.blocking_windows[0] | "\(.window)/\(.used_percent)/\(.threshold_percent)"')"
+check_eq "quota active: no test before resume" "null" "$(printf '%s' "$qa_state" | jq -r '.last_test // "null"')"
+check_contains "quota active: pause journal" "quota pause waiting_quota (post_turn)" "$(cat "$P_QA/.boss/journal.md")"
+check_not_contains "quota active: no test gate journal" "test gate for quota-active" "$(cat "$P_QA/.boss/journal.md")"
+qa_status="$(quota_boss "$QA_CODEX" "$QA_CLAUDE" "" status --project "$P_QA" --json)"
+check_eq "quota status: waiting status" "waiting_quota" "$(printf '%s' "$qa_status" | jq -r '.status')"
+check_eq "quota status: provider" "claude" "$(printf '%s' "$qa_status" | jq -r '.quota.provider')"
+check_eq "quota status: window used" "95" "$(printf '%s' "$qa_status" | jq -r '.quota.windows.five_hour.used_percent')"
+check_eq "quota status: thresholds" "90/97/1" "$(printf '%s' "$qa_status" | jq -r '"\(.quota.thresholds.five_hour_stop_percent)/\(.quota.thresholds.week_stop_percent)/\(.quota.thresholds.poll_s)"')"
+check_eq "quota status: observed" "present" "$([ -n "$(printf '%s' "$qa_status" | jq -r '.quota.observed_at // empty')" ] && echo present || echo absent)"
+check_eq "quota status: source" "$QA_CLAUDE" "$(printf '%s' "$qa_status" | jq -r '.quota.source')"
+check_eq "quota status: blocked" "true" "$(printf '%s' "$qa_status" | jq -r '.quota.blocked')"
+check_eq "quota status: unknown" "false" "$(printf '%s' "$qa_status" | jq -r '.quota.unknown')"
+check_eq "quota status: waiting_quota" "true" "$(printf '%s' "$qa_status" | jq -r '.quota.waiting_quota')"
+check_eq "quota status: resume_at present" "true" "$(printf '%s' "$qa_status" | jq -r '(.quota.resume_at // null) != null')"
+check_eq "quota status: blocking window" "five_hour" "$(printf '%s' "$qa_status" | jq -r '.quota.blocking_windows[0].window')"
+check_eq "quota status: top-level waiting" "true" "$(printf '%s' "$qa_status" | jq -r '.waiting_quota')"
+check_eq "quota status: top-level resume" "true" "$(printf '%s' "$qa_status" | jq -r '(.resume_at // null) != null')"
+# Simulate the reset arriving and let the active phase resume automatically.
+write_claude_quota_file "$QA_CLAUDE" 10 20 "$((QNOW_A - 1))" "$((QNOW_A + 7200))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+wait "$apid" 2>/dev/null; arc=$?
+check_eq "quota active: run exits zero" "0" "$arc"
+aout="$(cat "$STUB/active.out")"
+check_eq "quota active: resumed and finished" "finished" "$(printf '%s' "$aout" | jq -r '.outcome')"
+check_eq "quota active: one archived" "1" "$(printf '%s' "$aout" | jq -r '.archived | length')"
+check_eq "quota active: same change archived" "quota-active" "$(printf '%s' "$aout" | jq -r '.archived[0].change')"
+check_eq "quota active: branch cleaned" "master" "$(git -C "$P_QA" branch --show-current)"
+check_eq "quota active: no duplicate queue entry" "1" "$(grep -c 'quota-active' "$P_QA/openspec/queue.md" || true)"
+check_contains "quota active: resume journal" "resumed change quota-active phase apply" "$(cat "$P_QA/.boss/journal.md")"
+check_contains "quota active: resume note sent" "previous worker turn ended because provider quota was exhausted" "$(cat "$QA_PROMPTS")"
+check_contains "quota active: resume note says continue" "Continue the existing change and phase" "$(cat "$QA_PROMPTS")"
+check_eq "quota active: apply re-prompted after reset" "2" "$(grep -c '^apply$' "$HERDR_STUB_LOG" || true)"
+
+# 15f. Post-turn quota exhaustion with operator stop during wait: state stays
+# inspectable, no test/fix/commit runs, and stopped output remains truthful.
+new_stub_state quota-stop
+P_QS="$TMP/proj-quota-stop"
+make_project "$P_QS" $'[quota]\npoll_s = 1' $'[roles]\nplan = "opencode"\napply = "claude"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QS/boss.toml"
+printf -- '- [ ] quota-stop — pending\n' >"$P_QS/openspec/queue.md"
+seed_quota_active_apply "$P_QS" "quota-stop"
+QS_CODEX="$QSTUB/no-codex-stop"
+QS_CLAUDE="$QSTUB/stop-claude.json"
+QNOW_S="$(date +%s)"
+write_claude_quota_file "$QS_CLAUDE" 10 10 "$((QNOW_S + 3600))" "$((QNOW_S + 7200))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+QS_MARKER="$STUB/stop-exhausted-once"
+export HERDR_CLAUDE_EXHAUST_FILE="$QS_CLAUDE" HERDR_CLAUDE_EXHAUST_MARKER="$QS_MARKER" HERDR_CLAUDE_EXHAUST_RESET_S=3600
+quota_boss_bg "$QS_CODEX" "$QS_CLAUDE" "" run --project "$P_QS" --once --json >"$STUB/stop.out" 2>"$STUB/stop.err" &
+spid=$!
+unset HERDR_CLAUDE_EXHAUST_FILE HERDR_CLAUDE_EXHAUST_MARKER HERDR_CLAUDE_EXHAUST_RESET_S
+wait_for '[ -f "$P_QS/.boss/state.json" ] && [ "$(jq -r ".status // empty" "$P_QS/.boss/state.json")" = waiting_quota ]'
+qs_state="$(cat "$P_QS/.boss/state.json" 2>/dev/null || printf '{}')"
+check_eq "quota stop: waiting before stop" "waiting_quota" "$(printf '%s' "$qs_state" | jq -r '.status // empty')"
+qs_resume="$(printf '%s' "$qs_state" | jq -r '.quota_wait.resume_at // empty')"
+check_eq "quota stop: resume_at present" "present" "$([ -n "$qs_resume" ] && echo present || echo absent)"
+qstop_out="$(quota_boss "$QS_CODEX" "$QS_CLAUDE" "" stop --project "$P_QS" --json)"
+check_contains "quota stop: request accepted" "stop_requested" "$qstop_out"
+wait "$spid" 2>/dev/null; src=$?
+check_eq "quota stop: run exits zero" "0" "$src"
+sout="$(cat "$STUB/stop.out")"
+check_eq "quota stop: outcome stopped" "stopped" "$(printf '%s' "$sout" | jq -r '.outcome')"
+check_eq "quota stop: status paused" "paused" "$(printf '%s' "$sout" | jq -r '.status')"
+check_eq "quota stop: paused flag" "true" "$(printf '%s' "$sout" | jq -r '.paused')"
+check_eq "quota stop: active kept" "quota-stop" "$(printf '%s' "$sout" | jq -r '.active_change')"
+check_eq "quota stop: phase kept" "apply" "$(printf '%s' "$sout" | jq -r '.phase')"
+check_eq "quota stop: branch kept" "boss/quota-stop" "$(printf '%s' "$sout" | jq -r '.branch')"
+check_eq "quota stop: not archived" "0" "$(printf '%s' "$sout" | jq -r '.archived | length')"
+check_eq "quota stop: last result stopped" "stopped" "$(printf '%s' "$sout" | jq -r '.last_result.status')"
+check_eq "quota stop: last reason" "operator_stop" "$(printf '%s' "$sout" | jq -r '.last_result.reason')"
+check_eq "quota stop: last waiting flag" "true" "$(printf '%s' "$sout" | jq -r '.last_result.waiting_quota')"
+check_eq "quota stop: run quota waiting true" "true" "$(printf '%s' "$sout" | jq -r '.quota.waiting_quota')"
+check_eq "quota stop: run quota resume_at" "$qs_resume" "$(printf '%s' "$sout" | jq -r '.quota.resume_at')"
+check_eq "quota stop: run top waiting true" "true" "$(printf '%s' "$sout" | jq -r '.waiting_quota')"
+check_eq "quota stop: run top resume_at" "$qs_resume" "$(printf '%s' "$sout" | jq -r '.resume_at')"
+check_eq "quota stop: run wait context" "post_turn" "$(printf '%s' "$sout" | jq -r '.quota.quota_wait.context')"
+check_eq "quota stop: no test in state" "null" "$(jq -r '.last_test // "null"' "$P_QS/.boss/state.json")"
+check_eq "quota stop: no archive" "0" "$(ls -d "$P_QS"/openspec/changes/archive/*-quota-stop 2>/dev/null | wc -l | tr -d ' ')"
+check_contains "quota stop: stop journal" "stop honoured while waiting for quota" "$(cat "$P_QS/.boss/journal.md")"
+qs_after="$(quota_boss "$QS_CODEX" "$QS_CLAUDE" "" status --project "$P_QS" --json)"
+check_eq "quota stop: status paused" "paused" "$(printf '%s' "$qs_after" | jq -r '.status')"
+check_eq "quota stop: status paused flag" "true" "$(printf '%s' "$qs_after" | jq -r '.paused')"
+check_eq "quota stop: status active kept" "quota-stop" "$(printf '%s' "$qs_after" | jq -r '.active_change')"
+check_eq "quota stop: status phase kept" "apply" "$(printf '%s' "$qs_after" | jq -r '.phase')"
+check_eq "quota stop: status waiting true" "true" "$(printf '%s' "$qs_after" | jq -r '.quota.waiting_quota')"
+check_eq "quota stop: status wait preserved" "true" "$(printf '%s' "$qs_after" | jq -r '(.quota.quota_wait // null) != null')"
+check_eq "quota stop: status resume_at" "$qs_resume" "$(printf '%s' "$qs_after" | jq -r '.quota.resume_at')"
+check_eq "quota stop: lock released" "false" "$(printf '%s' "$qs_after" | jq -r '.lock.held')"
+qs_text="$(quota_boss "$QS_CODEX" "$QS_CLAUDE" "" status --project "$P_QS")"
+check_contains "quota stop: text paused" "status: paused (paused)" "$qs_text"
+check_contains "quota stop: text wait line" "quota wait: claude five_hour 95%" "$qs_text"
+
+# 15g. Manual dispatch start is gated without creating a branch, tab or worker.
+new_stub_state quota-manual
+P_QM="$TMP/proj-quota-manual"
+make_project "$P_QM" "" $'[roles]\napply = "claude"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QM/boss.toml"
+seed_change "$P_QM" "q-manual"
+git -C "$P_QM" add openspec/changes/q-manual
+git -C "$P_QM" commit -qm "seed q-manual"
+printf -- '- [ ] q-manual — pending\n' >"$P_QM/openspec/queue.md"
+QM_CLAUDE="$QSTUB/manual-claude.json"
+QNOW_M="$(date +%s)"
+write_claude_quota_file "$QM_CLAUDE" 96 10 "$((QNOW_M + 3600))" "$((QNOW_M + 7200))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+qman_out="$(quota_boss "$QSTUB/no-codex-manual" "$QM_CLAUDE" "" dispatch q-manual --project "$P_QM" --runner claude)"
+check_eq "quota manual: dispatch status" "waiting_quota" "$(printf '%s' "$qman_out" | jq -r '.status')"
+check_eq "quota manual: dispatch waiting" "true" "$(printf '%s' "$qman_out" | jq -r '.waiting_quota')"
+check_eq "quota manual: dispatch provider" "claude" "$(printf '%s' "$qman_out" | jq -r '.provider')"
+check_eq "quota manual: dispatch window" "five_hour" "$(printf '%s' "$qman_out" | jq -r '.blocking_windows[0].window')"
+check_eq "quota manual: dispatch resume_at" "present" "$([ -n "$(printf '%s' "$qman_out" | jq -r '.resume_at // empty')" ] && echo present || echo absent)"
+check_eq "quota manual: no branch" "0" "$(git -C "$P_QM" branch --format='%(refname:short)' | grep -c '^boss/' || true)"
+check_eq "quota manual: no tab" "0" "$(grep -c '^tab create ' "$HERDR_STUB_LOG" || true)"
+check_eq "quota manual: no worker" "0" "$([ -s "$HERDR_AGENT_START_LOG" ] && echo 1 || echo 0)"
+check_eq "quota manual: state waiting" "waiting_quota" "$(jq -r '.status' "$P_QM/.boss/state.json")"
+check_eq "quota manual: state active null" "null" "$(jq -r '.active_change // "null"' "$P_QM/.boss/state.json")"
+check_eq "quota manual: state resume_at" "present" "$([ -n "$(jq -r '.quota_wait.resume_at // empty' "$P_QM/.boss/state.json")" ] && echo present || echo absent)"
+check_eq "quota manual: queue pending" "pending" "$(run_boss queue --project "$P_QM" --json | jq -r '.queue[] | select(.change=="q-manual") | .status')"
+
+# 15h. Crash/kill during a quota wait keeps the run lock while waiting and the
+# next boss run resumes the same queued position without duplicating work.
+new_stub_state quota-restart
+P_QK="$TMP/proj-quota-restart"
+make_project "$P_QK" $'[quota]\npoll_s = 1' $'[roles]\nplan = "claude"\napply = "claude"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QK/boss.toml"
+printf -- '- [ ] quota-first — pending\n- [ ] quota-second — pending\n' >"$P_QK/openspec/queue.md"
+seed_quota_active_apply "$P_QK" "quota-first"
+QK_CLAUDE="$QSTUB/restart-claude.json"
+QNOW_K="$(date +%s)"
+QRESET_K=$((QNOW_K + 3600))
+write_claude_quota_file "$QK_CLAUDE" 95 10 "$QRESET_K" "$((QNOW_K + 7200))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+quota_boss_bg "$QSTUB/no-codex-restart" "$QK_CLAUDE" "" run --project "$P_QK" --once --json >"$STUB/restart1.out" 2>"$STUB/restart1.err" &
+kpid=$!
+wait_for '[ -f "$P_QK/.boss/state.json" ] && [ "$(jq -r ".status // empty" "$P_QK/.boss/state.json")" = waiting_quota ]'
+qk_state="$(cat "$P_QK/.boss/state.json" 2>/dev/null || printf '{}')"
+check_eq "quota restart: waiting status" "waiting_quota" "$(printf '%s' "$qk_state" | jq -r '.status // empty')"
+check_eq "quota restart: wait change" "quota-first" "$(printf '%s' "$qk_state" | jq -r '.quota_wait.change // empty')"
+check_eq "quota restart: wait phase" "apply" "$(printf '%s' "$qk_state" | jq -r '.quota_wait.phase // empty')"
+check_eq "quota restart: wait resume_at" "$QRESET_K" "$(printf '%s' "$qk_state" | jq -r '.quota_wait.resume_at')"
+qk_lock="$(quota_boss "$QSTUB/no-codex-restart" "$QK_CLAUDE" "" status --project "$P_QK" --json | jq -r '.lock.held')"
+check_eq "quota restart: run lock held while waiting" "true" "$qk_lock"
+kill -9 "$kpid" 2>/dev/null || true
+wait "$kpid" 2>/dev/null || true
+sleep 0.2
+qk_after_kill="$(cat "$P_QK/.boss/state.json" 2>/dev/null || printf '{}')"
+check_eq "quota restart: wait persisted after kill" "waiting_quota" "$(printf '%s' "$qk_after_kill" | jq -r '.status // empty')"
+check_eq "quota restart: wait record preserved" "quota-first" "$(printf '%s' "$qk_after_kill" | jq -r '.quota_wait.change // empty')"
+check_eq "quota restart: resume_at preserved" "$QRESET_K" "$(printf '%s' "$qk_after_kill" | jq -r '.quota_wait.resume_at')"
+check_eq "quota restart: active change preserved" "quota-first" "$(printf '%s' "$qk_after_kill" | jq -r '.active_change // empty')"
+check_eq "quota restart: branch preserved" "boss/quota-first" "$(git -C "$P_QK" branch --show-current)"
+write_claude_quota_file "$QK_CLAUDE" 10 10 "$((QNOW_K + 7200))" "$((QNOW_K + 9000))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+quota_boss "$QSTUB/no-codex-restart" "$QK_CLAUDE" "" run --project "$P_QK" --once --json >"$STUB/restart2.out" 2>"$STUB/restart2.err"; krc=$?
+check_eq "quota restart: restart exits zero" "0" "$krc"
+kout="$(cat "$STUB/restart2.out")"
+check_eq "quota restart: restarted run finished" "finished" "$(printf '%s' "$kout" | jq -r '.outcome')"
+check_eq "quota restart: one archived" "1" "$(printf '%s' "$kout" | jq -r '.archived | length')"
+check_eq "quota restart: same queue position" "quota-first" "$(printf '%s' "$kout" | jq -r '.archived[0].change')"
+check_eq "quota restart: first done" "- [x] quota-first — done" "$(grep 'quota-first' "$P_QK/openspec/queue.md")"
+check_contains "quota restart: second untouched" "- [ ] quota-second — pending" "$(cat "$P_QK/openspec/queue.md")"
+check_eq "quota restart: no duplicate queue entry" "1" "$(grep -c 'quota-first' "$P_QK/openspec/queue.md" || true)"
+check_eq "quota restart: branch cleaned" "master" "$(git -C "$P_QK" branch --show-current)"
+check_contains "quota restart: resume journal" "resumed change quota-first phase apply (context pre_start;" "$(cat "$P_QK/.boss/journal.md")"
+
+# 15i. Seeded status/run output fixture and unknown visibility.
+new_stub_state quota-seeded
+P_QSEED="$TMP/proj-quota-seeded"
+make_project "$P_QSEED" $'[quota]\npoll_s = 15' $'[roles]\napply = "claude"\nboss = "opencode"'
+mkdir -p "$P_QSEED/.boss"
+QSEED_SRC="/tmp/boss-quota-seed-unused.json"
+jq -n --arg src "$QSEED_SRC" --arg at "$QOBS" --argjson r "$((QNOW + 7200))" --argjson r5 "$((QNOW + 3600))" '
+  {
+    status: "waiting_quota", paused: true, pause_reason: "quota_exhausted",
+    active_change: "q-seeded", phase: "review", branch: "boss/q-seeded",
+    quota: {
+      provider: "claude", kind: "claude", kinds: ["claude"], status: "blocked",
+      eligibility: "blocked", blocked: true, unknown: false, enabled: true,
+      windows: {
+        five_hour: {used_percent: 41, resets_at: $r5},
+        week: {used_percent: 98, resets_at: $r}
+      },
+      thresholds: {enabled: true, poll_s: 15, five_hour_stop_percent: 90, week_stop_percent: 97},
+      source: $src, observed_at: $at, observed_epoch: 2000000000, stale: false,
+      blocking_windows: [{provider: "claude", window: "week", used_percent: 98,
+        threshold_percent: 97, resets_at: $r, source: $src, observed_at: $at, reached: false}],
+      resume_at: $r, resume_at_iso: "2033-05-18T05:33:20Z", warnings: [],
+      providers: {claude: {provider: "claude", status: "blocked", source: $src,
+        observed_at: $at, observed_epoch: 2000000000, stale: false,
+        windows: {five_hour: {used_percent: 41, resets_at: $r5}, week: {used_percent: 98, resets_at: $r}},
+        blocking_windows: [{provider: "claude", window: "week", used_percent: 98,
+          threshold_percent: 97, resets_at: $r, source: $src, observed_at: $at, reached: false}],
+        resume_at: $r, thresholds: {five_hour_stop_percent: 90, week_stop_percent: 97},
+        unknown_windows: [], warnings: []}}
+    },
+    quota_wait: {
+      provider: "claude", providers: ["claude"], kinds: ["claude"],
+      blocking_windows: [{provider: "claude", window: "week", used_percent: 98,
+        threshold_percent: 97, resets_at: $r, source: $src, observed_at: $at, reached: false}],
+      windows: {five_hour: {used_percent: 41, resets_at: $r5}, week: {used_percent: 98, resets_at: $r}},
+      thresholds: {enabled: true, poll_s: 15, five_hour_stop_percent: 90, week_stop_percent: 97},
+      source: $src, observed_at: $at, observed_epoch: 2000000000,
+      resume_at: $r, resume_at_iso: "2033-05-18T05:33:20Z",
+      started_at: $at, updated_at: $at, context: "pre_start",
+      change: "q-seeded", active_change: "q-seeded", phase: "review", next_change: null
+    },
+    last_result: {status: "waiting_quota", provider: "claude", resume_at: $r, change: "q-seeded", phase: "review"}
+  }' >"$P_QSEED/.boss/state.json"
+qseed_out="$(quota_boss "$QSTUB/no-codex-seed" "$QSTUB/no-claude-seed" "" status --project "$P_QSEED" --json)"
+check_eq "quota seeded status: status" "waiting_quota" "$(printf '%s' "$qseed_out" | jq -r '.status')"
+check_eq "quota seeded status: provider" "claude" "$(printf '%s' "$qseed_out" | jq -r '.quota.provider')"
+check_eq "quota seeded status: windows" "41/98" "$(printf '%s' "$qseed_out" | jq -r '"\(.quota.windows.five_hour.used_percent)/\(.quota.windows.week.used_percent)"')"
+check_eq "quota seeded status: thresholds" "90/97/15" "$(printf '%s' "$qseed_out" | jq -r '"\(.quota.thresholds.five_hour_stop_percent)/\(.quota.thresholds.week_stop_percent)/\(.quota.thresholds.poll_s)"')"
+check_eq "quota seeded status: observed" "$QOBS" "$(printf '%s' "$qseed_out" | jq -r '.quota.observed_at')"
+check_eq "quota seeded status: source" "$QSEED_SRC" "$(printf '%s' "$qseed_out" | jq -r '.quota.source')"
+check_eq "quota seeded status: blocked" "true" "$(printf '%s' "$qseed_out" | jq -r '.quota.blocked')"
+check_eq "quota seeded status: unknown" "false" "$(printf '%s' "$qseed_out" | jq -r '.quota.unknown')"
+check_eq "quota seeded status: waiting" "true" "$(printf '%s' "$qseed_out" | jq -r '.quota.waiting_quota')"
+check_eq "quota seeded status: resume_at" "$((QNOW + 7200))" "$(printf '%s' "$qseed_out" | jq -r '.quota.resume_at')"
+check_eq "quota seeded status: top waiting" "true" "$(printf '%s' "$qseed_out" | jq -r '.waiting_quota')"
+qseed_text="$(quota_boss "$QSTUB/no-codex-seed" "$QSTUB/no-claude-seed" "" status --project "$P_QSEED")"
+check_contains "quota seeded text: provider" "quota claude: blocked (5h 41%, week 98%)" "$qseed_text"
+check_contains "quota seeded text: wait" "quota wait: claude week 98% (threshold 97%) until 2033-05-18T05:33:20Z" "$qseed_text"
+check_eq "quota seeded status: seed source not created" "absent" "$([ -e "$QSEED_SRC" ] && echo present || echo absent)"
+P_QUNK="$TMP/proj-quota-unknown-status"
+make_project "$P_QUNK" "" $'[roles]\napply = "claude"\nboss = "opencode"'
+qunknown_out="$(quota_boss "$QSTUB/no-codex-missing" "$QSTUB/no-claude-missing" "" status --project "$P_QUNK" --json)"
+check_eq "quota unknown status: eligibility" "unknown" "$(printf '%s' "$qunknown_out" | jq -r '.quota.eligibility')"
+check_eq "quota unknown status: unknown flag" "true" "$(printf '%s' "$qunknown_out" | jq -r '.quota.unknown')"
+check_contains "quota unknown status: warning" "unknown" "$(printf '%s' "$qunknown_out" | jq -r '.quota.warnings | join(" ")')"
+qunknown_text="$(quota_boss "$QSTUB/no-codex-missing" "$QSTUB/no-claude-missing" "" status --project "$P_QUNK")"
+check_contains "quota unknown text: provider" "quota claude: unknown" "$qunknown_text"
+check_contains "quota unknown text: warning" "quota warning:" "$qunknown_text"
+
+# 15j. Doctor read-only quota checks for configured Claude/Codex runners,
+# freshness/missing warnings, legacy usage-guard status and untouched files.
+new_stub_state quota-doctor
+P_QDOC="$TMP/proj-quota-doctor"
+make_project "$P_QDOC" "" $'[roles]\nplan = "claude"\napply = "codex"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QDOC/boss.toml"
+QDOC_CODEX="$QSTUB/doctor-codex"
+QDOC_CLAUDE="$QSTUB/doctor-claude.json"
+QNOW_D="$(date +%s)"
+QOBS_D="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+write_codex_quota_file "$QDOC_CODEX/2026/12/18/rollout.jsonl" 41 30 "$((QNOW_D + 3600))" "$((QNOW_D + 7200))" "$QOBS_D"
+write_claude_quota_file "$QDOC_CLAUDE" 45 30 "$((QNOW_D + 3600))" "$((QNOW_D + 7200))" "$QOBS_D"
+mkdir -p "$HOMEDIR/.claude/hooks"
+printf '#!/bin/sh\n# legacy usage guard fixture\n' >"$HOMEDIR/.claude/hooks/usage-guard.sh"
+QDOC_HOOK_BEFORE="$(sha256sum "$HOMEDIR/.claude/hooks/usage-guard.sh")"
+QDOC_PROV_BEFORE="$(quota_tree_state "$QSTUB/doctor-codex"; sha256sum "$QDOC_CLAUDE")"
+qdoc_out="$(quota_boss "$QDOC_CODEX" "$QDOC_CLAUDE" "" doctor --project "$P_QDOC" --json)"
+check_eq "quota doctor: claude fresh ok" "ok" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="quota_claude") | .status')"
+check_eq "quota doctor: codex fresh ok" "ok" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="quota_codex") | .status')"
+check_contains "quota doctor: claude hint source" "$QDOC_CLAUDE" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="quota_claude") | .hint')"
+check_contains "quota doctor: claude hint usage" "5h 45%" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="quota_claude") | .hint')"
+check_contains "quota doctor: codex hint usage" "week 30%" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="quota_codex") | .hint')"
+check_eq "quota doctor: legacy hook ok" "ok" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="usage_guard") | .status')"
+check_contains "quota doctor: legacy hook hint" "usage-guard.sh" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="usage_guard") | .hint')"
+check_contains "quota doctor: legacy hint informational" "informational" "$(printf '%s' "$qdoc_out" | jq -r '.checks[] | select(.id=="usage_guard") | .hint')"
+check_eq "quota doctor: provider files untouched" "$QDOC_PROV_BEFORE" "$(quota_tree_state "$QSTUB/doctor-codex"; sha256sum "$QDOC_CLAUDE")"
+check_eq "quota doctor: legacy hook untouched" "$QDOC_HOOK_BEFORE" "$(sha256sum "$HOMEDIR/.claude/hooks/usage-guard.sh")"
+QDOC_MISS="$QSTUB/doctor-missing"
+qdoc_miss="$(quota_boss "$QDOC_MISS/codex" "$QDOC_MISS/claude.json" "" doctor --project "$P_QDOC" --json)"
+check_eq "quota doctor: missing claude warns" "warn" "$(printf '%s' "$qdoc_miss" | jq -r '.checks[] | select(.id=="quota_claude") | .status')"
+check_eq "quota doctor: missing codex warns" "warn" "$(printf '%s' "$qdoc_miss" | jq -r '.checks[] | select(.id=="quota_codex") | .status')"
+check_contains "quota doctor: missing claude hint" "missing" "$(printf '%s' "$qdoc_miss" | jq -r '.checks[] | select(.id=="quota_claude") | .hint')"
+check_contains "quota doctor: missing codex hint" "missing" "$(printf '%s' "$qdoc_miss" | jq -r '.checks[] | select(.id=="quota_codex") | .hint')"
+check_eq "quota doctor: overall warn" "warn" "$(printf '%s' "$qdoc_miss" | jq -r '.status')"
+check_eq "quota doctor: missing paths not created" "absent" "$([ -e "$QDOC_MISS/codex" ] || [ -e "$QDOC_MISS/claude.json" ] && echo present || echo absent)"
+QDOC_STALE="$QSTUB/doctor-stale"
+write_codex_quota_file "$QDOC_STALE/codex/2026/rollout.jsonl" 41 30 "$((QNOW_D + 3600))" "$((QNOW_D + 7200))" "2020-01-01T00:00:00Z"
+write_claude_quota_file "$QDOC_STALE/claude.json" 45 30 "$((QNOW_D + 3600))" "$((QNOW_D + 7200))" "2020-01-01T00:00:00Z"
+qdoc_stale="$(quota_boss "$QDOC_STALE/codex" "$QDOC_STALE/claude.json" "" doctor --project "$P_QDOC" --json)"
+check_eq "quota doctor: stale claude warns" "warn" "$(printf '%s' "$qdoc_stale" | jq -r '.checks[] | select(.id=="quota_claude") | .status')"
+check_contains "quota doctor: stale claude hint" "stale" "$(printf '%s' "$qdoc_stale" | jq -r '.checks[] | select(.id=="quota_claude") | .hint')"
+check_eq "quota doctor: stale codex warns" "warn" "$(printf '%s' "$qdoc_stale" | jq -r '.checks[] | select(.id=="quota_codex") | .status')"
+check_contains "quota doctor: stale codex hint" "stale" "$(printf '%s' "$qdoc_stale" | jq -r '.checks[] | select(.id=="quota_codex") | .hint')"
+QDOC_MAL="$QSTUB/doctor-malformed.json"
+printf '{bad\n' >"$QDOC_MAL"
+qdoc_mal="$(quota_boss "$QSTUB/no-codex-doc" "$QDOC_MAL" "" doctor --project "$P_QDOC" --json)"
+check_eq "quota doctor: malformed claude warns" "warn" "$(printf '%s' "$qdoc_mal" | jq -r '.checks[] | select(.id=="quota_claude") | .status')"
+check_contains "quota doctor: malformed claude hint" "malformed" "$(printf '%s' "$qdoc_mal" | jq -r '.checks[] | select(.id=="quota_claude") | .hint')"
+QDOC_BLK="$QSTUB/doctor-blocked.json"
+write_claude_quota_file "$QDOC_BLK" 10 98 "$((QNOW_D + 3600))" "$((QNOW_D + 7200))" "$QOBS_D"
+qdoc_text="$(quota_boss "$QDOC_CODEX" "$QDOC_CLAUDE" "" doctor --project "$P_QDOC")"
+check_contains "quota doctor text: claude check" "quota_claude: ok" "$qdoc_text"
+check_contains "quota doctor text: codex check" "quota_codex: ok" "$qdoc_text"
+rm -f "$HOMEDIR/.claude/hooks/usage-guard.sh"
+
+# 15k. Documentation and skill text cover quota schema, defaults, unknown data,
+# waiting_quota, automatic resume and the legacy Claude hook migration note.
+q_docs="$(cat "$ROOT/README.md")"
+q_skill="$(cat "$ROOT/boss/SKILL.md")"
+q_changelog="$(cat "$ROOT/CHANGELOG.md")"
+check_contains "quota docs: README schema" "[quota]" "$q_docs"
+check_contains "quota docs: README default five hour" "five_hour_stop_percent = 90" "$q_docs"
+check_contains "quota docs: README default week" "week_stop_percent = 97" "$q_docs"
+check_contains "quota docs: README poll" "poll_s = 60" "$q_docs"
+check_contains "quota docs: README claude override" "[quota.claude]" "$q_docs"
+check_contains "quota docs: README codex override" "[quota.codex]" "$q_docs"
+check_contains "quota docs: README unknown behavior" "unknown" "$q_docs"
+check_contains "quota docs: README waiting_quota" "waiting_quota" "$q_docs"
+check_contains "quota docs: README usage-guard migration" "usage-guard.sh" "$q_docs"
+check_contains "quota skill: [quota]" "[quota]" "$q_skill"
+check_contains "quota skill: thresholds" "90" "$q_skill"
+check_contains "quota skill: week threshold" "97" "$q_skill"
+check_contains "quota skill: waiting_quota" "waiting_quota" "$q_skill"
+check_contains "quota skill: automatic resume" "automatic" "$q_skill"
+check_contains "quota skill: no manual resume" "no manual" "$q_skill"
+check_contains "quota changelog: 2.1.0" "## 2.1.0" "$q_changelog"
+check_contains "quota changelog: monitoring" "quota" "$q_changelog"
+
+# 16. Version, manifest, generated wrappers and installer in a temporary HOME.
 new_stub_state install
 version_out="$(run_boss --version)"
-check_contains "version: names 2.0.0" "2.0.0" "$version_out"
+check_contains "version: names 2.1.0" "2.1.0" "$version_out"
 manifest_out="$("$ROOT/scripts/runtime-manifest.sh" --verify 2>&1)"; rc=$?
 check_eq "manifest: verify passes" "0" "$rc"
 check_contains "manifest: verify output" "runtime matches the manifest" "$manifest_out"
@@ -1686,7 +2373,7 @@ check_eq "installer: runtime installed" "present" "$([ -x "$IHOME/.local/bin/bos
 check_eq "installer: no global config created" "absent" "$([ -e "$IHOME/.config/openspec-boss/boss.toml" ] && echo present || echo absent)"
 check_eq "installer: no retired ACP binary" "absent" "$([ -e "$IHOME/.local/bin/boss-acp" ] && echo present || echo absent)"
 installed_version="$(env HOME="$IHOME" "$IHOME/.local/bin/boss" --version 2>&1)"
-check_contains "installer: installed version" "2.0.0" "$installed_version"
+check_contains "installer: installed version" "2.1.0" "$installed_version"
 uninst_out="$(env PATH="$BIN:$PATH" HOME="$IHOME" "$REAL_SHELL" "$ROOT/install.sh" --uninstall 2>&1)"; rc=$?
 check_eq "installer: uninstall succeeds" "0" "$rc"
 check_contains "installer: uninstall reports wrappers removed" "removed the boss command wrappers" "$uninst_out"

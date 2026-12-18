@@ -5,7 +5,14 @@
 
 set -u
 
-BOSS_VERSION="2.0.0"
+BOSS_VERSION="2.1.0"
+
+# In-process cache of the validated project configuration (one boss process
+# handles one project and never edits boss.toml). The file lets command
+# substitutions share the parsed config across subshells of the same process.
+BOSS_CONFIG_CACHE_PROJECT=""
+BOSS_CONFIG_CACHE_JSON=""
+BOSS_CONFIG_CACHE_FILE="${BOSS_CONFIG_CACHE_FILE:-}"
 
 # Host-level state root for logs, the shared suite lock and test logs. Project
 # configuration and project loop state stay inside the project (.boss/).
@@ -192,6 +199,7 @@ boss_py_file() {
 
 boss_state_py() { boss_py_file boss_state.py; }
 boss_model_py() { boss_py_file boss_model.py; }
+boss_quota_py() { boss_py_file boss_quota.py; }
 
 # --- project and configuration ------------------------------------------
 
@@ -240,6 +248,18 @@ project_config_path() { printf '%s/boss.toml\n' "$1"; }
 config_json() {
   local project="${1:-}" resolved path out rc
   resolved="$(resolve_project "$project")" || return 1
+  if [ -n "$resolved" ] && [ "$resolved" = "$BOSS_CONFIG_CACHE_PROJECT" ] && [ -n "$BOSS_CONFIG_CACHE_JSON" ]; then
+    printf '%s\n' "$BOSS_CONFIG_CACHE_JSON"
+    return 0
+  fi
+  if [ -n "$resolved" ] && [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ] && [ -f "$BOSS_CONFIG_CACHE_FILE" ]; then
+    local cached_project="" cached_json=""
+    { IFS= read -r cached_project; IFS= read -r cached_json; } <"$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
+    if [ "$cached_project" = "$resolved" ] && [ -n "$cached_json" ]; then
+      printf '%s\n' "$cached_json"
+      return 0
+    fi
+  fi
   path="$(project_config_path "$resolved")"
   if [ ! -f "$path" ]; then
     die_json "config_missing" "no project boss.toml at $path; run 'boss init --project $resolved' (no global boss.toml is read or created)"
@@ -256,6 +276,30 @@ try:
         data = tomllib.load(f)
 except Exception as exc:
     sys.exit("cannot parse %s: %s" % (sys.argv[1], exc))
+if isinstance(data, dict):
+    q = data.get("quota")
+    if isinstance(q, dict):
+        q.setdefault("enabled", True)
+        q.setdefault("five_hour_stop_percent", 90)
+        q.setdefault("week_stop_percent", 97)
+        q.setdefault("poll_s", 60)
+        five = q.get("five_hour_stop_percent")
+        week = q.get("week_stop_percent")
+        for kind in ("claude", "codex"):
+            if kind not in q:
+                q[kind] = {"five_hour_stop_percent": five, "week_stop_percent": week}
+            elif isinstance(q.get(kind), dict):
+                q[kind].setdefault("five_hour_stop_percent", five)
+                q[kind].setdefault("week_stop_percent", week)
+    elif "quota" not in data:
+        data["quota"] = {
+            "enabled": True,
+            "five_hour_stop_percent": 90,
+            "week_stop_percent": 97,
+            "poll_s": 60,
+            "claude": {"five_hour_stop_percent": 90, "week_stop_percent": 97},
+            "codex": {"five_hour_stop_percent": 90, "week_stop_percent": 97},
+        }
 json.dump(data, sys.stdout, separators=(",", ":"))
 PY
 )"
@@ -264,6 +308,11 @@ PY
     die_json "config_invalid" "cannot parse $path: $out"
   fi
   validate_config_json "$out" "$path"
+  BOSS_CONFIG_CACHE_PROJECT="$resolved"
+  BOSS_CONFIG_CACHE_JSON="$out"
+  if [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ]; then
+    printf '%s\n%s\n' "$resolved" "$out" >"$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
+  fi
   printf '%s\n' "$out"
 }
 
@@ -294,7 +343,7 @@ validate_config_json() {
         bad("invalid_project_config"; "boss.toml must be a TOML table")
       else empty end )
     , ( $c | keys[] as $k
-      | select($k | IN("roles", "runners", "models", "tests", "review") | not)
+      | select($k | IN("roles", "runners", "models", "tests", "review", "quota") | not)
       | if ($k | IN("projects", "profiles", "agents", "missions", "default",
                     "model_providers", "lessons", "journal")) then
           bad("legacy_config"; "old global setting \($k) is not accepted in project boss.toml; use project-local roles, runners, models and tests")
@@ -374,7 +423,9 @@ validate_config_json() {
           ($c.tests | to_entries[]
            | .key as $k | .value as $v
            | if ($k | IN("command", "timeout_s", "suite_lock") | not) then
-               if ($v | type) == "object" then
+               if $k == "quota" then
+                 bad("invalid_quota_config"; "quota must be a top-level [quota] table, not a tests setting")
+               elif ($v | type) == "object" then
                  bad("legacy_config"; "tests.\($k) is not accepted; put command and timeout_s directly under [tests]")
                else
                  bad("invalid_project_config"; "unknown tests setting \($k); use command, timeout_s, suite_lock")
@@ -384,6 +435,33 @@ validate_config_json() {
              elif $k == "timeout_s" and (($v | type) != "number" or $v <= 0 or ($v | floor) != $v) then
                bad("invalid_test_timeout"; "tests.timeout_s must be a positive integer number of seconds")
              else empty end)
+        else empty end )
+    , ( if ($c | has("quota")) then
+          if ($c.quota | type) != "object" then
+            bad("invalid_quota_config"; "quota must be a table with enabled, five_hour_stop_percent, week_stop_percent, poll_s and optional claude/codex overrides")
+          else
+            ($c.quota | to_entries[]
+             | .key as $k | .value as $v
+             | if ($k | IN("enabled", "five_hour_stop_percent", "week_stop_percent", "poll_s", "claude", "codex") | not) then
+                 bad("invalid_quota_config"; "unknown quota setting \($k); use enabled, five_hour_stop_percent, week_stop_percent, poll_s, claude or codex")
+               elif $k == "enabled" and ($v | type) != "boolean" then
+                 bad("invalid_quota_config"; "quota.enabled must be true or false")
+               elif ($k == "five_hour_stop_percent" or $k == "week_stop_percent") and (($v | type) != "number" or $v < 1 or $v > 100 or ($v | floor) != $v) then
+                 bad("invalid_quota_config"; "quota.\($k) must be an integer percentage in 1..100")
+               elif $k == "poll_s" and (($v | type) != "number" or $v <= 0 or ($v | floor) != $v) then
+                 bad("invalid_quota_config"; "quota.poll_s must be a positive integer number of seconds")
+               elif ($k == "claude" or $k == "codex") and ($v | type) != "object" then
+                 bad("invalid_quota_config"; "quota.\($k) must be a table with optional five_hour_stop_percent and week_stop_percent")
+               elif ($k == "claude" or $k == "codex") then
+                 ($v | to_entries[]
+                  | .key as $ok | .value as $ov
+                  | if ($ok | IN("five_hour_stop_percent", "week_stop_percent") | not) then
+                      bad("invalid_quota_config"; "unknown quota.\($k) setting \($ok); use five_hour_stop_percent or week_stop_percent")
+                    elif (($ov | type) != "number" or $ov < 1 or $ov > 100 or ($ov | floor) != $ov) then
+                      bad("invalid_quota_config"; "quota.\($k).\($ok) must be an integer percentage in 1..100")
+                    else empty end)
+               else empty end)
+          end
         else empty end )
     , ( (($c.models // {}) | to_entries[]
         | .key as $k | .value as $v
@@ -444,6 +522,34 @@ config_review_runner_name() {
   local project="$1" cfg
   cfg="$(config_json "$project")" || return 1
   printf '%s' "$cfg" | jq -r '.roles.review // .review.runner // empty'
+}
+
+# config_quota_json [<project>] -- resolved quota settings with defaults
+# applied. Accepts an already-parsed config JSON via the second argument to
+# avoid reparsing boss.toml during a loop.
+config_quota_json() {
+  local project="$1" cfg="${2:-}"
+  if [ -z "$cfg" ]; then
+    cfg="$(config_json "$project")" || return 1
+  fi
+  printf '%s' "$cfg" | jq -c '
+    (.quota // {}) as $q
+    | ($q.five_hour_stop_percent // 90) as $five
+    | ($q.week_stop_percent // 97) as $week
+    | {
+        enabled: (if ($q | has("enabled")) then $q.enabled else true end),
+        five_hour_stop_percent: $five,
+        week_stop_percent: $week,
+        poll_s: ($q.poll_s // 60),
+        claude: {
+          five_hour_stop_percent: ($q.claude.five_hour_stop_percent // $five),
+          week_stop_percent: ($q.claude.week_stop_percent // $week)
+        },
+        codex: {
+          five_hour_stop_percent: ($q.codex.five_hour_stop_percent // $five),
+          week_stop_percent: ($q.codex.week_stop_percent // $week)
+        }
+      }'
 }
 
 apply_template_for() {
@@ -644,6 +750,359 @@ runner_env_of() {
   version="$(opencode_major_version)"
   [ "$version" = "2" ] && return 0
   printf '%s\n' "$BOSS_OPENCODE_ENV_DEFAULT"
+}
+
+# --- quota observation and gating ---------------------------------------
+
+quota_now_epoch() {
+  if [ -n "${BOSS_QUOTA_NOW:-}" ]; then
+    printf '%s\n' "$BOSS_QUOTA_NOW"
+  else
+    date +%s
+  fi
+}
+
+quota_runner_kind() {
+  printf '%s' "${1:-}" | jq -r '.kind // empty' 2>/dev/null || true
+}
+
+quota_evaluate_kind_json() {
+  local project="$1" kind="$2" cfg="${3:-}" now="${4:-}" py out
+  case "$kind" in
+    claude|codex) ;;
+    *)
+      jq -nc --arg kind "$kind" '{enabled: true, kind: $kind, provider: null,
+        monitored: false, eligibility: "eligible", status: "ok",
+        blocked: false, unknown: false, windows: {},
+        blocking_windows: [], providers_blocked: [], providers_unknown: [],
+        resume_at: null, resume_at_iso: null, source: null,
+        observed_at: null, observed_epoch: null, stale: false,
+        thresholds: {enabled: true, poll_s: 60,
+          five_hour_stop_percent: 90, week_stop_percent: 97},
+        providers: {}, warnings: []}'
+      return 0
+      ;;
+  esac
+  py="$(boss_quota_py)" || {
+    jq -nc --arg kind "$kind" '{enabled: true, kind: $kind, provider: $kind,
+      monitored: true, eligibility: "unknown", status: "unknown",
+      blocked: false, unknown: true, windows: {},
+      blocking_windows: [], providers_blocked: [], resume_at: null,
+      resume_at_iso: null, source: null, observed_at: null,
+      thresholds: {enabled: true, poll_s: 60,
+        five_hour_stop_percent: 90, week_stop_percent: 97},
+      warnings: ["boss_quota.py is missing"]}'
+    return 0
+  }
+  [ -n "$cfg" ] || cfg="$(config_quota_json "$project")" || return 1
+  [ -n "$now" ] || now="$(quota_now_epoch)"
+  out="$(python3 "$py" evaluate --config-json "$cfg" --kind "$kind" --now "$now" 8>&- 9>&- 2>/dev/null || true)"
+  if ! printf '%s' "$out" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    out="$(jq -nc --arg kind "$kind" '{enabled: true, kind: $kind, provider: $kind,
+      monitored: true, eligibility: "unknown", status: "unknown",
+      blocked: false, unknown: true, windows: {},
+      blocking_windows: [], providers_blocked: [], resume_at: null,
+      resume_at_iso: null, source: null, observed_at: null,
+      thresholds: {enabled: true, poll_s: 60,
+        five_hour_stop_percent: 90, week_stop_percent: 97},
+      warnings: ["quota helper returned invalid JSON"]}')"
+  fi
+  printf '%s\n' "$out"
+}
+
+quota_evaluate_kinds_json() {
+  local project="$1" cfg="${QUOTA_CFG_JSON:-}" now="${QUOTA_NOW_EPOCH:-}" kind evals="[]" ev seen=" " kinds=() has_monitored=false
+  for kind in "$@"; do
+    [ -n "$kind" ] || continue
+    case "$seen" in *" $kind "*) continue ;; esac
+    seen="$seen$kind "
+    kinds+=("$kind")
+  done
+  for kind in "${kinds[@]}"; do
+    case "$kind" in claude|codex) has_monitored=true ;; esac
+  done
+  if [ "${#kinds[@]}" -eq 0 ] || [ "$has_monitored" = "false" ]; then
+    printf '%s\n' '{"enabled":true,"monitored":false,"eligibility":"eligible","status":"ok","blocked":false,"unknown":false,"provider":null,"kind":null,"kinds":[],"windows":{},"blocking_windows":[],"providers_blocked":[],"providers_unknown":[],"resume_at":null,"resume_at_iso":null,"source":null,"observed_at":null,"observed_epoch":null,"stale":false,"thresholds":{"enabled":true,"poll_s":60,"five_hour_stop_percent":90,"week_stop_percent":97},"providers":{},"warnings":[]}'
+    return 0
+  fi
+  [ -n "$cfg" ] || cfg="$(config_quota_json "$project")" || return 1
+  [ -n "$now" ] || now="$(quota_now_epoch)"
+  if [ "${#kinds[@]}" -eq 1 ]; then
+    quota_evaluate_kind_json "$project" "${kinds[0]}" "$cfg" "$now" || return 1
+    return 0
+  fi
+  for kind in "${kinds[@]}"; do
+    ev="$(quota_evaluate_kind_json "$project" "$kind" "$cfg" "$now")" || return 1
+    evals="$(printf '%s' "$evals" | jq -c --argjson e "$ev" '. + [$e]')"
+  done
+  printf '%s' "$evals" | jq -c '
+    map(select(.monitored == true)) as $mon
+    | if ($mon | length) == 0 then
+        {enabled: true, monitored: false, eligibility: "eligible", status: "ok",
+         blocked: false, unknown: false, provider: null, kind: null, kinds: [],
+         windows: {}, blocking_windows: [], providers_blocked: [],
+         resume_at: null, resume_at_iso: null, source: null, observed_at: null,
+         thresholds: {enabled: true, poll_s: 60,
+           five_hour_stop_percent: 90, week_stop_percent: 97},
+         providers: {}, warnings: []}
+      else
+        ([$mon[] | select(.eligibility == "blocked")] | .[0] // null) as $blocked_first
+        | ([$mon[] | select(.eligibility == "unknown")] | .[0] // null) as $unknown_first
+        | (if $blocked_first != null then "blocked"
+           elif $unknown_first != null then "unknown"
+           else "eligible" end) as $elig
+        | (if $elig == "blocked" then [$mon[] | .blocking_windows[]?] else [] end) as $blocking
+        | ($blocking | map(.resets_at)) as $resets
+        | (if $elig == "blocked" and ($blocking | length) > 0
+              and ($resets | map(select(. == null)) | length) == 0
+           then ($resets | max) else null end) as $resume
+        | ($blocked_first // $unknown_first // $mon[0]) as $primary
+        | ([$mon[] | .providers // {}] | add // {}) as $providers
+        | ([$mon[] | .warnings[]?] | unique) as $warnings
+        | {
+            enabled: ($mon[0].enabled // true),
+            monitored: true,
+            kind: $primary.kind,
+            kinds: [$mon[].kind],
+            provider: $primary.provider,
+            eligibility: $elig,
+            status: (if $elig == "blocked" then "blocked"
+                     elif $elig == "unknown" then "unknown" else "ok" end),
+            blocked: ($elig == "blocked"),
+            unknown: ($elig == "unknown"),
+            windows: ($primary.windows // {}),
+            blocking_windows: $blocking,
+            providers_blocked: [$mon[] | select(.eligibility == "blocked") | .provider],
+            providers_unknown: [$mon[] | select(.eligibility == "unknown") | .provider],
+            resume_at: $resume,
+            resume_at_iso: (if $resume == null then null
+              else ($resume | todateiso8601 | sub("\\+00:00$"; "Z")) end),
+            source: ($primary.source // null),
+            observed_at: ($primary.observed_at // null),
+            observed_epoch: ($primary.observed_epoch // null),
+            stale: ($primary.stale // false),
+            thresholds: ($primary.thresholds // {}),
+            providers: $providers,
+            warnings: $warnings
+          }
+      end'
+}
+
+quota_resume_note_for() {
+  local project="$1" phase="$2" state
+  state="$(state_read_json "$project")"
+  printf '%s' "$state" | jq -r --arg phase "$phase" '
+    if (.quota_resume // null) != null
+       and (.quota_resume.context // "") == "post_turn"
+       and ((.quota_resume.phase // "") == $phase)
+    then "Note: the previous worker turn ended because provider quota was exhausted. Continue the existing change and phase; do not create a new change or branch."
+    else empty end' 2>/dev/null || true
+}
+
+quota_record_state() {
+  local project="$1" eval_json="$2"
+  state_update "$project" '.quota = $q | .updated_at = $at' \
+    --argjson q "$eval_json" --arg at "$(now_iso)" 2>/dev/null || true
+}
+
+quota_journal_pause() {
+  local project="$1" eval_json="$2" context="$3" change="$4" phase="$5" desc
+  desc="$(printf '%s' "$eval_json" | jq -r --arg ctx "$context" --arg change "$change" --arg phase "$phase" '
+    (.blocking_windows // []) as $bw
+    | (if ($bw | length) == 0 then "provider=\(.provider // "unknown") window=unknown used=unknown% threshold=unknown%"
+       else ($bw | map("provider=\(.provider // "unknown") window=\(.window // "unknown") used=\(.used_percent // "unknown")% threshold=\(.threshold_percent // "unknown")% reset=\(.resets_at // "unknown") source=\(.source // "unknown")") | join("; ")) end) as $windows
+    | "quota pause waiting_quota (\($ctx)): \($windows); reset=\(.resume_at // "unknown") context=\($ctx) change=\(if $change == "" then "none" else $change end) phase=\(if $phase == "" then "none" else $phase end)"')"
+  journal_append "$project" "$desc"
+}
+
+quota_pause_state() {
+  local project="$1" eval_json="$2" context="$3" change="$4" phase="$5" next_change="${6:-}"
+  state_update "$project" '
+    . as $s
+    | ($s.quota_wait // null) as $old
+    | .status = "waiting_quota"
+    | .paused = true
+    | .stop_requested = false
+    | .pause_reason = "quota_exhausted"
+    | .quota = $q
+    | .quota_resume = null
+    | .quota_wait = {
+        provider: ($q.provider // null),
+        providers: ($q.providers_blocked // (if $q.provider != null then [$q.provider] else [] end)),
+        kinds: ($q.kinds // (if $q.kind != null then [$q.kind]
+                             elif $q.provider != null then [$q.provider] else [] end)),
+        blocking_windows: ($q.blocking_windows // []),
+        windows: ($q.windows // {}),
+        thresholds: ($q.thresholds // {}),
+        source: ($q.source // null),
+        observed_at: ($q.observed_at // null),
+        observed_epoch: ($q.observed_epoch // null),
+        resume_at: ($q.resume_at // null),
+        resume_at_iso: ($q.resume_at_iso // null),
+        started_at: (($old.started_at? ) // $at),
+        updated_at: $at,
+        context: $context,
+        change: (if $change == "" then null else $change end),
+        active_change: (($s.active_change // $s.active.change // $s.change // "")
+          | if . == "" then null else . end),
+        phase: (if $phase == "" then null else $phase end),
+        next_change: (if $next == "" then null else $next end)
+      }
+    | .last_result = {
+        status: "waiting_quota",
+        provider: .quota_wait.provider,
+        blocking_windows: .quota_wait.blocking_windows,
+        resume_at: .quota_wait.resume_at,
+        resume_at_iso: .quota_wait.resume_at_iso,
+        context: $context,
+        change: .quota_wait.change,
+        phase: .quota_wait.phase,
+        at: $at
+      }
+    | .updated_at = $at
+  ' --argjson q "$eval_json" --arg context "$context" --arg change "$change" \
+    --arg phase "$phase" --arg next "$next_change" --arg at "$(now_iso)"
+}
+
+quota_overview_json() {
+  local project="$1" state_json="$2" cfg="${3:-}" base kind kinds=() kg out eval_json
+  base="$(printf '%s' "$state_json" | jq -c 'if (.quota | type) == "object" then .quota else null end' 2>/dev/null || printf null)"
+  if [ "$base" = "null" ] || [ -z "$base" ]; then
+    if [ -n "$cfg" ]; then
+      while IFS= read -r kind; do
+        [ -n "$kind" ] || continue
+        kinds+=("$kind")
+      done < <(printf '%s' "$cfg" | jq -r '
+        . as $c
+        | ([ (($c.roles // {}) | to_entries[] | .value as $n | (($c.runners // {})[$n].kind // empty)),
+             ((($c.review // {}).runner // "") as $n | (($c.runners // {})[$n].kind // empty)) ]
+           | map(select(. == "claude" or . == "codex")) | unique[])')
+      if [ "${#kinds[@]}" -gt 0 ]; then
+        eval_json="$(quota_evaluate_kinds_json "$project" "${kinds[@]}")" || eval_json="null"
+        base="$eval_json"
+      fi
+    fi
+  fi
+  [ -n "$base" ] || base="null"
+  kg="$(config_quota_json "$project" "${cfg:-}")" || kg='{"enabled":true,"five_hour_stop_percent":90,"week_stop_percent":97,"poll_s":60,"claude":{"five_hour_stop_percent":90,"week_stop_percent":97},"codex":{"five_hour_stop_percent":90,"week_stop_percent":97}}'
+  printf '%s' "$state_json" | jq -c --argjson b "$base" --argjson kg "$kg" '
+    . as $s
+    | (if ($b | type) == "object" then $b else {} end) as $b
+    | ($s.quota_wait // null) as $w
+    | (($w | type) == "object") as $has_wait
+    | (if $has_wait then $w else {} end) as $wc
+    | (if ($wc.kinds | type) == "array" and ($wc.kinds | length) > 0 then $wc.kinds else [] end) as $wait_kinds
+    | (if ($wc.provider // null) != null then $wc.provider
+       elif ($b.provider // null) != null then $b.provider
+       elif ($b.providers | type) == "object" and ($b.providers | length) > 0 then
+         ([$b.providers | to_entries[] | select(.value.status == "blocked") | .key][0]
+          // [$b.providers | to_entries[] | select(.value.status == "unknown") | .key][0]
+          // ($b.providers | keys[0]))
+       else null end) as $provider
+    | (if ($wc.thresholds | type) == "object" and ($wc.thresholds | length) > 0 then $wc.thresholds
+       elif ($b.thresholds | type) == "object" and ($b.thresholds | length) > 0 then $b.thresholds
+       elif ($b.providers | type) == "object" and $provider != null and ($b.providers[$provider] | type) == "object"
+            and ($b.providers[$provider].thresholds | type) == "object" then $b.providers[$provider].thresholds
+       else $kg end) as $thresholds
+    | (if ($wc.windows | type) == "object" and ($wc.windows | length) > 0 then $wc.windows
+       elif ($b.windows | type) == "object" and ($b.windows | length) > 0 then $b.windows
+       elif ($b.providers | type) == "object" and $provider != null and ($b.providers[$provider] | type) == "object"
+            and ($b.providers[$provider].windows | type) == "object" then $b.providers[$provider].windows
+       else {} end) as $windows
+    | (if ($wc.blocking_windows | type) == "array" and ($wc.blocking_windows | length) > 0 then $wc.blocking_windows
+       elif ($b.blocking_windows | type) == "array" and ($b.blocking_windows | length) > 0 then $b.blocking_windows
+       elif ($b.providers | type) == "object" and $provider != null and ($b.providers[$provider] | type) == "object"
+            and ($b.providers[$provider].blocking_windows | type) == "array" then $b.providers[$provider].blocking_windows
+       else [] end) as $blocking
+    | (if ($wc.source // null) != null then $wc.source
+       elif ($b.source // null) != null then $b.source
+       elif ($b.providers | type) == "object" and $provider != null and ($b.providers[$provider] | type) == "object" then ($b.providers[$provider].source // null)
+       else null end) as $source
+    | (if ($wc.observed_at // null) != null then $wc.observed_at
+       elif ($b.observed_at // null) != null then $b.observed_at
+       elif ($b.providers | type) == "object" and $provider != null and ($b.providers[$provider] | type) == "object" then ($b.providers[$provider].observed_at // null)
+       else null end) as $observed
+    | (if ($wc.resume_at // null) != null then $wc.resume_at
+       elif ($b.resume_at // null) != null then $b.resume_at
+       elif ($b.providers | type) == "object" and $provider != null and ($b.providers[$provider] | type) == "object"
+            and ($b.providers[$provider].resume_at // null) != null then $b.providers[$provider].resume_at
+       elif ($blocking | length) > 0 and ([$blocking[] | .resets_at] | all(. != null)) then ([$blocking[] | .resets_at] | max)
+       else null end) as $resume
+    | (if ($wc.resume_at_iso // null) != null then $wc.resume_at_iso
+       elif ($b.resume_at_iso // null) != null then $b.resume_at_iso
+       elif $resume != null then ($resume | todateiso8601 | sub("\\+00:00$"; "Z"))
+       else null end) as $resume_iso
+    | (if ($b.providers | type) == "object" and ($b.providers | length) > 0 then $b.providers
+       elif $provider != null then
+         {($provider): {
+           provider: $provider,
+           status: (if ($b.status // null) == "unknown" then "unknown"
+                    elif ($b.blocked // false) == true or ($b.status // null) == "blocked" then "blocked"
+                    elif ($b.status // null) == "ok" then "ok"
+                    elif ($blocking | length) > 0 then "blocked"
+                    else "ok" end),
+           source: $source,
+           observed_at: $observed,
+           observed_epoch: ($b.observed_epoch // null),
+           windows: $windows,
+           unknown_windows: ($b.unknown_windows // []),
+           blocking_windows: $blocking,
+           resume_at: $resume,
+           thresholds: $thresholds,
+           stale: ($b.stale // false),
+           warnings: ($b.warnings // [])
+         }}
+       else {} end) as $providers0
+    | (if $has_wait and $provider != null and ($providers0 | has($provider) | not) then
+         $providers0 + {($provider): {
+           provider: $provider, status: "blocked", source: $source,
+           observed_at: $observed, windows: $windows, unknown_windows: [],
+           blocking_windows: $blocking, resume_at: $resume,
+           thresholds: $thresholds, stale: false, warnings: []
+         }}
+       else $providers0 end) as $providers
+    | (($b.blocked // false) == true
+       or ($b.eligibility // null) == "blocked"
+       or ($b.status // null) == "blocked"
+       or ($providers | [to_entries[] | select(.value.status == "blocked" or .value.status == "waiting_quota")] | length) > 0
+       or $has_wait) as $blocked
+    | (if ($b.eligibility // null) != null then $b.eligibility
+       elif $blocked then "blocked"
+       elif ($b.unknown // false) == true or ($b.status // null) == "unknown"
+            or ($providers | [to_entries[] | select(.value.status == "unknown")] | length) > 0 then "unknown"
+       else "eligible" end) as $eligibility
+    | (if $s.status == "waiting_quota" then "waiting_quota"
+       elif $blocked then "blocked"
+       elif $eligibility == "unknown" then "unknown"
+       else "ok" end) as $status
+    | (($b.warnings // []) | if type == "array" then . else [] end | unique) as $warnings
+    | ($b + {
+        enabled: (if ($b | has("enabled")) then $b.enabled
+                  elif ($kg | has("enabled")) then $kg.enabled else true end),
+        status: $status,
+        eligibility: $eligibility,
+        blocked: $blocked,
+        unknown: ($eligibility == "unknown"),
+        waiting_quota: $has_wait,
+        active_wait: ($s.status == "waiting_quota"),
+        provider: $provider,
+        kinds: (if ($wait_kinds | length) > 0 then $wait_kinds
+                elif ($b.kinds | type) == "array" and ($b.kinds | length) > 0 then $b.kinds
+                elif ($b.kind // null) != null then [$b.kind]
+                elif $provider != null then [$provider]
+                else [] end),
+        providers: $providers,
+        windows: $windows,
+        thresholds: $thresholds,
+        source: $source,
+        observed_at: $observed,
+        blocking_windows: $blocking,
+        resume_at: $resume,
+        resume_at_iso: $resume_iso,
+        context: (if $has_wait then ($wc.context // null) else ($b.context // null) end),
+        quota_wait: (if $has_wait then $w else null end),
+        warnings: $warnings
+      })'
 }
 
 # --- prompts -------------------------------------------------------------

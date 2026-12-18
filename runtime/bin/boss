@@ -15,6 +15,7 @@ while [ -L "$BOSS_SELF" ]; do
   esac
 done
 BOSS_LIB_DIR="$(cd "$(dirname "$BOSS_SELF")" && pwd -P)" || exit 1
+BOSS_CONFIG_CACHE_FILE="${TMPDIR:-/tmp}/boss-config-cache-$$-${RANDOM:-0}"
 # shellcheck source=./boss-lib.sh
 . "$BOSS_LIB_DIR/boss-lib.sh"
 # shellcheck disable=SC2034  # shared global, read by the library helpers
@@ -29,6 +30,9 @@ unset _boss_module BOSS_SELF BOSS_LINK BOSS_LIB_DIR
 release_project_lock_on_exit() {
   if [ -n "${BOSS_LOCK_PROJECT:-}" ]; then
     run_lock_release "$BOSS_LOCK_PROJECT" 2>/dev/null || true
+  fi
+  if [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ]; then
+    rm -f "$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
   fi
 }
 trap release_project_lock_on_exit EXIT
@@ -146,6 +150,18 @@ cmd_init() {
       printf '# effort = "high"\n'
       printf 'apply = "%s"\n\n' "$(apply_template_for "$kind")"
     done
+    printf '# Optional subscription quota guard (defaults shown; unknown data warns and allows work):\n'
+    printf '# [quota]\n'
+    printf '# enabled = true\n'
+    printf '# five_hour_stop_percent = 90\n'
+    printf '# week_stop_percent = 97\n'
+    printf '# poll_s = 60\n'
+    printf '# [quota.claude]\n'
+    printf '# five_hour_stop_percent = 90\n'
+    printf '# week_stop_percent = 97\n'
+    printf '# [quota.codex]\n'
+    printf '# five_hour_stop_percent = 90\n'
+    printf '# week_stop_percent = 97\n\n'
     detect_test_cmd_init "$project"
   } >"$config" || die_json "config_write" "cannot write $config"
   ensure_project_ignores "$project"

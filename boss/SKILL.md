@@ -4,7 +4,7 @@ description: Runs the autonomous OpenSpec change loop for a project from a short
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.0.0"
+  version: "2.1.0"
 ---
 
 # Boss – autonomous OpenSpec change loop
@@ -20,8 +20,18 @@ Each project has its own `boss.toml` at the project root. It is operator-owned
 and gitignored; the runtime never rewrites an existing file. There is no
 global `boss.toml`: create the project file with `boss init --project <path>`
 or write it yourself with `[roles]`, `[runners.<name>]`, minimal `[models]`
-metadata, `[tests]` command/timeout and an optional review role. Do not edit
-`boss.toml` during a change; `boss doctor` warns when it is tracked by Git.
+metadata, `[tests]` command/timeout, an optional review role and an optional
+`[quota]` table. Do not edit `boss.toml` during a change; `boss doctor` warns
+when it is tracked by Git.
+
+The optional `[quota]` table configures subscription quota monitoring for
+Claude Code and Codex runners: `enabled` (default true), thresholds
+`five_hour_stop_percent` (default 90) and `week_stop_percent` (default 97),
+`poll_s` (default 60) and optional `[quota.claude]` / `[quota.codex]` threshold
+overrides. A provider is blocked at or above a threshold before resets or when
+it reports a reached limit. Missing, malformed or stale quota data is
+`unknown`: work is allowed with a visible warning in status, journal and
+doctor, never treated as zero and never deadlocking the project.
 
 Every worker is a native Herdr tab started with `--kind codex`, `--kind claude`
 or `--kind opencode` from the project runner definition. Runner arguments carry the declared model, effort and optional args:
@@ -74,7 +84,7 @@ For the active change the runtime runs:
    start the next change without asking for approval. Stop when the operator
    requests it or no next concrete change can be derived.
 
-## Stop, resume and recovery
+## Stop, resume, recovery and quota waiting
 
 Request a stop with `boss stop`; the loop honours it at the next safe boundary
 and never in the middle of a commit, archive or merge. The paused state keeps
@@ -82,6 +92,19 @@ the active change, phase, branch, queue and journal inspectable. A crash or
 restart reads `.boss/state.json`, checks the recorded branch, and resumes the
 same active change at its recorded phase instead of creating a duplicate. A
 project-scoped run lock prevents two boss processes from driving one project.
+
+Quota gating runs before every worker start (including before a change branch
+is created) and after every worker turn settles, using the phase's runner kind
+for Claude Code and Codex. A blocked check records `waiting_quota` with the
+provider, blocking window, threshold and `resume_at`, creates no duplicate
+branch/tab/worker, preserves the active phase or pending queue position, and
+runs no tests, fix rounds, review or commit while blocked. `boss run` waits
+inside the same run for the reset and automatically resumes the same active
+change/phase or next queued change; no manual `boss resume` is required after a
+quota reset. `boss stop` during a wait ends it at the next check interval and
+leaves the waiting state inspectable for the next run. Unknown quota data warns
+and allows work rather than blocking; provider files and the legacy Claude
+`usage-guard.sh` hook are never modified by the runtime.
 
 ## Evidence rules for acceptance
 

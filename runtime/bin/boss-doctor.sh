@@ -127,6 +127,44 @@ cmd_doctor() {
       fi
     done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | to_entries[] | "\(.key)\t\(.value.kind // "")"')
 
+    local quota_kind quota_eval quota_status quota_hint quota_kinds quota_cfg
+    quota_cfg="$(config_quota_json "$project" "$cfg" 2>/dev/null || true)"
+    quota_kinds="$(printf '%s' "$cfg" | jq -r '[(.runners // {})[] | .kind // empty | select(. == "claude" or . == "codex")] | unique[]')"
+    while IFS= read -r quota_kind; do
+      [ -n "$quota_kind" ] || continue
+      quota_eval="$(quota_evaluate_kind_json "$project" "$quota_kind" "$quota_cfg" "" 2>/dev/null || true)"
+      if ! printf '%s' "$quota_eval" | jq -e 'type == "object"' >/dev/null 2>&1; then
+        doctor_add "quota_${quota_kind}" warn "cannot evaluate $quota_kind quota source; boss doctor changed no file"
+        continue
+      fi
+      local qstatus qelig qsource qobserved qstale qresume qhint qblockdesc qsummary
+      qelig="$(printf '%s' "$quota_eval" | jq -r '.eligibility // "unknown"')"
+      qstatus="$(printf '%s' "$quota_eval" | jq -r '.status // "unknown"')"
+      qsource="$(printf '%s' "$quota_eval" | jq -r '.source // "unknown"')"
+      qobserved="$(printf '%s' "$quota_eval" | jq -r '.observed_at // "never"')"
+      qstale="$(printf '%s' "$quota_eval" | jq -r '.stale // false')"
+      qresume="$(printf '%s' "$quota_eval" | jq -r '.resume_at_iso // .resume_at // "unknown"')"
+      if [ "$qelig" = "unknown" ] || [ "$qstatus" = "unknown" ]; then
+        qhint="$(printf '%s' "$quota_eval" | jq -r '(.warnings // [])[0] // "quota source is unavailable"')"
+        doctor_add "quota_${quota_kind}" warn "$qhint (source: $qsource; boss doctor changed no file)"
+      elif [ "$qstale" = "true" ]; then
+        qhint="$(printf '%s' "$quota_eval" | jq -r '(.warnings // [])[0] // "quota source is stale"')"
+        doctor_add "quota_${quota_kind}" warn "$qhint (observed $qobserved, source: $qsource; boss doctor changed no file)"
+      elif [ "$qelig" = "blocked" ]; then
+        qblockdesc="$(printf '%s' "$quota_eval" | jq -r '(.blocking_windows // []) | map("\(.window // "window") \(.used_percent // "?")% (threshold \(.threshold_percent // "?")%)") | join(", ")')"
+        doctor_add "quota_${quota_kind}" warn "quota is blocked: ${qblockdesc:-unknown window}; reset $qresume; source: $qsource; boss doctor changed no file"
+      else
+        qsummary="$(printf '%s' "$quota_eval" | jq -r '(.windows // {}) | "5h \(.five_hour.used_percent // "?")%, week \(.week.used_percent // "?")%"')"
+        doctor_add "quota_${quota_kind}" ok "source: $qsource; observed $qobserved; $qsummary; boss doctor changed no file"
+      fi
+    done <<< "$quota_kinds"
+    local usage_guard_path="$HOME/.claude/hooks/usage-guard.sh"
+    if [ -e "$usage_guard_path" ]; then
+      doctor_add usage_guard ok "legacy Claude hook present at $usage_guard_path (informational; boss does not modify it; retire or narrow it once boss quota handling is active)"
+    else
+      doctor_add usage_guard ok "no legacy Claude usage-guard.sh hook at $usage_guard_path (informational)"
+    fi
+
     if [ "$have_herdr" -eq 1 ] && [ -n "$kinds" ]; then
       for kind in $(printf '%s\n' $kinds | sort -u); do
         printf '%s\n' "$status_out" | grep -q "^$kind: current" || bad_kinds="$bad_kinds $kind"

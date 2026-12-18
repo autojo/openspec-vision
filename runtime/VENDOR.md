@@ -12,13 +12,16 @@ The runtime is licensed under the MIT license; see `LICENSE` in this directory.
 ## Current shape
 
 The 2.0.0 rewrite replaced the multi-transport/multi-worktree runtime with one
-serial autonomous loop and native Herdr worker tabs:
+serial autonomous loop and native Herdr worker tabs; 2.1.0 adds read-only
+subscription quota monitoring:
 
 - `bin/boss` is the dispatcher; command modules are `boss-apply.sh`,
   `boss-status.sh`, `boss-review.sh`, `boss-run.sh`, `boss-test.sh`,
   `boss-doctor.sh` and `boss-model.sh`, over shared helpers in `boss-lib.sh`.
 - `lib/boss_model.py` reads Claude/Codex session records and the OpenCode API;
-  `lib/boss_state.py` reads and edits the project queue and goal.
+  `lib/boss_state.py` reads and edits the project queue and goal;
+  `lib/boss_quota.py` reads Claude/Codex subscription quota sources read-only
+  and evaluates stop thresholds.
 - Project configuration is the gitignored `<project>/boss.toml`; there is no
   global configuration file or project registry.
 - Project state is `<project>/.boss/` (`state.json`, `journal.md`, `run.lock`).

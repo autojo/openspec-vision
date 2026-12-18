@@ -20,6 +20,254 @@ set_state_phase() {
   ' --arg p "$phase" --arg at "$(now_iso)"
 }
 
+# --- quota wait loop and gating -----------------------------------------
+
+quota_stop_during_wait() {
+  local project="$1" state active phase
+  rm -f "$(stop_file_for "$project")" 2>/dev/null || true
+  state="$(state_read_json "$project")"
+  active="$(printf '%s' "$state" | jq -r '.active_change // .active.change // empty')"
+  phase="$(printf '%s' "$state" | jq -r '.phase // empty')"
+  state_update "$project" '
+    .paused = true
+    | .stop_requested = false
+    | .status = "paused"
+    | .last_result = {
+        status: "stopped",
+        reason: "operator_stop",
+        active_change: (if $active == "" then null else $active end),
+        phase: (if $phase == "" then null else $phase end),
+        waiting_quota: (.quota_wait != null),
+        resume_at: (if (.quota_wait // null) != null then (.quota_wait.resume_at // null) else null end),
+        at: $at
+      }
+    | .updated_at = $at
+  ' --arg active "$active" --arg phase "$phase" --arg at "$(now_iso)"
+  journal_append "$project" "stop honoured while waiting for quota; paused with active change ${active:-none} phase ${phase:-none}"
+}
+
+# quota_wait_loop <project> -- own the in-process wait until the blocking
+# quota resets, re-probing on the configured poll/reset boundary and honouring
+# boss stop. Returns 0 when work may continue and 2 when stopped while waiting.
+quota_wait_loop() {
+  local project="$1" state wait_json kinds_json eval rc sleep_s remaining poll now resume chunk
+  local -a kinds=()
+  while :; do
+    if stop_requested_now "$project"; then
+      quota_stop_during_wait "$project"
+      return 2
+    fi
+    state="$(state_read_json "$project")"
+    wait_json="$(printf '%s' "$state" | jq -c '.quota_wait // null')"
+    [ "$wait_json" != "null" ] || return 0
+    kinds=()
+    kinds_json="$(printf '%s' "$wait_json" | jq -c '.kinds // ((.providers // []) + (if .provider != null then [.provider] else [] end)) | unique')"
+    while IFS= read -r kind; do
+      [ -n "$kind" ] && kinds+=("$kind")
+    done < <(printf '%s' "$kinds_json" | jq -r '.[]?')
+    now="$(quota_now_epoch)"
+    eval="$(QUOTA_CFG_JSON="$(config_quota_json "$project")" QUOTA_NOW_EPOCH="$now" quota_evaluate_kinds_json "$project" "${kinds[@]}")" || return 1
+    if [ "$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')" = "blocked" ]; then
+      state_update "$project" '
+        .quota = $q
+        | .quota_wait = ((.quota_wait // {}) + {
+            provider: ($q.provider // null),
+            providers: ($q.providers_blocked // []),
+            blocking_windows: ($q.blocking_windows // []),
+            windows: ($q.windows // {}),
+            thresholds: ($q.thresholds // {}),
+            source: ($q.source // null),
+            observed_at: ($q.observed_at // null),
+            observed_epoch: ($q.observed_epoch // null),
+            resume_at: ($q.resume_at // null),
+            resume_at_iso: ($q.resume_at_iso // null),
+            updated_at: $at
+          })
+        | .last_result = (.last_result // {}) + {
+            status: "waiting_quota",
+            provider: ($q.provider // null),
+            blocking_windows: ($q.blocking_windows // []),
+            resume_at: ($q.resume_at // null),
+            resume_at_iso: ($q.resume_at_iso // null),
+            at: $at
+          }
+        | .updated_at = $at
+      ' --argjson q "$eval" --arg at "$(now_iso)" 2>/dev/null || true
+      now="$(quota_now_epoch)"
+      resume="$(printf '%s' "$eval" | jq -r '.resume_at // empty')"
+      poll="$(printf '%s' "$eval" | jq -r '.thresholds.poll_s // 60')"
+      case "$poll" in ''|*[!0-9]*|0) poll=60 ;; esac
+      remaining=0
+      case "$resume" in
+        ''|*[!0-9.]*) remaining=0 ;;
+        *) remaining="$(python3 -c 'import math,sys; print(max(0, math.ceil(float(sys.argv[2])-float(sys.argv[1]))))' "$now" "$resume" 2>/dev/null || printf 0)" ;;
+      esac
+      if [ "$remaining" -gt 0 ] 2>/dev/null; then
+        chunk="$remaining"
+        [ "$chunk" -le "$poll" ] || chunk="$poll"
+      else
+        chunk="$poll"
+      fi
+      [ "$chunk" -ge 1 ] 2>/dev/null || chunk=1
+      sleep "$chunk" 8>&- 9>&- 2>/dev/null || sleep 1 8>&- 9>&-
+      continue
+    fi
+    # Eligible or unknown (unknown allows work with a warning): clear wait.
+    local ctx change phase provider reset old_resume status window_desc
+    ctx="$(printf '%s' "$wait_json" | jq -r '.context // "quota"')"
+    change="$(printf '%s' "$wait_json" | jq -r '.change // empty')"
+    phase="$(printf '%s' "$wait_json" | jq -r '.phase // empty')"
+    provider="$(printf '%s' "$wait_json" | jq -r '.provider // empty')"
+    reset="$(printf '%s' "$wait_json" | jq -r 'if .resume_at != null then (.resume_at | tostring) else "unknown" end')"
+    window_desc="$(printf '%s' "$wait_json" | jq -r '
+      (.blocking_windows // []) as $bw
+      | if ($bw | length) == 0 then
+          "window=unknown used=unknown% threshold=unknown% source=\(.source // "unknown")"
+        else ($bw | map("provider=\(.provider // "unknown") window=\(.window // "unknown") used=\(.used_percent // "unknown")% threshold=\(.threshold_percent // "unknown")% source=\(.source // "unknown")") | join("; "))
+        end')"
+    status="$(printf '%s' "$state" | jq -r 'if (.active_change // .active.change // "") != "" then "running" else "idle" end')"
+    state_update "$project" '
+      .quota = $q
+      | .quota_wait = null
+      | .paused = false
+      | .stop_requested = false
+      | .pause_reason = null
+      | .status = $status
+      | .quota_resume = (if $ctx == "post_turn" then {
+          context: $ctx, phase: (if $phase == "" then null else $phase end),
+          change: (if $change == "" then null else $change end), at: $at
+        } else null end)
+      | .last_result = {
+          status: "quota_resumed",
+          provider: (if $provider == "" then null else $provider end),
+          resume_at: $reset,
+          context: $ctx,
+          change: (if $change == "" then null else $change end),
+          phase: (if $phase == "" then null else $phase end),
+          at: $at
+        }
+      | .updated_at = $at
+    ' --argjson q "$eval" --arg status "$status" --arg ctx "$ctx" \
+      --arg change "$change" --arg phase "$phase" --arg provider "$provider" \
+      --arg reset "$reset" --arg at "$(now_iso)" 2>/dev/null || true
+    journal_append "$project" "quota resume: provider ${provider:-unknown} reset ${reset} resumed change ${change:-none} phase ${phase:-none} (context $ctx; $window_desc)"
+    if [ "$(printf '%s' "$eval" | jq -r '.eligibility // empty')" = "unknown" ]; then
+      journal_append "$project" "quota unknown for ${provider:-runner}; allowing work with a warning"
+    fi
+    return 0
+  done
+}
+
+# quota_preflight_for_runner <project> <runner-json> <context> <change> <phase>
+# -- gate a worker start. Returns 0 eligible/unknown, 3 resumed after a quota
+# wait, 2 stopped while waiting, 1 error.
+quota_preflight_for_runner() {
+  local project="$1" runner="$2" context="$3" change="$4" phase="$5"
+  local kind eval elig rc
+  kind="$(quota_runner_kind "$runner")"
+  case "$kind" in
+    claude|codex) ;;
+    *) return 0 ;;
+  esac
+  eval="$(quota_evaluate_kinds_json "$project" "$kind")" || return 1
+  quota_record_state "$project" "$eval"
+  elig="$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')"
+  case "$elig" in
+    blocked)
+      quota_pause_state "$project" "$eval" "$context" "$change" "$phase" ""
+      quota_journal_pause "$project" "$eval" "$context" "$change" "$phase"
+      quota_wait_loop "$project"
+      rc=$?
+      [ "$rc" -eq 2 ] && return 2
+      [ "$rc" -eq 0 ] || return 1
+      return 3
+      ;;
+    unknown)
+      journal_append "$project" "quota unknown for ${kind:-runner}; allowing work with a warning"
+      return 0
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+# quota_post_turn_gate <project> <kind> <change> <phase> -- finish ownership
+# bookkeeping and check the worker runner's quota before advancing. Returns 0
+# eligible/unknown, 3 resumed after a wait, 2 stopped, 1 error.
+quota_post_turn_gate() {
+  local project="$1" kind="$2" change="$3" phase="$4"
+  local eval elig rc
+  case "$kind" in
+    claude|codex) ;;
+    *) return 0 ;;
+  esac
+  state_finish_worker_turn "$project"
+  eval="$(quota_evaluate_kinds_json "$project" "$kind")" || return 1
+  quota_record_state "$project" "$eval"
+  elig="$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')"
+  case "$elig" in
+    blocked)
+      quota_pause_state "$project" "$eval" "post_turn" "$change" "$phase" ""
+      quota_journal_pause "$project" "$eval" "post_turn" "$change" "$phase"
+      quota_wait_loop "$project"
+      rc=$?
+      [ "$rc" -eq 2 ] && return 2
+      [ "$rc" -eq 0 ] || return 1
+      return 3
+      ;;
+    unknown)
+      journal_append "$project" "quota unknown after worker turn for ${kind:-runner}; allowing next step with a warning"
+      state_update "$project" '.quota_resume = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+      return 0
+      ;;
+    *)
+      state_update "$project" '.quota_resume = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+      return 0
+      ;;
+  esac
+}
+
+# quota_manual_block <project> <runner-json> <context> <change> <phase> -- for
+# manual worker commands: write waiting_quota and return 0 when blocked, 1 when
+# the worker may start.
+quota_manual_block() {
+  local project="$1" runner="$2" context="$3" change="$4" phase="${5:-}"
+  local kind eval elig
+  kind="$(quota_runner_kind "$runner")"
+  case "$kind" in
+    claude|codex) ;;
+    *) return 1 ;;
+  esac
+  eval="$(quota_evaluate_kinds_json "$project" "$kind")" || return 1
+  quota_record_state "$project" "$eval"
+  elig="$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')"
+  if [ "$elig" = "blocked" ]; then
+    quota_pause_state "$project" "$eval" "$context" "$change" "$phase" "$change"
+    quota_journal_pause "$project" "$eval" "$context" "$change" "$phase"
+    return 0
+  fi
+  if [ "$elig" = "unknown" ]; then
+    journal_append "$project" "quota unknown for ${kind:-runner}; allowing work with a warning"
+  fi
+  return 1
+}
+
+quota_manual_blocked_json() {
+  local project="$1" change="${2:-}" state wait
+  state="$(state_read_json "$project")"
+  wait="$(printf '%s' "$state" | jq -c '.quota_wait // {}')"
+  jq -nc --arg project "$project" --arg change "$change" --argjson w "$wait" \
+    '{project: $project,
+      change: (if $change == "" then null else $change end),
+      status: "waiting_quota", waiting_quota: true,
+      provider: ($w.provider // null),
+      blocking_windows: ($w.blocking_windows // []),
+      resume_at: ($w.resume_at // null),
+      resume_at_iso: ($w.resume_at_iso // null),
+      context: ($w.context // null), phase: ($w.phase // null)}'
+}
+
 pause_change() {
   local project="$1" reason="$2" result_json="${3:-null}"
   state_update "$project" '
@@ -244,14 +492,31 @@ cmd_run() {
   if [ -z "$outcome" ]; then
     ensure_project_ignores "$project"
     # Starting a run clears an operator pause/stop from a previous invocation;
-    # the active change (if any) resumes at its recorded phase.
+    # the active change (if any) resumes at its recorded phase. A persisted
+    # waiting_quota state is not cleared before its quota is re-probed.
     rm -f "$(stop_file_for "$project")" 2>/dev/null || true
     if [ ! -f "$(state_file_for "$project")" ]; then
       state_update "$project" '{status: "running", paused: false, stop_requested: false, active_change: null, phase: null, updated_at: $at}' --arg at "$(now_iso)"
+      journal_append "$project" "loop run started"
     else
-      state_update "$project" '.paused = false | .stop_requested = false | .status = (if (.active_change // .active.change // "") == "" then "idle" else "running" end) | .updated_at = $at' --arg at "$(now_iso)"
+      local quota_wait_pending=false quota_wait_rc=0
+      if printf '%s' "$project_state" | jq -e '.quota_wait != null' >/dev/null 2>&1; then
+        quota_wait_pending=true
+        state_update "$project" '.paused = false | .stop_requested = false | .updated_at = $at' --arg at "$(now_iso)"
+      else
+        state_update "$project" '.paused = false | .stop_requested = false | .status = (if (.active_change // .active.change // "") == "" then "idle" else "running" end) | .updated_at = $at' --arg at "$(now_iso)"
+      fi
+      journal_append "$project" "loop run started"
+      if [ "$quota_wait_pending" = "true" ]; then
+        quota_wait_loop "$project"
+        quota_wait_rc=$?
+        if [ "$quota_wait_rc" -eq 2 ]; then
+          outcome="stopped"
+        elif [ "$quota_wait_rc" -ne 0 ]; then
+          die_json "quota_wait_failed" "could not resume persisted quota wait for $project"
+        fi
+      fi
     fi
-    journal_append "$project" "loop run started"
   fi
 
   while [ -z "$outcome" ]; do
@@ -307,6 +572,17 @@ cmd_run() {
         else die_json "base_branch_unknown" "cannot determine a base branch in $project"
         fi
       fi
+      local pre_plan_runner pre_rc
+      pre_plan_runner="$(resolve_role_runner "$project" plan "")" || exit 1
+      quota_preflight_for_runner "$project" "$pre_plan_runner" "pre_start" "$next" "explore"
+      pre_rc=$?
+      if [ "$pre_rc" -eq 2 ]; then
+        outcome="stopped"
+        break
+      fi
+      if [ "$pre_rc" -ne 0 ] && [ "$pre_rc" -ne 3 ]; then
+        exit 1
+      fi
       branch="$(git_ensure_change_branch "$project" "$next" "$base")" || exit 1
       local started
       started="$(now_iso)"
@@ -330,6 +606,7 @@ cmd_run() {
         | .last_review = null
         | .model = null
         | .next_change = null
+        | .quota_resume = null
         | .active = {
             change: $change, phase: "explore", branch: $branch, base_branch: $base,
             started_at: $started, worker: null, last_test: null, last_review: null,
@@ -375,9 +652,26 @@ cmd_run() {
       phase="$(printf '%s' "$project_state" | jq -r '.phase // "explore"')"
       case "$phase" in
         explore)
-          local plan_runner model_result
+          local plan_runner model_result gate_rc
           plan_runner="$(resolve_role_runner "$project" plan "")" || exit 1
+          quota_preflight_for_runner "$project" "$plan_runner" "pre_start" "$active" "explore"
+          gate_rc=$?
+          if [ "$gate_rc" -eq 2 ]; then
+            outcome="stopped"
+            stop_loop=1
+            break
+          fi
+          if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
           model_result="$(exec 8>&-; run_exploration "$project" "$active" "$plan_runner" "$branch")" || exit 1
+          quota_post_turn_gate "$project" "$(quota_runner_kind "$plan_runner")" "$active" "explore"
+          gate_rc=$?
+          if [ "$gate_rc" -eq 2 ]; then
+            outcome="stopped"
+            stop_loop=1
+            break
+          fi
+          if [ "$gate_rc" -eq 1 ]; then exit 1; fi
+          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -403,11 +697,28 @@ cmd_run() {
           journal_append "$project" "exploration complete for $active; starting apply"
           ;;
         apply)
-          local apply_prompt test_cmd model_result
+          local apply_prompt test_cmd model_result gate_rc
           apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+          quota_preflight_for_runner "$project" "$apply_runner" "pre_start" "$active" "apply"
+          gate_rc=$?
+          if [ "$gate_rc" -eq 2 ]; then
+            outcome="stopped"
+            stop_loop=1
+            break
+          fi
+          if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
           test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
           apply_prompt="$(compose_apply_prompt "$project" "$active" "$apply_runner" "$branch" "$test_cmd")"
           model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt")" || exit 1
+          quota_post_turn_gate "$project" "$(quota_runner_kind "$apply_runner")" "$active" "apply"
+          gate_rc=$?
+          if [ "$gate_rc" -eq 2 ]; then
+            outcome="stopped"
+            stop_loop=1
+            break
+          fi
+          if [ "$gate_rc" -eq 1 ]; then exit 1; fi
+          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -451,12 +762,29 @@ cmd_run() {
               break
             fi
             apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+            quota_preflight_for_runner "$project" "$apply_runner" "pre_start" "$active" "test"
+            local gate_rc=$?
+            if [ "$gate_rc" -eq 2 ]; then
+              outcome="stopped"
+              stop_loop=1
+              break
+            fi
+            if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
             test_tail="$(test_output_tail "$(printf '%s' "$test_out" | jq -r '.log')" 40)"
             local fix_prompt
             fix_prompt="$(compose_test_fix_prompt "$active" "$test_result" "$test_count" "$test_tail" "$(printf '%s' "$test_out" | jq -r '.command')")"
             journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1)))"
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
+            quota_post_turn_gate "$project" "$(quota_runner_kind "$apply_runner")" "$active" "test"
+            gate_rc=$?
+            if [ "$gate_rc" -eq 2 ]; then
+              outcome="stopped"
+              stop_loop=1
+              break
+            fi
+            if [ "$gate_rc" -eq 1 ]; then exit 1; fi
             state_update "$project" '.apply_fix_rounds = ((.apply_fix_rounds // 0) + 1) | .updated_at = $at' --arg at "$(now_iso)"
+            if [ "$gate_rc" -eq 3 ]; then continue; fi
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -497,7 +825,24 @@ cmd_run() {
             continue
           fi
           review_runner="$(resolve_role_runner "$project" review "$review_name")" || exit 1
+          quota_preflight_for_runner "$project" "$review_runner" "pre_start" "$active" "review"
+          local gate_rc=$?
+          if [ "$gate_rc" -eq 2 ]; then
+            outcome="stopped"
+            stop_loop=1
+            break
+          fi
+          if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
           review_out="$(exec 8>&-; review_worker_turn "$project" "$active" "$review_runner")" || exit 1
+          quota_post_turn_gate "$project" "$(quota_runner_kind "$review_runner")" "$active" "review"
+          gate_rc=$?
+          if [ "$gate_rc" -eq 2 ]; then
+            outcome="stopped"
+            stop_loop=1
+            break
+          fi
+          if [ "$gate_rc" -eq 1 ]; then exit 1; fi
+          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -525,11 +870,31 @@ cmd_run() {
               break
             fi
             apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+            quota_preflight_for_runner "$project" "$apply_runner" "pre_start" "$active" "review"
+            gate_rc=$?
+            if [ "$gate_rc" -eq 2 ]; then
+              outcome="stopped"
+              stop_loop=1
+              break
+            fi
+            if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
             local finding_text fix_prompt
             finding_text="$(printf '%s' "$review_findings" | jq -r '.[]? | if type == "string" then . else tostring end')"
             fix_prompt="$(compose_review_fix_prompt "$active" "$finding_text")"
             journal_append "$project" "returning review findings for $active to the apply worker"
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
+            quota_post_turn_gate "$project" "$(quota_runner_kind "$apply_runner")" "$active" "review"
+            gate_rc=$?
+            if [ "$gate_rc" -eq 2 ]; then
+              outcome="stopped"
+              stop_loop=1
+              break
+            fi
+            if [ "$gate_rc" -eq 1 ]; then exit 1; fi
+            if [ "$gate_rc" -eq 3 ]; then
+              set_state_phase "$project" test
+              continue
+            fi
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -585,6 +950,7 @@ cmd_run() {
             | .status = "idle"
             | .paused = false
             | .stop_requested = false
+            | .quota_resume = null
             | .derived_from_goal = false
             | .next_change = (if $n == "" then null else $n end)
             | .last_result = $r
@@ -616,7 +982,7 @@ cmd_run() {
     break
   done
 
-  local final_state final_status active_out phase_out branch_out next_out
+  local final_state final_status active_out phase_out branch_out next_out final_cfg final_quota
   final_state="$(state_read_json "$project")"
   final_status="$(printf '%s' "$final_state" | jq -r '.status // "idle"')"
   active_out="$(printf '%s' "$final_state" | jq -r '.active_change // .active.change // empty')"
@@ -627,6 +993,8 @@ cmd_run() {
     next_out=""
   fi
   [ -n "$next_out" ] || next_out="$(next_change_for_excluding "$project" "$active_out")"
+  final_cfg="$(config_json "$project" 2>/dev/null || printf '{}')"
+  final_quota="$(quota_overview_json "$project" "$final_state" "$final_cfg" 2>/dev/null || printf '{}')"
   journal_append "$project" "loop run ended: ${outcome:-done}"
   run_lock_release "$project"
   jq -nc --arg project "$project" --arg status "$final_status" \
@@ -634,6 +1002,7 @@ cmd_run() {
     --arg branch "$branch_out" --arg next "$next_out" \
     --argjson archived "$archived_json" \
     --argjson s "$final_state" \
+    --argjson quota "$final_quota" \
     '{project: $project, status: $status, outcome: $outcome,
       paused: ($s.paused // false),
       active_change: (if $active == "" then null else $active end),
@@ -644,6 +1013,11 @@ cmd_run() {
       last_review: ($s.last_review // null),
       last_result: ($s.last_result // null),
       model: ($s.model // null),
+      quota: $quota,
+      waiting_quota: ($quota.waiting_quota // false),
+      resume_at: ($quota.resume_at // null),
+      resume_at_iso: ($quota.resume_at_iso // null),
+      quota_wait: ($quota.quota_wait // null),
       next_change: (if $next == "" then null else $next end),
       archived: $archived, changes_archived: $archived}'
 }

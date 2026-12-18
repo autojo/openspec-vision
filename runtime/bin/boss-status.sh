@@ -3,7 +3,7 @@
 # boss-status -- status, queue, goal and journal views.
 
 status_build_json() {
-  local project="$1" cfg state queue goal journal_file journal_text journal_tail active_change next_change derived
+  local project="$1" cfg state queue goal journal_file journal_text journal_tail active_change next_change derived quota_json
   cfg="$(config_json "$project")" || return 1
   state="$(state_read_json "$project")"
   queue="$(queue_list_json "$project")"
@@ -14,6 +14,8 @@ status_build_json() {
     journal_text="$(cat "$journal_file" 2>/dev/null || true)"
   fi
   journal_tail="$(printf '%s\n' "$journal_text" | awk 'NF' | tail -n 20)"
+  quota_json="$(quota_overview_json "$project" "$state" "$cfg" 2>/dev/null || printf '{}')"
+  [ -n "$quota_json" ] || quota_json='{}'
   active_change="$(printf '%s' "$state" | jq -r '.active_change // .active.change // .change // empty')"
   next_change="$(printf '%s' "$queue" | jq -r --arg a "$active_change" '
     [ .[] | select(.change != $a) | select(.status == "pending" or .status == "active") | .change ] | .[0] // empty')"
@@ -30,7 +32,7 @@ status_build_json() {
   jq -nc --arg project "$project" --argjson cfg "$cfg" --argjson s "$state" \
     --argjson queue "$queue" --arg goal "$goal" --arg journal_text "$journal_text" \
     --arg journal_tail "$journal_tail" --arg next_change "$next_change" \
-    --argjson lock_held "$lock_held" '
+    --argjson lock_held "$lock_held" --argjson quota "$quota_json" '
     ($s.active_change // $s.active.change // $s.change // null) as $active
     | ($s.phase // $s.active.phase // null) as $phase
     | ($s.branch // $s.active.branch // null) as $branch
@@ -52,6 +54,11 @@ status_build_json() {
         last_review: $last_review,
         last_result: ($s.last_result // null),
         model: ($s.model // $worker.model // null),
+        quota: $quota,
+        waiting_quota: ($quota.waiting_quota // false),
+        resume_at: ($quota.resume_at // null),
+        resume_at_iso: ($quota.resume_at_iso // null),
+        quota_wait: ($quota.quota_wait // null),
         next_change: (if $next_change == "" then null else $next_change end),
         goal: (if $goal == "" then null else $goal end),
         queue: $queue,
@@ -112,6 +119,30 @@ cmd_status() {
         (if .last_review.model then " by \(.last_review.model)" else "" end) +
         (if (.last_review.model_status // "") != "" then " (\(.last_review.model_status))" else "" end) end
      else "last review: -" end),
+    (if (.quota // null) != null then
+      (
+        ((if ((.quota.providers // {}) | length) > 0 then .quota.providers
+          elif (.quota.provider // null) != null then {(.quota.provider): {status: (.quota.status // "unknown"), windows: (.quota.windows // {})}}
+          else {} end)
+         | to_entries[]
+         | (if (.value.windows.five_hour.used_percent // null) != null then ((.value.windows.five_hour.used_percent | tostring) + "%") else "unknown" end) as $u5
+         | (if (.value.windows.week.used_percent // null) != null then ((.value.windows.week.used_percent | tostring) + "%") else "unknown" end) as $uw
+         | "quota \(.key): \(.value.status // "unknown") (5h \($u5), week \($uw))"),
+        (if (.quota.quota_wait // null) != null then
+           (.quota.quota_wait.blocking_windows // []) as $bw
+           | if ($bw | length) > 0 then
+               "quota wait: " + ($bw | map(
+                 ((.provider // "unknown") | tostring) + " " + ((.window // "unknown") | tostring) + " " +
+                 (if .used_percent != null then ((.used_percent | tostring) + "%") else "unknown%" end) +
+                 " (threshold \(.threshold_percent // "unknown")%)"
+               ) | join(", ")) + " until " + ((.quota.resume_at_iso // .quota.resume_at // "unknown") | tostring)
+             else
+               "quota wait: " + ((.quota.provider // "unknown") | tostring) + " until " + ((.quota.resume_at_iso // .quota.resume_at // "unknown") | tostring)
+             end
+         else empty end),
+        ((.quota.warnings // [])[] | "quota warning: \(.)")
+      )
+     else empty end),
     "next change: \(.next_change // "-")",
     (if .goal != null then "goal: \(.goal)" else "goal: -" end),
     (if (.queue | length) > 0 then

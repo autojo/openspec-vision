@@ -74,13 +74,15 @@ review_write_findings() {
 # reviewer for the committed HEAD, wait, verify its model and read the verdict.
 review_worker_turn() {
   local project="$1" change="$2" runner="$3"
-  local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round findings_json result file md prompt
+  local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round findings_json result file md prompt resume_note
   sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$sha" ] || sha="unknown"
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   IFS=$'\t' read -r file md <<<"$(review_files_for "$project" "$sha")"
   mkdir -p "$project/reviews" 2>/dev/null || true
   prompt="$(review_prompt_for "$change" "$project" "$sha" "${file#"$project"/}" "${md#"$project"/}")"
+  resume_note="$(quota_resume_note_for "$project" "review")"
+  if [ -n "$resume_note" ]; then prompt="$prompt"$'\n'"$resume_note"; fi
   agent="$(role_agent_name review "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" review review "$runner" "review-$(normalize_name "$change")" "$agent" "$project")" || exit 1
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
@@ -172,6 +174,12 @@ cmd_review() {
       return 0
     fi
     runner="$(resolve_role_runner "$project" review "$configured")" || exit 1
+  fi
+  if quota_manual_block "$project" "$runner" "pre_start" "$change" "review"; then
+    quota_manual_blocked_json "$project" "$change" | jq -c --arg kind "$(printf '%s' "$runner" | jq -r '.kind')" \
+      --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg sub "$sub" \
+      '. + {role: "review", kind: $kind, runner: $runner, agent: ("review-" + (.change // "")), verdict: null, findings: []}'
+    return 0
   fi
   verdict="$(exec 8>&-; review_worker_turn "$project" "$change" "$runner")" || exit 1
   if [ "$sub" = "start" ]; then
