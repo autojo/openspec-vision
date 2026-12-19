@@ -108,9 +108,9 @@ log or failure summary instead of archiving.
 
 When the project configuration defines a review runner, the boss SHALL run an
 independent review of the committed change after green tests and before
-archive. Review findings SHALL go back to the applying worker; the review SHALL
-repeat until clean. When no review runner is configured, green tests SHALL be
-sufficient to archive.
+archive. Review findings SHALL go back to the applying worker and the review
+SHALL repeat until clean or the configured review limit is reached. When no
+review runner is configured, green tests SHALL be sufficient to archive.
 
 #### Scenario: Configured review finds an issue
 
@@ -189,3 +189,328 @@ for a quota reset and SHALL NOT create a duplicate change.
 
 - **WHEN** quota is blocked before a change or phase starts
 - **THEN** the loop does not create a second branch, worker tab or duplicate active change
+
+### Requirement: OpenCode worker settlement and prompt delivery
+
+The runtime SHALL record an OpenCode worker's OpenCode session id, backfill it
+when a reused worker lacks one, and wait on that session's timing record before
+advancing past a worker turn. Herdr's `idle` status alone SHALL NOT count as
+settled for an OpenCode worker, and an `agent_prompt_stalled` response SHALL be
+retried or verified by delivery tag or session activity before it is reported
+as `prompt_failed`.
+
+#### Scenario: Session id is backfilled
+
+- **WHEN** a reused OpenCode worker has no recorded session id but the OpenCode
+  session list shows its session for the project directory
+- **THEN** the runtime stores the session id and uses the session timing API
+  for the turn instead of the Herdr fallback
+
+#### Scenario: Turn settles before the test gate
+
+- **WHEN** an OpenCode apply worker is still editing or running tests
+- **THEN** the boss waits for that session turn to finish before it starts the
+  test gate or sends the next prompt
+
+#### Scenario: Stalled prompt response is verified
+
+- **WHEN** Herdr returns `agent_prompt_stalled` for an OpenCode prompt
+- **THEN** the runtime accepts the prompt only after the delivery tag is
+  visible or the session turn advances within the grace period, and otherwise
+  pauses with `prompt_failed` after finishing the ownership snapshot
+
+#### Scenario: Session cannot be resolved
+
+- **WHEN** a real OpenCode worker turn cannot be bound to a readable session
+  and no safe settle signal exists
+- **THEN** the boss pauses with a named result instead of advancing to the
+  next phase while the worker may still be running
+
+### Requirement: Worker ownership follows the settled turn
+
+The ownership snapshot for a worker turn SHALL be finished only after the
+worker has actually settled, so edits made during that turn are recorded in
+the active change's owned paths and fingerprints. A failed prompt or settle
+SHALL finish the snapshot before pausing.
+
+#### Scenario: Late worker edits stay owned
+
+- **WHEN** an apply worker edits files after a prompt was accepted and before
+  it settles
+- **THEN** `state_finish_worker_turn` records those paths as owned and a later
+  resume does not pause with `dirty_workspace` for them
+
+#### Scenario: Prompt failure preserves ownership
+
+- **WHEN** prompt delivery fails after the turn baseline was recorded
+- **THEN** the runtime finishes the worker turn before pausing with
+  `prompt_failed`
+
+### Requirement: Worker model and session state are role-scoped
+
+Model verification and session updates SHALL update the record of the worker
+role that ran the turn. They SHALL NOT overwrite another role's worker record
+or point `.worker` at one role while storing another role's model or session.
+
+#### Scenario: Apply verification leaves review intact
+
+- **WHEN** an apply prompt finishes and model verification runs
+- **THEN** the apply worker's model/session is updated and the recorded review
+  worker model, session and role remain unchanged
+
+### Requirement: Resumable test-fix budget
+
+The test-fix budget SHALL count consecutive failed test-fix attempts within the
+current budget window. It SHALL reset after a green test gate, a commit or a new
+change. When the limit is reached the boss SHALL pause with `tests_failed`
+before sending another fix prompt, preserving the failure and the workspace.
+
+#### Scenario: Green gate resets the counter
+
+- **WHEN** a change previously failed the gate, then a fix attempt makes the
+  gate green
+- **THEN** the test-fix counter is reset so a later failure starts a fresh budget
+
+#### Scenario: Limit pauses before another fix
+
+- **WHEN** consecutive failed test-fix attempts reach the effective limit
+- **THEN** the boss pauses with `tests_failed` without sending another fix prompt
+
+#### Scenario: Resume continues a test-fix pause
+
+- **WHEN** the operator resumes a loop paused with `tests_failed`
+- **THEN** the boss starts a fresh budget window and sends the stored test
+  failure to the apply worker instead of re-running the gate and pausing again
+  with an exhausted counter
+
+### Requirement: Resumable review rounds
+
+Review rounds SHALL be counted per reviewed commit and budget window, not per
+review invocation on the same commit. When a review reports findings at the
+limit, the boss SHALL retain those findings and pause with `review_findings`
+without losing the pending fix work. An explicit resume SHALL deliver the
+stored findings to the apply worker under a fresh budget window rather than
+re-reviewing the same commit and pausing again immediately.
+
+#### Scenario: Same commit is not counted twice
+
+- **WHEN** a review of a commit is repeated without a new commit
+- **THEN** it does not consume another review round or trigger an immediate
+  limit pause on resume
+
+#### Scenario: Findings at the limit are preserved
+
+- **WHEN** the review limit is reached with findings
+- **THEN** the boss records the findings and pauses with `review_findings`
+
+#### Scenario: Resume delivers pending findings
+
+- **WHEN** the operator resumes a loop paused with `review_findings`
+- **THEN** the apply worker receives the stored findings under a fresh budget
+  window and the loop continues to test, commit and review
+
+#### Scenario: Review limit still stops repeated findings
+
+- **WHEN** finding rounds in the current window reach the effective review
+  limit again after a resume
+- **THEN** the boss pauses again with `review_findings`
+
+### Requirement: Budget stops report limits and window counters
+
+Journal, status and `boss run --json` output SHALL report the effective
+test-fix and review limits and the current window counters so an operator can
+tell an intended hard stop from a runtime failure.
+
+#### Scenario: Budget stop is visible
+
+- **WHEN** the boss pauses with `tests_failed` or `review_findings`
+- **THEN** the journal and status name the effective limit that was reached
+  and the counter value
+
+### Requirement: Operator request on actionable pauses
+
+When the loop pauses on an operator-actionable stop, the runtime SHALL persist one pending request in project state and show it in the journal, `boss status`, `boss request` and `boss run` output. The request SHALL carry id, stop kind, active change, phase, reason, stop-specific context and choices. Quota waits, operator stops, `no_next_change` and normal autonomous work SHALL NOT create a request.
+
+#### Scenario: Budget pause creates a request
+
+- **WHEN** the test-fix or review budget window is exhausted and the loop pauses
+- **THEN** state records a pending operator request naming the stop kind, active change, phase, reached window counter and effective limit, and the journal and run output show the request id and choices
+
+#### Scenario: Non-budget actionable stop creates a request
+
+- **WHEN** the loop pauses with `dirty_workspace`, `model_mismatch`, `prompt_failed`, `worker_settle_unavailable`, `worker_settle_timeout`, `archive_failed`, `artifacts_missing`, `review_unverifiable` or `snapshot_error`
+- **THEN** state records a pending operator request with the stop context and tailored choices
+
+#### Scenario: Non-actionable states create no request
+
+- **WHEN** the loop waits for quota, honours `boss stop`, reports `no_next_change`, or advances normal explore/apply/test/review/archive work
+- **THEN** no operator request is created
+
+#### Scenario: Repeated status does not duplicate the request
+
+- **WHEN** an actionable stop is already pending and status or request views are read
+- **THEN** the same request id and choices remain and no second request is created
+
+### Requirement: Tailored operator request choices
+
+A budget-pause request SHALL offer `continue` (fresh window at configured limits), `continue-extra` with a positive `--extra-rounds` value (extra rounds for this occurrence) and `inspect` (stay paused). Other actionable requests SHALL offer `retry` and `inspect`. Each choice SHALL include a stop-specific description, and the request SHALL name the `boss answer` command and that `boss resume` consumes it.
+
+#### Scenario: Test-fix budget choices
+
+- **WHEN** the operator views a `tests_failed` request
+- **THEN** the choices are `continue`, `continue-extra` with `--extra-rounds <n>` and `inspect`, and the request names the configured and reached limits
+
+#### Scenario: Review budget choices
+
+- **WHEN** the operator views a `review_findings` request
+- **THEN** the choices are `continue`, `continue-extra` with `--extra-rounds <n>` and `inspect`, and the request names the configured and reached review limits
+
+#### Scenario: Dirty workspace choices
+
+- **WHEN** the operator views a `dirty_workspace` request
+- **THEN** the choices are `retry` after cleaning or committing the listed unrelated paths and `inspect`, and the request includes the dirty paths
+
+#### Scenario: Model mismatch and prompt failure choices
+
+- **WHEN** the operator views a `model_mismatch`, `prompt_failed` or worker-settle request
+- **THEN** the choices are `retry` after fixing the cause and `inspect`, and the request includes the stop reason and phase
+
+### Requirement: Operator request answer interface
+
+The runtime SHALL provide `boss request` to read the pending request and `boss answer <request-id> <choice> [--extra-rounds <n>]` to validate and record the operator's decision without starting a run or modifying `boss.toml`. Invalid or conflicting answers SHALL fail with named errors and leave state unchanged; repeating the same answer SHALL succeed idempotently. No runtime path SHALL answer for the operator.
+
+#### Scenario: Answer is recorded
+
+- **WHEN** the operator runs `boss answer <id> continue` for a pending budget request
+- **THEN** state records the answer with its source and does not publish another change or start work until `boss resume`
+
+#### Scenario: Extra rounds are validated
+
+- **WHEN** the operator runs `boss answer <id> continue-extra` without `--extra-rounds` or with `0`, a negative value or a non-integer
+- **THEN** the command fails with `invalid_extra_rounds` and leaves the pending request unchanged
+
+#### Scenario: Answer is idempotent
+
+- **WHEN** the operator repeats the same answer for the same pending request
+- **THEN** the command succeeds without changing the recorded decision, while a different answer fails with `request_already_answered`
+
+#### Scenario: Stale request id is rejected
+
+- **WHEN** the operator answers with an id other than the current pending request id or when no request is pending
+- **THEN** the command fails with `request_not_found` or `no_pending_request` and leaves state unchanged
+
+#### Scenario: Choice is validated for the stop
+
+- **WHEN** the operator answers a non-budget request with `continue`, a budget request with an unsupported token, or supplies `--extra-rounds` with a choice that does not take it
+- **THEN** the command fails with `invalid_request_choice` and leaves the pending request unchanged
+
+### Requirement: Per-occurrence budget continuation
+
+A budget answer SHALL affect only that occurrence and SHALL NOT modify `boss.toml`, environment variables, another project or a later change. `continue` SHALL clear any override and reset the window to configured limits; `continue-extra --extra-rounds <n>` SHALL keep the counter and grant exactly `n` more rounds in this window. Overrides SHALL expire with the window and status, journal and run JSON SHALL report base, extra and effective limits.
+
+#### Scenario: Continue starts a fresh configured window
+
+- **WHEN** the operator answers a `tests_failed` or `review_findings` request with `continue`
+- **THEN** the relevant window counter resets, any per-occurrence extra is cleared, the effective limit equals the configured limit, and the stored test failure or findings are dispatched without re-running the gate or review
+
+#### Scenario: Continue-extra adds rounds for this window
+
+- **WHEN** the operator answers a budget request with `continue-extra --extra-rounds 2` while the configured limit is 3 and the window reached 3
+- **THEN** the window continues with effective limit 5 without resetting its counter or editing `boss.toml`, the stored pending fix is dispatched, and status and journal report base 3, extra 2, effective 5 and the request id
+
+#### Scenario: Extra budget expires with the window
+
+- **WHEN** a window with a per-occurrence extra ends or reaches its effective limit again
+- **THEN** the extra is cleared, no later window or change inherits it, and a new budget pause creates a request based on the configured limits
+
+#### Scenario: Config stays operator-owned
+
+- **WHEN** any operator request is answered with any choice
+- **THEN** the project `boss.toml` is unchanged and environment overrides only apply to the process that sets them
+
+### Requirement: Pending request resume, stop and restart semantics
+
+A pending request SHALL persist across restart. Plain `boss run` with an unresolved request SHALL do no work and return paused with outcome `pending_operator_request` and the request. Explicit `boss resume` SHALL consume the decision or record the stop's default (`continue` for budget, `retry` otherwise). `boss stop` SHALL cancel a pending request without starting work. Request ids SHALL be idempotent across restart.
+
+#### Scenario: Plain run surfaces the pending request
+
+- **WHEN** `boss run` starts while an unanswered or answered-but-unconsumed request is pending
+- **THEN** it changes no work state, runs no gate or worker and returns paused with outcome `pending_operator_request` and the pending request
+
+#### Scenario: Resume consumes an answered budget decision
+
+- **WHEN** the operator runs `boss resume` after answering `continue` or `continue-extra`
+- **THEN** the pending request is cleared with its decision recorded, the stored pending fix is dispatched under the resolved window, and the loop continues or asks again if the window is exhausted again
+
+#### Scenario: Resume consumes an answered retry or inspect
+
+- **WHEN** the operator runs `boss resume` after answering `retry` on a non-budget stop
+- **THEN** the pending request is cleared and the paused phase retries; when the answer is `inspect`, the loop stays paused with outcome `operator_inspect`
+
+#### Scenario: Explicit resume preserves old default behaviour
+
+- **WHEN** the operator runs `boss resume` on a pending unanswered budget request
+- **THEN** the runtime records source `resume` with choice `continue`, starts a fresh configured window and dispatches the stored fix as before, without requiring a separate `boss answer`
+
+#### Scenario: Stop cancels the request
+
+- **WHEN** the operator runs `boss stop` while a request is pending
+- **THEN** the request is cleared or marked cancelled with the stop recorded, the active change and paused state remain inspectable, and no work starts
+
+#### Scenario: Restart keeps one request
+
+- **WHEN** the boss process exits or restarts after a request was created or answered
+- **THEN** the same request id, choices and answer remain available, no duplicate request is created, and a stale answer id does not apply to a newer request
+
+### Requirement: Worker reuse follows current runner configuration
+
+When reusing an existing worker tab, the runtime SHALL compare the stored
+worker runner configuration with the project's current runner definition. It
+SHALL reuse the tab only when kind, model, effort, variant, agent, profile,
+args, env and role-relevant native settings are unchanged; otherwise it SHALL
+close the stale tab and start a fresh worker tab for the current runner.
+
+#### Scenario: Changed runner configuration restarts the tab
+
+- **WHEN** `boss.toml` changes the model, effort, args, env or another native runner setting for a live worker's role
+- **THEN** the next worker turn closes the stale tab and starts a new tab with the current runner configuration before prompting
+
+#### Scenario: Unchanged runner reuses the tab
+
+- **WHEN** the stored worker runner configuration matches the current project runner definition
+- **THEN** the existing live tab is reused without creating a duplicate worker
+
+### Requirement: Transient worker startup retries before pausing
+
+Worker tab start and readiness failures such as `agent_pane_busy`, a Herdr
+`agent_not_ready` result or a readiness-status timeout SHALL be cleaned up and
+retried a bounded number of times with backoff before the turn surfaces
+`prompt_failed` and any operator request. No prompt SHALL be sent to a tab
+whose start did not become ready.
+
+#### Scenario: Readiness timeout succeeds on retry
+
+- **WHEN** the first worker tab readiness wait times out but a later attempt becomes ready
+- **THEN** the failed tab is closed, the retry starts a fresh tab, the prompt is sent once to the ready worker, and the loop continues without a prompt failure
+
+#### Scenario: All startup attempts fail
+
+- **WHEN** every bounded worker startup attempt fails
+- **THEN** the runtime reports the final `agent_not_ready` cause, sends no prompt, and follows the existing `prompt_failed`/operator-request pause path
+
+### Requirement: Manual dispatch is distinct from supervised operation
+
+`boss dispatch` SHALL remain a one-shot manual apply start that does not by
+itself run tests, commit, review, archive, or supervise later phases. Its
+output and documentation SHALL make the manual state explicit and name
+`boss supervise` or `boss run` as the autonomous entry points.
+
+#### Scenario: Dispatch output marks manual start
+
+- **WHEN** the operator runs `boss dispatch <change>`
+- **THEN** the result reports that the apply start is manual/unsupervised and does not claim a persistent boss loop is running
+
+#### Scenario: Documentation directs persistent operation
+
+- **WHEN** the boss skill or README describes autonomous long-running operation
+- **THEN** it directs the operator to `boss supervise` (or a foreground `boss run` when a one-shot loop is desired) rather than implying `boss dispatch` stays alive

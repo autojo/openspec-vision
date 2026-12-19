@@ -1,3 +1,5 @@
 # Change queue
 - [x] boss-quota-monitoring — done
-- [ ] boss-operator-requests — active
+- [x] boss-loop-resilience — done
+- [x] boss-operator-requests — done
+- [x] boss-supervisor — done
