@@ -3,8 +3,9 @@
 # boss-status -- status, queue, goal and journal views.
 
 status_build_json() {
-  local project="$1" cfg state queue goal journal_file journal_text journal_tail active_change next_change derived quota_json
+  local project="$1" cfg state queue goal journal_file journal_text journal_tail active_change next_change derived quota_json limits_json
   cfg="$(config_json "$project")" || return 1
+  limits_json="$(config_limits_json "$project" "$cfg")" || return 1
   state="$(state_read_json "$project")"
   queue="$(queue_list_json "$project")"
   goal="$(goal_text_of "$project")"
@@ -32,7 +33,8 @@ status_build_json() {
   jq -nc --arg project "$project" --argjson cfg "$cfg" --argjson s "$state" \
     --argjson queue "$queue" --arg goal "$goal" --arg journal_text "$journal_text" \
     --arg journal_tail "$journal_tail" --arg next_change "$next_change" \
-    --argjson lock_held "$lock_held" --argjson quota "$quota_json" '
+    --argjson lock_held "$lock_held" --argjson quota "$quota_json" \
+    --argjson limits "$limits_json" '
     ($s.active_change // $s.active.change // $s.change // null) as $active
     | ($s.phase // $s.active.phase // null) as $phase
     | ($s.branch // $s.active.branch // null) as $branch
@@ -54,6 +56,14 @@ status_build_json() {
         last_review: $last_review,
         last_result: ($s.last_result // null),
         model: ($s.model // $worker.model // null),
+        limits: $limits,
+        budgets: {
+          apply_fix_rounds: ($s.apply_fix_rounds // 0),
+          max_apply_fix_rounds: $limits.max_apply_fix_rounds,
+          review_window_rounds: (($s.review_window_shas // []) | unique | length),
+          max_review_rounds: $limits.max_review_rounds
+        },
+        pending_fix: ($s.pending_fix // null),
         quota: $quota,
         waiting_quota: ($quota.waiting_quota // false),
         resume_at: ($quota.resume_at // null),
@@ -119,6 +129,8 @@ cmd_status() {
         (if .last_review.model then " by \(.last_review.model)" else "" end) +
         (if (.last_review.model_status // "") != "" then " (\(.last_review.model_status))" else "" end) end
      else "last review: -" end),
+    "limits: max_apply_fix_rounds=\(.limits.max_apply_fix_rounds // 3) max_review_rounds=\(.limits.max_review_rounds // 5)",
+    "budget window: test-fix \(.budgets.apply_fix_rounds // 0)/\(.budgets.max_apply_fix_rounds // 3), review \(.budgets.review_window_rounds // 0)/\(.budgets.max_review_rounds // 5)",
     (if (.quota // null) != null then
       (
         ((if ((.quota.providers // {}) | length) > 0 then .quota.providers

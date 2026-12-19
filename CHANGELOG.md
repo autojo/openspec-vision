@@ -1,3 +1,39 @@
+## 2.2.0
+
+### Added
+
+- Optional validated project `[limits]` table: `max_apply_fix_rounds`
+  (default 3) and `max_review_rounds` (default 5), with
+  `BOSS_MAX_APPLY_FIX_ROUNDS` / `BOSS_MAX_REVIEW_ROUNDS` process overrides,
+  resolved output in `boss config-json`, `boss doctor`, `boss status` and
+  `boss run --json`, and named `invalid_limits_config` errors.
+- Resumable budget windows: test-fix attempts reset after a green gate,
+  commit, new change or explicit budget resume; review rounds count distinct
+  reviewed commits per window; a budget pause keeps pending findings/failure
+  and `boss resume` dispatches the stored fix directly under a fresh window
+  instead of re-running the gate or re-reviewing the same commit.
+- OpenCode session identity resolver and backfill on start, worker reuse and
+  after prompt acceptance, persisted as `session_id` with
+  `session_source = "opencode"`. OpenCode settlement now requires an advancing
+  session timing record (`busy >= prompt_start`, `idle >= busy`) and pauses
+  with `worker_settle_unavailable` instead of advancing while a real worker
+  turn may still be running; stub environments without an OpenCode session API
+  keep the Herdr fallback.
+- OpenCode prompt-delivery grace: `agent_prompt_stalled`/`timeout` responses
+  are accepted only after the delivery tag is visible or the session turn
+  advances, without resending the prompt.
+
+### Fixed
+
+- Worker model/session updates and `.worker` pointer changes are role-scoped,
+  so apply verification no longer overwrites the review worker record.
+- Worker-turn ownership snapshots finish only after settlement and on
+  prompt/settle failures, keeping late worker edits owned across resumes.
+- Worker test-lock prompts require foreground completion and explicitly tell
+  the worker to wait and continue its turn if the harness backgrounds a long
+  test command.
+- `BOSS_VERSION` is `2.2.0`.
+
 ## 2.1.1
 
 ### Fixed

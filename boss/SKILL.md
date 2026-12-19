@@ -4,7 +4,7 @@ description: Runs the autonomous OpenSpec change loop for a project from a short
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.1.0"
+  version: "2.2.0"
 ---
 
 # Boss – autonomous OpenSpec change loop
@@ -20,9 +20,16 @@ Each project has its own `boss.toml` at the project root. It is operator-owned
 and gitignored; the runtime never rewrites an existing file. There is no
 global `boss.toml`: create the project file with `boss init --project <path>`
 or write it yourself with `[roles]`, `[runners.<name>]`, minimal `[models]`
-metadata, `[tests]` command/timeout, an optional review role and an optional
-`[quota]` table. Do not edit `boss.toml` during a change; `boss doctor` warns
-when it is tracked by Git.
+metadata, `[tests]` command/timeout, an optional review role, an optional
+`[quota]` table and an optional `[limits]` table. Do not edit `boss.toml`
+during a change; `boss doctor` warns when it is tracked by Git.
+
+The optional `[limits]` table sets `max_apply_fix_rounds` (default 3
+consecutive failed test-fix attempts per window) and `max_review_rounds`
+(default 5 distinct reviewed commits per window). Environment overrides
+`BOSS_MAX_APPLY_FIX_ROUNDS` and `BOSS_MAX_REVIEW_ROUNDS` win for one process.
+`boss status`, `boss run --json` and the journal report effective limits and
+window counters; a budget pause names the reached limit and counter.
 
 The optional `[quota]` table configures subscription quota monitoring for
 Claude Code and Codex runners: `enabled` (default true), thresholds
@@ -95,6 +102,19 @@ the active change, phase, branch, queue and journal inspectable. A crash or
 restart reads `.boss/state.json`, checks the recorded branch, and resumes the
 same active change at its recorded phase instead of creating a duplicate. A
 project-scoped run lock prevents two boss processes from driving one project.
+
+For OpenCode workers the runtime records and backfills the OpenCode session id
+and waits on that session's timing record before advancing; Herdr's `idle`
+status alone is not a settlement signal for a real OpenCode runtime. If the
+worker cannot be bound to a readable session, pause with
+`worker_settle_unavailable` instead of starting the test gate concurrently.
+Stub environments without an OpenCode session API keep the Herdr fallback.
+
+An explicit `boss resume` from a `tests_failed` or `review_findings` budget
+pause starts a fresh budget window and sends the stored failure or findings to
+the apply worker without re-running the gate or re-reviewing the same commit.
+Reaching the limit again in that fresh window pauses again; ordinary crash
+recovery does not grant a fresh window.
 
 Quota gating runs before every worker start (including before a change branch
 is created) and after every worker turn settles, using the phase's runner kind

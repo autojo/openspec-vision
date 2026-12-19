@@ -89,6 +89,10 @@ cmd_doctor() {
       doctor_add review_runner ok "independent review is disabled (no review runner configured)"
     fi
     doctor_add roles ok "plan=$(printf '%s' "$cfg" | jq -r '.roles.plan // "-"') apply=$(printf '%s' "$cfg" | jq -r '.roles.apply // "-"') review=$(printf '%s' "$cfg" | jq -r '.roles.review // .review.runner // "-"') boss=$(printf '%s' "$cfg" | jq -r '.roles.boss // "-"')"
+    local limits_desc
+    limits_desc="$(config_limits_json "$project" "$cfg" 2>/dev/null | jq -r '"max_apply_fix_rounds=\(.max_apply_fix_rounds); max_review_rounds=\(.max_review_rounds)"' 2>/dev/null || true)"
+    [ -n "$limits_desc" ] || limits_desc="cannot resolve [limits] configuration"
+    doctor_add limits ok "$limits_desc"
 
     local kinds="" kind status_out bad_kinds="" bad_runner="" name rjson rkind
     status_out=""

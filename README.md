@@ -69,7 +69,9 @@ The slim schema is:
 - `[models."<id>"]` — minimal model/provider/vendor/billing metadata;
 - `[tests]` — `command` and optional `timeout_s` (and `suite_lock`);
 - optional `[quota]` — subscription quota thresholds, poll interval and
-  optional `[quota.claude]` / `[quota.codex]` overrides.
+  optional `[quota.claude]` / `[quota.codex]` overrides;
+- optional `[limits]` — resumable round budgets (`max_apply_fix_rounds`,
+  default `3`; `max_review_rounds`, default `5`).
 
 Old global-only tables (`[projects]`, `[profiles]`, `[agents]`, `[missions]`,
 top-level `default`, `[model_providers]`, and ACP fields such as `start =
@@ -129,6 +131,10 @@ week_stop_percent = 97
 
 [quota.codex]
 five_hour_stop_percent = 90
+
+[limits]
+max_apply_fix_rounds = 3
+max_review_rounds = 5
 ```
 
 Runner fields:
@@ -187,6 +193,35 @@ project. A stale observation with a future reset time keeps the conservative
 observed usage as a lower bound and emits a stale warning while work may
 continue. A missing window is `unknown`, never zero, and emits a window-level
 unknown warning.
+
+### Round limits and resumable budget windows
+
+The optional project `[limits]` table sets positive integer round budgets:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `max_apply_fix_rounds` | `3` | Consecutive failed test-fix attempts per window |
+| `max_review_rounds` | `5` | Distinct reviewed commits per review window |
+
+`BOSS_MAX_APPLY_FIX_ROUNDS` and `BOSS_MAX_REVIEW_ROUNDS` override the project
+values for one process. Unknown keys or non-positive values are rejected with
+`invalid_limits_config`. `boss config-json`, `boss doctor`, `boss status` and
+`boss run --json` expose the effective limits and current window counters.
+
+The test-fix counter resets after a green gate, a commit, a new change or an
+explicit resume from a budget pause. Review rounds count distinct reviewed
+commits in the current window, so repeating a review of the same commit does
+not consume another round. A budget pause keeps the failure or findings in
+state; `boss resume` starts a fresh window and sends the stored fix directly to
+the apply worker without re-running the gate or re-reviewing the same commit.
+A fresh window that reaches its limit again pauses again.
+
+OpenCode workers resolve and persist their OpenCode session id on start, reuse
+and after prompt acceptance. The boss waits on the OpenCode session timing
+record before advancing to tests, treats Herdr `idle` as insufficient for a
+real OpenCode runtime, and pauses with `worker_settle_unavailable` when no
+readable session can be bound. Stub environments without an OpenCode session
+API keep the Herdr fallback.
 
 When blocked, `boss run` persists `waiting_quota` in `.boss/state.json`,
 creates no branch, tab or worker on a blocked start, keeps an active change's

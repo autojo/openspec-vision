@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.1.1"
+BOSS_VERSION="2.2.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -28,8 +28,9 @@ BOSS_AGENT_SETTLE_TIMEOUT_MS="${BOSS_AGENT_SETTLE_TIMEOUT_MS:-7200000}"
 BOSS_RUNNER_READY_TIMEOUT_MS="${BOSS_RUNNER_READY_TIMEOUT_MS:-90000}"
 BOSS_SUITE_LOCK_TIMEOUT_S="${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}"
 BOSS_TEST_TIMEOUT_S="${BOSS_TEST_TIMEOUT_S:-}"
-BOSS_MAX_APPLY_FIX_ROUNDS="${BOSS_MAX_APPLY_FIX_ROUNDS:-3}"
-BOSS_MAX_REVIEW_ROUNDS="${BOSS_MAX_REVIEW_ROUNDS:-5}"
+BOSS_MAX_APPLY_FIX_ROUNDS="${BOSS_MAX_APPLY_FIX_ROUNDS:-}"
+BOSS_MAX_REVIEW_ROUNDS="${BOSS_MAX_REVIEW_ROUNDS:-}"
+BOSS_OPENCODE_SESSION_WAIT_MS="${BOSS_OPENCODE_SESSION_WAIT_MS:-3000}"
 BOSS_OPENCODE_ENV_DEFAULT='OPENCODE_CONFIG_CONTENT={"permission":"allow"}'
 BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 BOSS_OPENCODE_MAJOR="${BOSS_OPENCODE_MAJOR:-}"
@@ -37,6 +38,24 @@ BOSS_OPENCODE_MAJOR="${BOSS_OPENCODE_MAJOR:-}"
 # --- basic helpers -------------------------------------------------------
 
 now_iso() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+
+iso_to_ms() {
+  local iso="${1:-}" out=""
+  [ -n "$iso" ] || return 1
+  out="$(python3 - "$iso" <<'PY' 2>/dev/null || true
+import datetime, sys
+try:
+    dt = datetime.datetime.fromisoformat(sys.argv[1])
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    print(int(dt.timestamp() * 1000))
+except Exception:
+    pass
+PY
+)"
+  case "$out" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$out"
+}
 
 now_ms() {
   local out
@@ -304,6 +323,12 @@ if isinstance(data, dict):
             "claude": {"five_hour_stop_percent": 90, "week_stop_percent": 97},
             "codex": {"five_hour_stop_percent": 90, "week_stop_percent": 97},
         }
+    limits = data.get("limits")
+    if isinstance(limits, dict):
+        limits.setdefault("max_apply_fix_rounds", 3)
+        limits.setdefault("max_review_rounds", 5)
+    elif "limits" not in data:
+        data["limits"] = {"max_apply_fix_rounds": 3, "max_review_rounds": 5}
 json.dump(data, sys.stdout, separators=(",", ":"))
 PY
 )"
@@ -345,7 +370,7 @@ validate_config_json() {
         bad("invalid_project_config"; "boss.toml must be a TOML table")
       else empty end )
     , ( $c | keys[] as $k
-      | select($k | IN("roles", "runners", "models", "tests", "review", "quota") | not)
+      | select($k | IN("roles", "runners", "models", "tests", "review", "quota", "limits") | not)
       | if ($k | IN("projects", "profiles", "agents", "missions", "default",
                     "model_providers", "lessons", "journal")) then
           bad("legacy_config"; "old global setting \($k) is not accepted in project boss.toml; use project-local roles, runners, models and tests")
@@ -465,6 +490,19 @@ validate_config_json() {
                else empty end)
           end
         else empty end )
+    , ( if ($c | has("limits")) then
+          if ($c.limits | type) != "object" then
+            bad("invalid_limits_config"; "limits must be a table with max_apply_fix_rounds and max_review_rounds")
+          else
+            ($c.limits | to_entries[]
+             | .key as $k | .value as $v
+             | if ($k | IN("max_apply_fix_rounds", "max_review_rounds") | not) then
+                 bad("invalid_limits_config"; "unknown limits setting \($k); use max_apply_fix_rounds or max_review_rounds")
+               elif (($v | type) != "number" or $v < 1 or ($v | floor) != $v) then
+                 bad("invalid_limits_config"; "limits.\($k) must be a positive integer")
+               else empty end)
+          end
+        else empty end )
     , ( (($c.models // {}) | to_entries[]
         | .key as $k | .value as $v
         | if ($v | type) != "object" then
@@ -552,6 +590,31 @@ config_quota_json() {
           week_stop_percent: ($q.codex.week_stop_percent // $week)
         }
       }'
+}
+
+# config_limits_json [<project>] [<config-json>] -- resolved loop limits with
+# project defaults and per-process environment overrides applied.
+config_limits_json() {
+  local project="$1" cfg="${2:-}" apply_v review_v
+  if [ -z "$cfg" ]; then
+    cfg="$(config_json "$project")" || return 1
+  fi
+  apply_v="$(printf '%s' "$cfg" | jq -r '.limits.max_apply_fix_rounds // 3')"
+  review_v="$(printf '%s' "$cfg" | jq -r '.limits.max_review_rounds // 5')"
+  if [ -n "${BOSS_MAX_APPLY_FIX_ROUNDS:-}" ]; then
+    case "$BOSS_MAX_APPLY_FIX_ROUNDS" in
+      ''|*[!0-9]*|0) die_json "invalid_limits_config" "BOSS_MAX_APPLY_FIX_ROUNDS must be a positive integer" ;;
+    esac
+    apply_v="$BOSS_MAX_APPLY_FIX_ROUNDS"
+  fi
+  if [ -n "${BOSS_MAX_REVIEW_ROUNDS:-}" ]; then
+    case "$BOSS_MAX_REVIEW_ROUNDS" in
+      ''|*[!0-9]*|0) die_json "invalid_limits_config" "BOSS_MAX_REVIEW_ROUNDS must be a positive integer" ;;
+    esac
+    review_v="$BOSS_MAX_REVIEW_ROUNDS"
+  fi
+  jq -nc --argjson apply "$apply_v" --argjson review "$review_v" \
+    '{max_apply_fix_rounds: $apply, max_review_rounds: $review}'
 }
 
 apply_template_for() {
@@ -1213,6 +1276,7 @@ test_lock_instruction() {
   printf 'Run the project tests through the shared suite lock, never directly and never in the background:\n'
   printf "  boss run-locked --project '%s' -- bash -lc '%s'\n" "$proj_q" "$test_q"
   printf 'Wait for that command to finish and report the executed test count and result before ending your turn.\n'
+  printf 'Keep it in the foreground; if your harness backgrounds it, wait for completion and continue your turn before replying.\n'
 }
 
 compose_apply_prompt() {
@@ -1381,27 +1445,81 @@ worker_opencode_session_id() {
   printf '%s' "$1" | jq -r 'if (.session_source // "") == "opencode" then (.session_id // empty) else empty end' 2>/dev/null || true
 }
 
+# opencode_session_list_json <dir> -- valid session list JSON from the local
+# OpenCode CLI, or failure when the CLI/server is unavailable.
+opencode_session_list_json() {
+  local dir="$1" out
+  out="$( cd "$dir" 2>/dev/null && { exec 8>&-; run_with_deadline 10 opencode session list --format json 2>/dev/null; } )" || return 1
+  printf '%s' "$out" | jq -e 'type == "array"' >/dev/null 2>&1 || return 1
+  printf '%s' "$out" | jq -c '.'
+}
+
 # opencode_session_ids_for_dir <dir> -- session ids known to the OpenCode
 # server for this directory, one per line. Empty when the CLI/server is
 # unavailable.
 opencode_session_ids_for_dir() {
-  local dir="$1"
-  ( cd "$dir" 2>/dev/null && { exec 8>&-; run_with_deadline 10 opencode session list --format json 2>/dev/null; } ) \
-    | jq -r '.[]? | .id // empty' 2>/dev/null || true
+  local dir="$1" list
+  list="$(opencode_session_list_json "$dir")" || return 0
+  printf '%s' "$list" | jq -r '.[]? | .id // empty' 2>/dev/null || true
 }
 
-# opencode_new_session_id <dir> <before-ids> -- first session id not present
-# in the pre-start snapshot.
-opencode_new_session_id() {
-  local dir="$1" before="$2" ids id
-  ids="$(opencode_session_ids_for_dir "$dir")"
-  for id in $ids; do
-    if ! printf '%s\n' "$before" | grep -qxF "$id" 2>/dev/null; then
-      printf '%s\n' "$id"
-      return 0
+# opencode_session_ids_json_for_dir <dir> -- session ids as a compact JSON
+# array for pre-start snapshots.
+opencode_session_ids_json_for_dir() {
+  local dir="$1" list
+  list="$(opencode_session_list_json "$dir")" || { printf '[]\n'; return 0; }
+  printf '%s' "$list" | jq -c '[.[]? | .id // empty | select(length > 0)]' 2>/dev/null || printf '[]\n'
+}
+
+# opencode_resolve_session_id <dir> <since-ms> <before-json|null> [<timeout-ms>]
+# -- resolve an OpenCode session for <dir>. A session matches when it is not in
+# the pre-start id snapshot (when one is given) or its created/updated time is
+# at/after <since-ms>. Polls until <timeout-ms>. Returns 0 and prints the id,
+# 1 when the CLI is available but no session matched, or 2 when the CLI/server
+# is unavailable.
+opencode_resolve_session_id() {
+  local dir="$1" since="${2:-0}" before="${3:-[]}" timeout_ms="${4:-0}"
+  local deadline seen_available=0 list id dir_real now
+  case "$since" in ''|*[!0-9]*) since=0 ;; esac
+  case "$timeout_ms" in ''|*[!0-9]*) timeout_ms=0 ;; esac
+  if ! printf '%s' "$before" | jq -e 'type == "array" or . == null' >/dev/null 2>&1; then
+    before='[]'
+  fi
+  dir_real="$(canonical_path "$dir" 2>/dev/null || printf '%s' "$dir")"
+  deadline=$(( $(now_ms) + timeout_ms ))
+  while :; do
+    if list="$(opencode_session_list_json "$dir")"; then
+      seen_available=1
+      id="$(printf '%s' "$list" | jq -r --arg dir "$dir" --arg real "$dir_real" \
+        --argjson since "$since" --argjson before "$before" '
+        ($before // null) as $b
+        | [ .[]? | select(type == "object")
+            | select((.id // "") != "")
+            | select(((.directory // "") == $dir) or ((.directory // "") == $real))
+            | . as $s
+            | select(
+                if $b == null then
+                  (((($s.updated // $s.created // 0) | tonumber? // 0)) >= $since)
+                else
+                  (($b | index($s.id)) == null)
+                  or (((($s.updated // $s.created // 0) | tonumber? // 0)) >= $since)
+                end)
+          ]
+        | sort_by(((.updated // .created // 0) | tonumber? // 0),
+                  ((.created // 0) | tonumber? // 0))
+        | reverse | .[0].id // empty' 2>/dev/null || true)"
+      if [ -n "$id" ]; then
+        printf '%s\n' "$id"
+        return 0
+      fi
     fi
+    now="$(now_ms)"
+    if [ "$now" -ge "$deadline" ]; then
+      [ "$seen_available" -eq 1 ] && return 1
+      return 2
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
   done
-  return 1
 }
 
 # opencode_session_detail_json <session-id> -- read one session's timing
@@ -1412,14 +1530,56 @@ opencode_session_detail_json() {
     | jq -c 'if (.data // null) != null then .data elif (.result // null) != null then .result else . end' 2>/dev/null || true
 }
 
-# wait_opencode_settle <session-id> [<timeout-ms>] -- OpenCode mini keeps
-# Herdr's agent status at idle while a turn runs, so wait on the OpenCode
-# session timing record: the busy timestamp marks a new turn and idle>=busy
-# marks its completion.
+# opencode_session_advanced_since <dir> <session-id-or-empty> <since-ms> --
+# true when the session timing or the project's latest session list shows
+# activity at/after <since-ms>. Used only during prompt-delivery grace.
+opencode_session_advanced_since() {
+  local dir="$1" sid="$2" since="${3:-0}" detail busy idle list dir_real
+  case "$since" in ''|*[!0-9]*) since=0 ;; esac
+  if [ -n "$sid" ]; then
+    detail="$(opencode_session_detail_json "$sid")"
+    if printf '%s' "$detail" | jq -e --arg sid "$sid" '.id == $sid' >/dev/null 2>&1; then
+      busy="$(printf '%s' "$detail" | jq -r '.time.busy // 0' 2>/dev/null || printf 0)"
+      idle="$(printf '%s' "$detail" | jq -r '.time.idle // 0' 2>/dev/null || printf 0)"
+      case "$busy" in ''|*[!0-9]*) busy=0 ;; esac
+      case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
+      if [ "$busy" -ge "$since" ] || [ "$idle" -ge "$since" ]; then
+        return 0
+      fi
+    fi
+  fi
+  [ -n "$dir" ] || return 1
+  list="$(opencode_session_list_json "$dir")" || return 1
+  dir_real="$(canonical_path "$dir" 2>/dev/null || printf '%s' "$dir")"
+  printf '%s' "$list" | jq -e --arg dir "$dir" --arg real "$dir_real" \
+    --arg sid "$sid" --argjson since "$since" '
+    any(.[]?;
+      type == "object"
+      and ((.id // "") != "")
+      and (((.directory // "") == $dir) or ((.directory // "") == $real))
+      and (
+        if $sid == "" then
+          (((.updated // .created // 0) | tonumber? // 0) >= $since)
+        else
+          .id == $sid and (
+            (((.updated // .created // 0) | tonumber? // 0) >= $since)
+            or (((.created // 0) | tonumber? // 0) >= $since)
+          )
+        end
+      )) ' >/dev/null 2>&1
+}
+
+# wait_opencode_settle <session-id> [<timeout-ms>] [<prompt-start-ms>] --
+# OpenCode mini keeps Herdr's agent status at idle while a turn runs, so wait
+# on the OpenCode session timing record: the busy timestamp marks a new turn
+# (at/after prompt-start-ms) and idle>=busy marks its completion.
 wait_opencode_settle() {
-  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}"
+  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" prompt_start="${3:-}"
   local deadline start_ms first_deadline detail busy idle seen=0
-  start_ms=$(( $(now_ms) - 5000 ))
+  case "$prompt_start" in
+    ''|*[!0-9]*) start_ms=$(( $(now_ms) - 5000 )) ;;
+    *) start_ms="$prompt_start" ;;
+  esac
   deadline=$(( $(now_ms) + timeout ))
   first_deadline=$(( $(now_ms) + 2000 ))
   while [ "$(now_ms)" -lt "$deadline" ]; do
@@ -1445,19 +1605,45 @@ wait_opencode_settle() {
   return 1
 }
 
+# opencode_worker_backfill <project> <key> <worker-json> <cwd> <since-ms>
+# [<timeout-ms>] -- resolve and persist an OpenCode session id for a worker
+# when it is missing. Prints the (possibly updated) worker JSON and returns 0
+# when a session id is known, 1 when the CLI is available but unresolved, or 2
+# when the CLI/server is unavailable. The worker JSON is printed in all cases.
+opencode_worker_backfill() {
+  local project="$1" key="$2" worker="$3" cwd="$4" since="${5:-0}" timeout_ms="${6:-$BOSS_OPENCODE_SESSION_WAIT_MS}"
+  local sid rc=0
+  sid="$(worker_opencode_session_id "$worker")"
+  if [ -z "$sid" ]; then
+    sid="$(opencode_resolve_session_id "$cwd" "$since" null "$timeout_ms")" || rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$sid" ]; then
+      worker="$(printf '%s' "$worker" | jq -c --arg sid "$sid" '.session_id = $sid | .session_source = "opencode"')"
+      state_update_worker_session "$project" "$key" "$sid" "opencode"
+    fi
+  fi
+  printf '%s\n' "$worker"
+  if [ -n "$sid" ]; then
+    return 0
+  fi
+  return "$rc"
+}
+
 # start_worker_tab <project> <role> <runner-json> <label> <agent> <cwd>
 # -- create a native Herdr tab and start the harness there. Prints compact JSON
 # {workspace_id,pane_id,tab_id,agent,role,kind,runner,model,effort,session_id}.
 start_worker_tab() {
   local project="$1" role="$2" runner="$3" label="$4" agent="$5" cwd="$6"
   local kind runner_name model effort ws pane tab created env_line out rc code deadline started=0 msg pane_text tail_json dialog_json extra
-  local opencode_before="" opencode_session="" oc_try=0
+  local opencode_before="[]" opencode_session="" opencode_started_ms=""
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   runner_name="$(printf '%s' "$runner" | jq -r '.name // empty')"
   model="$(printf '%s' "$runner" | jq -r '.model // empty')"
   effort="$(printf '%s' "$runner" | jq -r '.effort // empty')"
   [ -n "$kind" ] || die_json "invalid_runner_kind" "runner '$runner_name' has no native kind"
-  [ "$kind" = "opencode" ] && opencode_before="$(opencode_session_ids_for_dir "$cwd")"
+  if [ "$kind" = "opencode" ]; then
+    opencode_before="$(opencode_session_ids_json_for_dir "$cwd")"
+    opencode_started_ms="$(now_ms)"
+  fi
   ws="$(ensure_workspace "$project" "$(basename "$project")")"
   local -a env_args=()
   while IFS= read -r env_line; do
@@ -1519,25 +1705,21 @@ start_worker_tab() {
   fi
 
   if [ "$kind" = "opencode" ]; then
-    while [ "$oc_try" -lt 5 ]; do
-      opencode_session="$(opencode_new_session_id "$cwd" "$opencode_before" || true)"
-      [ -n "$opencode_session" ] && break
-      oc_try=$((oc_try + 1))
-      sleep 0.1 2>/dev/null || sleep 1
-    done
+    opencode_session="$(opencode_resolve_session_id "$cwd" "$opencode_started_ms" "$opencode_before" "$BOSS_OPENCODE_SESSION_WAIT_MS" || true)"
   fi
 
   jq -nc --arg workspace_id "$ws" --arg pane_id "$pane" --arg tab_id "$tab" \
     --arg agent "$agent" --arg role "$role" --arg kind "$kind" \
     --arg runner "$runner_name" --arg model "$model" --arg effort "$effort" \
-    --arg sid "$opencode_session" \
+    --arg sid "$opencode_session" --arg started_ms "${opencode_started_ms:-$(now_ms)}" \
     --arg src "$([ -n "$opencode_session" ] && printf opencode || true)" \
     '{workspace_id: $workspace_id, pane_id: $pane_id, tab_id: $tab_id,
       agent: $agent, role: $role, kind: $kind, runner: $runner,
       model: (if $model == "" then null else $model end),
       effort: (if $effort == "" then null else $effort end),
       session_id: (if $sid == "" then null else $sid end),
-      session_source: (if $src == "" then null else $src end)}'
+      session_source: (if $src == "" then null else $src end),
+      started_ms: ($started_ms | tonumber? // null)}'
 }
 
 agent_state_of() {
@@ -1582,7 +1764,8 @@ pane_visible_contains() {
 }
 
 send_prompt() {
-  local agent="$1" text="$2" kind="${3:-}" out rc code deadline wait_s now remaining rpc_timeout state
+  local agent="$1" text="$2" kind="${3:-}" cwd="${4:-}" sid="${5:-}" prompt_start="${6:-}"
+  local out rc code deadline wait_s now remaining rpc_timeout state
   local nonce send_text grace_deadline
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
   send_text="$text
@@ -1600,9 +1783,30 @@ Delivery tag (ignore): $nonce"
       return 0
     fi
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
-    prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
-      "$(herdr_error_extra "$out")"
-    return 1
+    case "$code" in
+      timeout|agent_prompt_stalled)
+        grace_deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_GRACE_MS ))
+        while [ "$(now_ms)" -lt "$grace_deadline" ]; do
+          sleep 0.2 2>/dev/null || sleep 1
+          if pane_visible_contains "$agent" "$nonce"; then
+            log "OpenCode prompt reported $code but its delivery tag is visible; treating it as accepted"
+            return 0
+          fi
+          if opencode_session_advanced_since "$cwd" "$sid" "${prompt_start:-0}"; then
+            log "OpenCode prompt reported $code but the session turn advanced; treating it as accepted"
+            return 0
+          fi
+        done
+        prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
+          "$(herdr_error_extra "$out")"
+        return 1
+        ;;
+      *)
+        prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
+          "$(herdr_error_extra "$out")"
+        return 1
+        ;;
+    esac
   fi
   while :; do
     now="$(now_ms)"
@@ -1689,20 +1893,47 @@ Delivery tag (ignore): $nonce"
 }
 
 # wait_worker_settle <agent-or-pane> [<timeout-ms>] [<kind>] [<session-id>]
-# -- wait until the native agent settles (idle/done/blocked). OpenCode mini
-# keeps Herdr's status idle during a turn, so for kind=opencode with a known
-# session id wait on the OpenCode session timing record instead. Minimal stubs
-# without agent get are treated as settled once the prompt call returned.
+# [<prompt-start-ms>] [<cwd>] -- wait until the native agent settles
+# (idle/done/blocked). OpenCode mini keeps Herdr's status idle during a turn,
+# so for kind=opencode wait on the OpenCode session timing record instead.
+# Returns 0 on settlement, 1 on timeout, and 2 when a real OpenCode runtime
+# cannot bind the worker to a readable session; the Herdr fallback is only for
+# stub environments where the OpenCode session list is unavailable.
 wait_worker_settle() {
   local target="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" kind="${3:-}" sid="${4:-}"
+  local prompt_start="${5:-}" cwd="${6:-}"
   local out rc state deadline
-  if [ "$kind" = "opencode" ] && [ -n "$sid" ]; then
-    local oc_rc=0
-    wait_opencode_settle "$sid" "$timeout" || oc_rc=$?
-    [ "$oc_rc" -eq 0 ] && return 0
-    [ "$oc_rc" -eq 1 ] && return 1
-    # The OpenCode API does not know this id (for example a stub/Herdr-only
-    # session id); fall back to the native Herdr settle wait.
+  if [ "$kind" = "opencode" ]; then
+    local oc_rc=0 available=0 resolved=""
+    if [ -n "$sid" ]; then
+      wait_opencode_settle "$sid" "$timeout" "$prompt_start" || oc_rc=$?
+      [ "$oc_rc" -eq 0 ] && return 0
+      [ "$oc_rc" -eq 1 ] && return 1
+      # rc 2: the API did not know this id; check whether a real runtime is
+      # present before deciding between resolution and the stub fallback.
+    fi
+    if [ -n "$cwd" ] && opencode_session_list_json "$cwd" >/dev/null 2>&1; then
+      available=1
+    fi
+    if [ "$available" -eq 1 ]; then
+      case "$prompt_start" in ''|*[!0-9]*) prompt_start="$(now_ms)" ;; esac
+      if [ -z "$sid" ]; then
+        resolved="$(opencode_resolve_session_id "$cwd" "$prompt_start" null "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
+      fi
+      if [ -z "$sid" ] && [ -n "$resolved" ]; then
+        sid="$resolved"
+      fi
+      if [ -n "$sid" ]; then
+        oc_rc=0
+        wait_opencode_settle "$sid" "$timeout" "$prompt_start" || oc_rc=$?
+        [ "$oc_rc" -eq 0 ] && return 0
+        [ "$oc_rc" -eq 1 ] && return 1
+      fi
+      log "error: cannot settle OpenCode worker $target: no readable session timing record"
+      return 2
+    fi
+    # OpenCode session listing is unavailable (stub/test runtime): fall back
+    # to the native Herdr settle wait below.
   fi
   deadline=$(( $(now_ms) + timeout ))
   if out="$(exec 8>&-; herdr agent wait "$target" --until idle --until "done" --until blocked --timeout "$timeout" 2>&1)"; then
@@ -1819,7 +2050,9 @@ verify_worker_model() {
         model_status: .model.status,
         model_checked_at: $at
       })})
-    | .worker = ((.worker // {}) + {model: .model, model_status: .model.status})
+    | (if (.worker | type) == "object" and (((.worker.role // "") == $role) or ((.worker.agent // "") == (.workers[$role].agent // "__missing__"))) then
+         .worker = ((.worker // {}) + {model: .model, model_status: .model.status})
+       else . end)
     | (if $role == "review" then .last_review = ((.last_review // {}) + {model: .model.declared, model_status: .model.status, model_source: .model.source, effort_status: .model.effort_status}) else . end)
     | .updated_at = $at
   ' --arg role "$role" --argjson r "$result" --arg declared "$declared" --arg effort "$effort" \
@@ -1888,6 +2121,27 @@ journal_append() {
   file="$(journal_file_for "$project")"
   mkdir -p "$(dirname "$file")" 2>/dev/null || true
   printf '%s - %s\n' "$(now_iso)" "$(one_line "$text")" >>"$file" 2>/dev/null || true
+}
+
+# state_update_worker_session <project> <key> <session-id> [<source>] -- persist
+# a worker session id in its role record and update the legacy .worker pointer
+# only when that pointer already names the same role.
+state_update_worker_session() {
+  local project="$1" key="$2" sid="$3" src="${4:-opencode}"
+  [ -n "$sid" ] || return 0
+  state_update "$project" '
+    .workers = ((.workers // {}) + {($k): ((.workers[$k] // {}) + {session_id: $sid, session_source: $src})})
+    | (if (.worker | type) == "object" and (((.worker.role // "") == $k) or ((.worker.agent // "") == (.workers[$k].agent // "__missing__"))) then
+         .worker = ((.worker // {}) + {session_id: $sid, session_source: $src})
+       else . end)
+    | (if $k == "review" and (.review_worker | type) == "object" then
+         .review_worker = (.review_worker + {session_id: $sid, session_source: $src})
+       else . end)
+    | (if $k == "plan" and (.plan_worker | type) == "object" then
+         .plan_worker = (.plan_worker + {session_id: $sid, session_source: $src})
+       else . end)
+    | .updated_at = $at
+  ' --arg k "$key" --arg sid "$sid" --arg src "$src" --arg at "$(now_iso)" 8>&- || true
 }
 
 ensure_project_ignores() {

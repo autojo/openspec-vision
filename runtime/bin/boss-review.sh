@@ -74,7 +74,8 @@ review_write_findings() {
 # reviewer for the committed HEAD, wait, verify its model and read the verdict.
 review_worker_turn() {
   local project="$1" change="$2" runner="$3"
-  local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round findings_json result file md prompt resume_note
+  local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round window_round findings_json result file md prompt resume_note
+  local prompt_start_ms wait_rc=0 session_source prev_shas
   sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$sha" ] || sha="unknown"
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
@@ -88,18 +89,35 @@ review_worker_turn() {
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   journal_append "$project" "review round for $change at $sha started (reviewer $(printf '%s' "$runner" | jq -r '.name'))"
-  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind"; then
+  prompt_start_ms="$(now_ms)"
+  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms"; then
     return 1
   fi
+  if [ "$kind" = "opencode" ]; then
+    worker="$(opencode_worker_backfill "$project" review "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
+    worker_wait_sid="$(worker_opencode_session_id "$worker")"
+  fi
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
-  wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid"
+  wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid" "$prompt_start_ms" "$project" || wait_rc=$?
+  if [ "$wait_rc" -eq 2 ]; then return 2; fi
+  if [ "$wait_rc" -ne 0 ]; then return 3; fi
   session_id="$worker_session"
-  [ -n "$session_id" ] || [ "$kind" = "opencode" ] || session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
+  session_source="herdr"
+  if [ "$kind" = "opencode" ]; then
+    session_id="$worker_wait_sid"
+    session_source="opencode"
+  fi
+  [ -n "$session_id" ] || session_id="$(agent_session_of "$(printf '%s' "$worker" | jq -r '.pane_id')")"
+  if [ -n "$session_id" ]; then
+    state_update_worker_session "$project" review "$session_id" "$session_source"
+  fi
   model_result="$(verify_worker_model "$project" review "$runner" "$worker_started" "$session_id")" || model_result="null"
   verdict="$(review_read_verdict "$project" "$change" "$sha")"
   result="$(printf '%s' "$verdict" | jq -r '.verdict')"
   findings_json="$(printf '%s' "$verdict" | jq -c '.findings // []')"
   round="$(state_read_json "$project" | jq -r '(.last_review.round // 0) + 1' 2>/dev/null || printf 1)"
+  prev_shas="$(state_read_json "$project" | jq -c '.review_window_shas // []' 2>/dev/null || printf '[]')"
+  window_round="$(printf '%s' "$prev_shas" | jq -r --arg sha "$sha" 'if index($sha) == null then length + 1 else length end')"
   if [ "$result" = "findings" ]; then
     review_write_findings "$project" "$change" "$findings_json" "$round"
   fi
@@ -116,9 +134,11 @@ review_worker_turn() {
       review_file: $file,
       review_md: $md,
       round: $round,
+      window_round: $window_round,
       at: $at
     }
     | .review_last = .last_review
+    | .review_window_shas = (((.review_window_shas // []) + [$sha]) | unique)
     | .updated_at = $at
     | (if (.active | type) == "object" then .active.last_review = .last_review else . end)
   ' --arg result "$result" --argjson findings "$findings_json" \
@@ -126,15 +146,17 @@ review_worker_turn() {
     --arg runner "$(printf '%s' "$runner" | jq -r '.name')" \
     --arg model_declared "$(printf '%s' "$runner" | jq -r '.model // empty')" \
     --arg model_status "$(printf '%s' "$model_result" | jq -r '.status // "unverifiable"')" \
-    --arg sha "$sha" --arg file "$file" --arg md "$md" --argjson round "$round" --arg at "$(now_iso)" \
+    --arg sha "$sha" --arg file "$file" --arg md "$md" \
+    --argjson round "$round" --argjson window_round "$window_round" --arg at "$(now_iso)" \
     8>&- || true
   jq -nc --arg verdict "$result" --argjson findings "$findings_json" \
     --arg file "$(printf '%s' "$verdict" | jq -r '.file // empty')" \
     --arg sha "$sha" --argjson model_result "$model_result" \
     --arg reviewer "$(printf '%s' "$runner" | jq -r '.name')" \
-    --argjson round "$round" \
+    --argjson round "$round" --argjson window_round "$window_round" \
     '{verdict: $verdict, result: $verdict, findings: $findings, file: $file,
       reviewed_sha: $sha, reviewer: $reviewer, round: $round,
+      window_round: $window_round,
       model_status: ($model_result.status // "unverifiable"),
       model_verification: $model_result}'
 }
@@ -183,7 +205,15 @@ cmd_review() {
       '. + {role: "review", kind: $kind, runner: $runner, agent: ("review-" + (.change // "")), verdict: null, findings: []}'
     return 0
   fi
-  verdict="$(exec 8>&-; review_worker_turn "$project" "$change" "$runner")" || exit 1
+  local review_rc=0
+  verdict="$(exec 8>&-; review_worker_turn "$project" "$change" "$runner")" || review_rc=$?
+  if [ "$review_rc" -eq 2 ]; then
+    die_json "worker_settle_unavailable" "OpenCode review worker for $change could not be bound to a readable session timing record"
+  elif [ "$review_rc" -eq 3 ]; then
+    die_json "worker_settle_timeout" "review worker for $change did not settle"
+  elif [ "$review_rc" -ne 0 ]; then
+    exit 1
+  fi
   if [ "$sub" = "start" ]; then
     jq -nc --arg change "$change" --arg project "$project" --arg status "started" \
       --arg runner "$(printf '%s' "$runner" | jq -r '.name')" \

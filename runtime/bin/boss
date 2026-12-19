@@ -72,7 +72,7 @@ EOF
 }
 
 config_json_cmd() {
-  local project_name="" arg
+  local project_name="" arg cfg limits
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
@@ -82,7 +82,9 @@ config_json_cmd() {
       *) usage_error "unexpected argument: $arg" ;;
     esac
   done
-  config_json "$project_name"
+  cfg="$(config_json "$project_name")" || return 1
+  limits="$(config_limits_json "$project_name" "$cfg")" || return 1
+  printf '%s' "$cfg" | jq -c --argjson limits "$limits" '.limits = $limits'
 }
 
 # init_template -- generate a project-local boss.toml and gitignore entries.
@@ -166,6 +168,10 @@ cmd_init() {
     printf '# [quota.codex]\n'
     printf '# five_hour_stop_percent = 90\n'
     printf '# week_stop_percent = 97\n\n'
+    printf '# Optional round budgets (defaults shown; env vars override for one process):\n'
+    printf '# [limits]\n'
+    printf '# max_apply_fix_rounds = 3\n'
+    printf '# max_review_rounds = 5\n\n'
     detect_test_cmd_init "$project"
   } >"$config" || die_json "config_write" "cannot write $config"
   ensure_project_ignores "$project"

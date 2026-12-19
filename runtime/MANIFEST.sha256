@@ -1,14 +1,14 @@
 # SHA-256 of the vendored runtime, sorted by file name.
 # Regenerate with scripts/runtime-manifest.sh --write after an
 # intentional change to runtime/bin; CI verifies it.
-fd575027e3b081a3617c5b0ed40d1d839bb87e5aeb25ace5d1a872f67e98e5d2  runtime/bin/boss
-ee7e7f44297d4e6b4deb1e4affcea84b54bcf6549b1e814c2c7aa76008cb1a44  runtime/bin/boss-apply.sh
-321d2b0606e2b65f60a74c4559a7aa65082643517653cdc070308f96c227a457  runtime/bin/boss-doctor.sh
-e46e609a6c079a8638973be68d4286087ff9a2ec45fabc4d440998312b211cc2  runtime/bin/boss-lib.sh
+020489ff8370cf5c9f2ebeda1658403cbb13a9d6c0cb61d107cd697f79c1e10d  runtime/bin/boss
+b1a57a9e1dd3361a3f53ae6e0abce6a9b561d335150313dcbf9cf1fe0f8a3d45  runtime/bin/boss-apply.sh
+204dd4de1fa240bad3278fc821a3201a58bd02a05b8cc4801f1195958f49be4f  runtime/bin/boss-doctor.sh
+480768b399d4b65161ee3388f2de21a03251a7d394a77b78c5dcc834fd85d04d  runtime/bin/boss-lib.sh
 fa584e2a66355836ca6307bf9861e1d325c606224392bc367670123c31398bd5  runtime/bin/boss-model.sh
-5cbaafb3e8a550060b0b3f955698b8a07559c1512b7d01716d09e50597d7a1c0  runtime/bin/boss-review.sh
-b10422f4c2b1e7a36a8752dfd6ae94ce5be2f9ab3326d9acf182d853efb354fa  runtime/bin/boss-run.sh
-d6738472c05303e78b6078a26ff0dd64792eeae115eaf59a3f287f481877f69b  runtime/bin/boss-status.sh
+9f2ee1d6a449b19ad9686c62445b51e46fcd763d546223784f339eb9ca1c9a1f  runtime/bin/boss-review.sh
+609313e3ebbf9a57b082c7ab13d6a71e98981b94f58597aa5ad60d1629a39b45  runtime/bin/boss-run.sh
+1f130faf9ea9be15bf8e057716dfe12c355083c673dee9ed43eae44f18be1d65  runtime/bin/boss-status.sh
 803444f91ac48ebeba2cc2a9efb4c0319d78c5070fd3be17764e70b7b72bf3b6  runtime/bin/boss-test.sh
 8f5f556a993e045ed7f968a59b03f0d372fcab4ba4a6d0392a40df9cf0544add  runtime/lib/boss_model.py
 e68c8037f409fa1e958e6d10758c4d2c154539ab9ca1e61a1508426b01ea91e8  runtime/lib/boss_quota.py
