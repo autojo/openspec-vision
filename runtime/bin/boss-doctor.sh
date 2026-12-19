@@ -153,6 +153,9 @@ cmd_doctor() {
       elif [ "$qelig" = "blocked" ]; then
         qblockdesc="$(printf '%s' "$quota_eval" | jq -r '(.blocking_windows // []) | map("\(.window // "window") \(.used_percent // "?")% (threshold \(.threshold_percent // "?")%)") | join(", ")')"
         doctor_add "quota_${quota_kind}" warn "quota is blocked: ${qblockdesc:-unknown window}; reset $qresume; source: $qsource; boss doctor changed no file"
+      elif [ "$(printf '%s' "$quota_eval" | jq -r '(.warnings // []) | length')" -gt 0 ]; then
+        qhint="$(printf '%s' "$quota_eval" | jq -r '(.warnings // [])[0] // "quota warning"')"
+        doctor_add "quota_${quota_kind}" warn "$qhint (observed $qobserved, source: $qsource; boss doctor changed no file)"
       else
         qsummary="$(printf '%s' "$quota_eval" | jq -r '(.windows // {}) | "5h \(.five_hour.used_percent // "?")%, week \(.week.used_percent // "?")%"')"
         doctor_add "quota_${quota_kind}" ok "source: $qsource; observed $qobserved; $qsummary; boss doctor changed no file"

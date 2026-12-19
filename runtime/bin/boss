@@ -15,7 +15,7 @@ while [ -L "$BOSS_SELF" ]; do
   esac
 done
 BOSS_LIB_DIR="$(cd "$(dirname "$BOSS_SELF")" && pwd -P)" || exit 1
-BOSS_CONFIG_CACHE_FILE="${TMPDIR:-/tmp}/boss-config-cache-$$-${RANDOM:-0}"
+BOSS_CONFIG_CACHE_FILE="$(umask 077; mktemp "${TMPDIR:-/tmp}/boss-config-cache.XXXXXX" 2>/dev/null || true)"
 # shellcheck source=./boss-lib.sh
 . "$BOSS_LIB_DIR/boss-lib.sh"
 # shellcheck disable=SC2034  # shared global, read by the library helpers
@@ -33,9 +33,13 @@ release_project_lock_on_exit() {
   fi
   if [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ]; then
     rm -f "$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
+    BOSS_CONFIG_CACHE_FILE=""
   fi
 }
 trap release_project_lock_on_exit EXIT
+trap 'release_project_lock_on_exit; trap - EXIT; exit 130' INT
+trap 'release_project_lock_on_exit; trap - EXIT; exit 143' TERM
+trap 'release_project_lock_on_exit; trap - EXIT; exit 129' HUP
 
 usage() {
   cat >&2 <<'EOF'

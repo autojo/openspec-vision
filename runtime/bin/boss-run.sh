@@ -66,10 +66,18 @@ quota_wait_loop() {
       [ -n "$kind" ] && kinds+=("$kind")
     done < <(printf '%s' "$kinds_json" | jq -r '.[]?')
     now="$(quota_now_epoch)"
-    eval="$(QUOTA_CFG_JSON="$(config_quota_json "$project")" QUOTA_NOW_EPOCH="$now" quota_evaluate_kinds_json "$project" "${kinds[@]}")" || return 1
+    if [ "${#kinds[@]}" -gt 0 ]; then
+      eval="$(QUOTA_CFG_JSON="$(config_quota_json "$project")" QUOTA_NOW_EPOCH="$now" quota_evaluate_kinds_json "$project" "${kinds[@]}")" || return 1
+    else
+      eval="$(QUOTA_CFG_JSON="$(config_quota_json "$project")" QUOTA_NOW_EPOCH="$now" quota_evaluate_kinds_json "$project")" || return 1
+    fi
     if [ "$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')" = "blocked" ]; then
       state_update "$project" '
-        .quota = $q
+        .status = "waiting_quota"
+        | .paused = true
+        | .pause_reason = "quota_exhausted"
+        | .stop_requested = false
+        | .quota = $q
         | .quota_wait = ((.quota_wait // {}) + {
             provider: ($q.provider // null),
             providers: ($q.providers_blocked // []),
@@ -154,6 +162,7 @@ quota_wait_loop() {
     if [ "$(printf '%s' "$eval" | jq -r '.eligibility // empty')" = "unknown" ]; then
       journal_append "$project" "quota unknown for ${provider:-runner}; allowing work with a warning"
     fi
+    quota_journal_warnings "$project" "quota warning after wait" "$eval"
     return 0
   done
 }
@@ -184,9 +193,11 @@ quota_preflight_for_runner() {
       ;;
     unknown)
       journal_append "$project" "quota unknown for ${kind:-runner}; allowing work with a warning"
+      quota_journal_warnings "$project" "quota warning before ${phase:-worker}" "$eval"
       return 0
       ;;
     *)
+      quota_journal_warnings "$project" "quota warning before ${phase:-worker}" "$eval"
       return 0
       ;;
   esac
@@ -218,10 +229,12 @@ quota_post_turn_gate() {
       ;;
     unknown)
       journal_append "$project" "quota unknown after worker turn for ${kind:-runner}; allowing next step with a warning"
+      quota_journal_warnings "$project" "quota warning after worker turn" "$eval"
       state_update "$project" '.quota_resume = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
       return 0
       ;;
     *)
+      quota_journal_warnings "$project" "quota warning after worker turn" "$eval"
       state_update "$project" '.quota_resume = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
       return 0
       ;;
@@ -231,13 +244,31 @@ quota_post_turn_gate() {
 # quota_manual_block <project> <runner-json> <context> <change> <phase> -- for
 # manual worker commands: write waiting_quota and return 0 when blocked, 1 when
 # the worker may start.
+quota_clear_manual_wait() {
+  local project="$1"
+  state_update "$project" '
+    . as $s
+    | .quota_wait = null
+    | .quota_resume = null
+    | .pause_reason = null
+    | .paused = false
+    | .stop_requested = false
+    | .status = (if ($s.status // "") == "waiting_quota"
+        or (($s.status // "") == "paused" and (($s.pause_reason // "") == "quota_exhausted"))
+        then (if ($s.active_change // $s.active.change // "") == "" then "idle" else "running" end)
+        else ($s.status // "idle") end)
+    | .last_result = (if (($s.last_result.status // "") == "waiting_quota") then null else $s.last_result end)
+    | .updated_at = $at
+  ' --arg at "$(now_iso)" 2>/dev/null || true
+}
+
 quota_manual_block() {
   local project="$1" runner="$2" context="$3" change="$4" phase="${5:-}"
   local kind eval elig
   kind="$(quota_runner_kind "$runner")"
   case "$kind" in
     claude|codex) ;;
-    *) return 1 ;;
+    *) quota_clear_manual_wait "$project"; return 1 ;;
   esac
   eval="$(quota_evaluate_kinds_json "$project" "$kind")" || return 1
   quota_record_state "$project" "$eval"
@@ -247,9 +278,11 @@ quota_manual_block() {
     quota_journal_pause "$project" "$eval" "$context" "$change" "$phase"
     return 0
   fi
+  quota_clear_manual_wait "$project"
   if [ "$elig" = "unknown" ]; then
     journal_append "$project" "quota unknown for ${kind:-runner}; allowing work with a warning"
   fi
+  quota_journal_warnings "$project" "quota warning for manual ${phase:-start}" "$eval"
   return 1
 }
 
@@ -502,7 +535,13 @@ cmd_run() {
       local quota_wait_pending=false quota_wait_rc=0
       if printf '%s' "$project_state" | jq -e '.quota_wait != null' >/dev/null 2>&1; then
         quota_wait_pending=true
-        state_update "$project" '.paused = false | .stop_requested = false | .updated_at = $at' --arg at "$(now_iso)"
+        state_update "$project" '
+          .status = "waiting_quota"
+          | .paused = true
+          | .pause_reason = "quota_exhausted"
+          | .stop_requested = false
+          | .updated_at = $at
+        ' --arg at "$(now_iso)"
       else
         state_update "$project" '.paused = false | .stop_requested = false | .status = (if (.active_change // .active.change // "") == "" then "idle" else "running" end) | .updated_at = $at' --arg at "$(now_iso)"
       fi
@@ -671,7 +710,6 @@ cmd_run() {
             break
           fi
           if [ "$gate_rc" -eq 1 ]; then exit 1; fi
-          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -682,6 +720,7 @@ cmd_run() {
             stop_loop=1
             break
           fi
+          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if ! artifacts_ready "$project" "$active"; then
             local art
             art="$(artifacts_ready_json "$project" "$active")"
@@ -718,7 +757,6 @@ cmd_run() {
             break
           fi
           if [ "$gate_rc" -eq 1 ]; then exit 1; fi
-          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -729,6 +767,7 @@ cmd_run() {
             stop_loop=1
             break
           fi
+          if [ "$gate_rc" -eq 3 ]; then continue; fi
           set_state_phase "$project" test
           state_update "$project" '.last_result = {status: "applied", change: $c, at: $at} | .updated_at = $at' --arg c "$active" --arg at "$(now_iso)"
           journal_append "$project" "apply worker settled for $active; running the test gate"
@@ -784,7 +823,6 @@ cmd_run() {
             fi
             if [ "$gate_rc" -eq 1 ]; then exit 1; fi
             state_update "$project" '.apply_fix_rounds = ((.apply_fix_rounds // 0) + 1) | .updated_at = $at' --arg at "$(now_iso)"
-            if [ "$gate_rc" -eq 3 ]; then continue; fi
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -795,6 +833,7 @@ cmd_run() {
               stop_loop=1
               break
             fi
+            if [ "$gate_rc" -eq 3 ]; then continue; fi
           fi
           ;;
         commit)
@@ -842,7 +881,6 @@ cmd_run() {
             break
           fi
           if [ "$gate_rc" -eq 1 ]; then exit 1; fi
-          if [ "$gate_rc" -eq 3 ]; then continue; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
             local mismatch_json
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -853,6 +891,7 @@ cmd_run() {
             stop_loop=1
             break
           fi
+          if [ "$gate_rc" -eq 3 ]; then continue; fi
           review_verdict="$(printf '%s' "$review_out" | jq -r '.verdict')"
           review_findings="$(printf '%s' "$review_out" | jq -c '.findings // []')"
           review_round="$(printf '%s' "$review_out" | jq -r '.round // 1')"
@@ -891,10 +930,6 @@ cmd_run() {
               break
             fi
             if [ "$gate_rc" -eq 1 ]; then exit 1; fi
-            if [ "$gate_rc" -eq 3 ]; then
-              set_state_phase "$project" test
-              continue
-            fi
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
               local mismatch_json
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
@@ -904,6 +939,10 @@ cmd_run() {
               outcome="model_mismatch"
               stop_loop=1
               break
+            fi
+            if [ "$gate_rc" -eq 3 ]; then
+              set_state_phase "$project" test
+              continue
             fi
             set_state_phase "$project" test
           else

@@ -217,9 +217,12 @@ def reached_type_of(mapping: dict) -> str | None:
         return None
     for key in ("rate_limit_reached_type", "reached_type", "limit_reached_type"):
         value = mapping.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-        if value not in (None, False):
+        if isinstance(value, str):
+            text = value.strip()
+            if text.lower() in ("", "none", "null", "false", "0"):
+                continue
+            return text
+        if value not in (None, False, 0):
             return str(value)
     return None
 
@@ -422,6 +425,10 @@ def build_provider(
         status = "unknown"
     if status == "unknown" and not warnings:
         warnings = [f"{provider} quota source is missing or unreadable: {source or 'unknown path'}"]
+    if unknown_windows:
+        warnings = list(warnings) + [
+            f"{provider} quota window(s) unknown: {', '.join(unknown_windows)}"
+        ]
     stale = bool(observed_epoch is not None and (now - observed_epoch) > stale_s)
     if stale:
         warnings = list(warnings) + [
@@ -477,16 +484,22 @@ def extract_codex_rate_limits(obj) -> tuple[dict | None, str | None]:
         if isinstance(candidate, dict):
             rl = dict(candidate)
             break
+    enclosing_reached = None
+    for context in (info, payload, obj):
+        reached = reached_type_of(context)
+        if reached:
+            enclosing_reached = reached
+            break
     if rl is None:
-        return None, None
+        # A record may carry only an enclosing limit-reached marker without a
+        # rate_limits object or percentages; keep it so the provider blocks.
+        if not enclosing_reached:
+            return None, None
+        rl = {}
     # The limit-reached marker can sit next to rate_limits on the enclosing
     # info/payload record rather than inside the rate_limits object itself.
-    if "rate_limit_reached_type" not in rl:
-        for context in (info, payload, obj):
-            reached = reached_type_of(context)
-            if reached:
-                rl["rate_limit_reached_type"] = reached
-                break
+    if "rate_limit_reached_type" not in rl and enclosing_reached:
+        rl["rate_limit_reached_type"] = enclosing_reached
     timestamp = obj.get("timestamp") or payload.get("timestamp")
     return rl, timestamp if isinstance(timestamp, str) else None
 

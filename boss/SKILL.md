@@ -29,9 +29,12 @@ Claude Code and Codex runners: `enabled` (default true), thresholds
 `five_hour_stop_percent` (default 90) and `week_stop_percent` (default 97),
 `poll_s` (default 60) and optional `[quota.claude]` / `[quota.codex]` threshold
 overrides. A provider is blocked at or above a threshold before resets or when
-it reports a reached limit. Missing, malformed or stale quota data is
-`unknown`: work is allowed with a visible warning in status, journal and
-doctor, never treated as zero and never deadlocking the project.
+it reports a reached limit. Missing or malformed quota data, and windows
+without a reset time whose observation is stale, are `unknown`: work is
+allowed with a visible warning in status, journal and doctor, never treated as
+zero and never deadlocking the project. A stale observation with a future
+reset time keeps the conservative observed usage as a lower bound and warns
+while work may continue; a missing window is unknown, never zero.
 
 Every worker is a native Herdr tab started with `--kind codex`, `--kind claude`
 or `--kind opencode` from the project runner definition. Runner arguments carry the declared model, effort and optional args:

@@ -179,11 +179,14 @@ The optional project `[quota]` table accepts:
 Thresholds are integer percentages in `1..100`; `poll_s` is a positive
 integer. A provider is blocked when an observable window is at or above its
 threshold before its reset time, or when the provider reports a reached limit.
-The wait target is the latest reset of all blocking windows. Missing, malformed
-or stale quota data is reported as `unknown`: the start is allowed with a
-visible warning in `boss status`, the journal and `boss doctor` rather than
-deadlocking the project. A recorded reset time in the past makes that window
-fresh; a missing window is `unknown`, never zero.
+The wait target is the latest reset of all blocking windows. Missing or
+malformed quota data, and windows without a reset time whose observation is
+stale, are reported as `unknown`: the start is allowed with a visible warning
+in `boss status`, the journal and `boss doctor` rather than deadlocking the
+project. A stale observation with a future reset time keeps the conservative
+observed usage as a lower bound and emits a stale warning while work may
+continue. A missing window is `unknown`, never zero, and emits a window-level
+unknown warning.
 
 When blocked, `boss run` persists `waiting_quota` in `.boss/state.json`,
 creates no branch, tab or worker on a blocked start, keeps an active change's

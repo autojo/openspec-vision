@@ -7,11 +7,9 @@ set -u
 
 BOSS_VERSION="2.1.0"
 
-# In-process cache of the validated project configuration (one boss process
-# handles one project and never edits boss.toml). The file lets command
-# substitutions share the parsed config across subshells of the same process.
-BOSS_CONFIG_CACHE_PROJECT=""
-BOSS_CONFIG_CACHE_JSON=""
+# Private per-process cache file for the validated project configuration.
+# runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
+# config_json validates it against the current boss.toml mtime.
 BOSS_CONFIG_CACHE_FILE="${BOSS_CONFIG_CACHE_FILE:-}"
 
 # Host-level state root for logs, the shared suite lock and test logs. Project
@@ -248,21 +246,19 @@ project_config_path() { printf '%s/boss.toml\n' "$1"; }
 config_json() {
   local project="${1:-}" resolved path out rc
   resolved="$(resolve_project "$project")" || return 1
-  if [ -n "$resolved" ] && [ "$resolved" = "$BOSS_CONFIG_CACHE_PROJECT" ] && [ -n "$BOSS_CONFIG_CACHE_JSON" ]; then
-    printf '%s\n' "$BOSS_CONFIG_CACHE_JSON"
-    return 0
-  fi
-  if [ -n "$resolved" ] && [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ] && [ -f "$BOSS_CONFIG_CACHE_FILE" ]; then
-    local cached_project="" cached_json=""
-    { IFS= read -r cached_project; IFS= read -r cached_json; } <"$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
-    if [ "$cached_project" = "$resolved" ] && [ -n "$cached_json" ]; then
-      printf '%s\n' "$cached_json"
-      return 0
-    fi
-  fi
   path="$(project_config_path "$resolved")"
   if [ ! -f "$path" ]; then
     die_json "config_missing" "no project boss.toml at $path; run 'boss init --project $resolved' (no global boss.toml is read or created)"
+  fi
+  if [ -n "$resolved" ] && [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ] && [ -f "$BOSS_CONFIG_CACHE_FILE" ] && [ ! -L "$BOSS_CONFIG_CACHE_FILE" ]; then
+    if [ ! "$path" -nt "$BOSS_CONFIG_CACHE_FILE" ]; then
+      local cached_project="" cached_json=""
+      { IFS= read -r cached_project; IFS= read -r cached_json; } <"$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
+      if [ "$cached_project" = "$resolved" ] && [ -n "$cached_json" ]; then
+        printf '%s\n' "$cached_json"
+        return 0
+      fi
+    fi
   fi
   require_cmd python3
   out="$(python3 - "$path" 2>&1 <<'PY'
@@ -308,10 +304,8 @@ PY
     die_json "config_invalid" "cannot parse $path: $out"
   fi
   validate_config_json "$out" "$path"
-  BOSS_CONFIG_CACHE_PROJECT="$resolved"
-  BOSS_CONFIG_CACHE_JSON="$out"
-  if [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ]; then
-    printf '%s\n%s\n' "$resolved" "$out" >"$BOSS_CONFIG_CACHE_FILE" 2>/dev/null || true
+  if [ -n "$resolved" ] && [ -n "${BOSS_CONFIG_CACHE_FILE:-}" ] && [ -f "$BOSS_CONFIG_CACHE_FILE" ] && [ ! -L "$BOSS_CONFIG_CACHE_FILE" ]; then
+    ( umask 077; printf '%s\n%s\n' "$resolved" "$out" >"$BOSS_CONFIG_CACHE_FILE" ) 2>/dev/null || true
   fi
   printf '%s\n' "$out"
 }
@@ -903,6 +897,14 @@ quota_record_state() {
   local project="$1" eval_json="$2"
   state_update "$project" '.quota = $q | .updated_at = $at' \
     --argjson q "$eval_json" --arg at "$(now_iso)" 2>/dev/null || true
+}
+
+quota_journal_warnings() {
+  local project="$1" context="$2" eval_json="$3" warn
+  while IFS= read -r warn; do
+    [ -n "$warn" ] || continue
+    journal_append "$project" "$context: $warn"
+  done < <(printf '%s' "$eval_json" | jq -r '(.warnings // [])[]' 8>&- 9>&- 2>/dev/null || true)
 }
 
 quota_journal_pause() {

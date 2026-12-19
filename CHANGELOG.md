@@ -5,9 +5,10 @@
 - Read-only subscription quota monitoring for Claude Code (`kind = "claude"`)
   and Codex (`kind = "codex"`) runners via `boss_quota.py`: bounded Codex
   session rollout `rate_limits` (`primary` 5h, `secondary` week) and the
-  Claude statusline state (`five_hour`/`seven_day`), normalized with missing,
-  malformed or stale sources reported as `unknown` and never written by the
-  runtime.
+  Claude statusline state (`five_hour`/`seven_day`), normalized with missing
+  or malformed sources reported as `unknown` with warnings; stale observations
+  with future resets keep the conservative usage and warn. Provider sources
+  are never written by the runtime.
 - Optional project `[quota]` configuration (`enabled`,
   `five_hour_stop_percent` default 90, `week_stop_percent` default 97,
   `poll_s` default 60, optional `[quota.claude]`/`[quota.codex]` overrides)

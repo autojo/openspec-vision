@@ -115,6 +115,7 @@ cmd_plan() {
   runner="$(resolve_role_runner "$project" plan "$runner_name")" || exit 1
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
+  run_lock_acquire "$project"
   if quota_manual_block "$project" "$runner" "pre_start" "$scope" "explore"; then
     quota_manual_blocked_json "$project" "$scope" | jq -c --arg scope "$scope" --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
       '. + {scope: $scope, role: "plan", runner: $runner, kind: $kind}'
@@ -221,6 +222,9 @@ cmd_dispatch() {
     | .status = "running"
     | .paused = false
     | .stop_requested = false
+    | .pause_reason = null
+    | .quota_wait = null
+    | .quota_resume = null
     | .started_at = $started
     | .updated_at = $started
     | .next_change = null

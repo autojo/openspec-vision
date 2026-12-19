@@ -1,0 +1,76 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 505,
+      "title": "Restarting while quota is still blocked loses the waiting_quota/paused state contract",
+      "description": "On startup with a persisted quota_wait, cmd_run clears paused/stop_requested (line 505) but does not restore status=waiting_quota; quota_wait_loop's still-blocked branch (lines 71-95) also updates only quota/quota_wait/last_result and never sets status or paused. Probe: a killed state `status=waiting_quota, paused=true` restarted while the source stayed blocked ends up `status=waiting_quota, paused=false`; a stopped-while-waiting state (`status=paused, paused=true`) restarted while still blocked ends up `status=paused, paused=false` with `quota.active_wait=false` while the process is actively waiting. This contradicts design.md's waiting-state contract (`status = waiting_quota`, `paused = true`) and the status visibility requirement: the second path prints `status: paused` and not waiting_quota at all while waiting. Restore status=waiting_quota, paused=true and pause_reason=quota_exhausted in the startup/resumed-wait path, and test restarting while the reset is still in the future and after stop-during-wait."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-apply.sh",
+      "line": 221,
+      "title": "Successful manual commands leave a stale waiting_quota state behind",
+      "description": "quota_manual_block writes status=waiting_quota, paused=true, pause_reason=quota_exhausted, quota_wait and last_result via quota_pause_state (boss-run.sh:246) when a manual dispatch/plan/review is blocked, but a later successful retry never clears those fields. cmd_dispatch's state_update (boss-apply.sh:217-242) resets status/paused but not quota_wait/quota_resume/pause_reason; cmd_plan (boss-apply.sh:118-126) and cmd_review (boss-review.sh:178-184) do not reset status/paused/quota_wait at all. After a successful retry, boss status/run still report quota.waiting_quota=true, blocked=true and print a quota wait line while work is running; the next boss run sees quota_wait, enters the startup wait path, journals a spurious 'quota resume' and overwrites last_result. cmd_plan also writes project state without holding the run lock. Clear the waiting fields on every successful manual start (or in quota_manual_block when not blocked) and add a block -> reset -> retry success test for dispatch/plan/review."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 787,
+      "title": "Quota post-turn resume skips model mismatch enforcement in fix paths",
+      "description": "When quota_post_turn_gate returns 3 (waited and resumed), the test-fix path increments apply_fix_rounds and immediately continues (line 787), skipping the mismatch check at lines 788-797; the review-fix path calls set_state_phase test and continues (lines 894-897), skipping the mismatch check at lines 898-907. In both cases the fix worker ran with a verified model result that is never inspected; the phase then reaches test/commit/archive, and the commit phase does not check model.status. A wrong-model fix worker that exhausted quota on its turn can therefore be committed and archived. Run the mismatch check before the gate_rc==3 continue/transition (or preserve the result and check it on re-entry), and add a mismatched-model + quota-blocked fixture."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 313,
+      "title": "Config cache writes full boss.toml JSON to a predictable, world-readable temp file and never refreshes",
+      "description": "runtime/bin/boss:18 sets BOSS_CONFIG_CACHE_FILE=${TMPDIR:-/tmp}/boss-config-cache-$$-${RANDOM:-0}; config_json reads it (boss-lib.sh:255-262) and writes the complete parsed boss.toml JSON with `>` without mktemp/O_EXCL or chmod 600 (lines 313-314). The JSON includes runner `env` entries, which can hold credentials, and the predictable name in a shared /tmp permits pre-created symlink/clobber attacks and stale-content reads; SIGKILL leaves the file behind (the tests themselves kill -9 boss), and a long-lived waiting boss process keeps serving the cached config for days, so operator edits to [quota] thresholds or runners are ignored until restart. Use a private 0600 mktemp-style file keyed/validated by config mtime/hash (or keep the cache in-process/project .boss), and clean it on signals."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_quota.py",
+      "line": 215,
+      "title": "Reached-limit detection treats sentinel strings as reached and drops reached-only Codex records",
+      "description": "bool_flag (line 208) excludes sentinel strings ('none', 'null', 'false', '0'), but reached_type_of (lines 215-224) returns any non-empty string and is used for reached_type. A Codex/Claude record with `rate_limit_reached_type: 'none'` or `'false'` makes top_reached true; because the value has no window token, build_provider marks both windows reached and blocks work at any usage. Conversely, extract_codex_rate_limits returns (None, None) when no `rate_limits` object exists (lines 480-481), so a rollout record carrying only an enclosing limit-reached flag is ignored and reported unknown instead of blocked, contrary to task 1.2 ('a limit-reached flag marks the provider blocked even without percentages'). Normalize sentinels in reached_type_of and accept reached-only records; test both cases."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_quota.py",
+      "line": 419,
+      "title": "A partially unknown quota provider reports ok with no warning anywhere",
+      "description": "When one window is known and the other is missing, build_provider sets status ok because len(unknown_windows) < len(windows), and warnings are only populated when the whole provider status is unknown (lines 417-424) or stale (425-429). The unknown window appears only as 'week unknown'/'week ?%' in some text lines: provider warnings stay empty, journal preflight/post-turn logs nothing, and doctor falls through to the else branch and reports quota_claude: ok (boss-doctor.sh:147-158). Task 1.2/5.1 and the skill/README say unknown quota data carries a visible warning, and design says missing windows are unknown, never zero. Emit a window-level unknown warning in provider warnings (and thus journal/status/doctor) and cover the QONE fixture for warnings/doctor status."
+    },
+    {
+      "severity": "P3",
+      "file": "README.md",
+      "line": 183,
+      "title": "Documentation says stale quota data is reported as unknown although the adapter reports it ok/blocked with stale=true",
+      "description": "README.md:182-184, boss/SKILL.md:32-34 and CHANGELOG.md:9 say missing, malformed or stale quota data is reported as `unknown` with a visible warning in status, journal and doctor. Probe: a Claude file with at=2020-01-01 and future resets at 41%/30% returns eligibility=eligible, status=ok, stale=true, warnings=[stale...]. It is not unknown, and because preflight/post-turn only journal when eligibility is unknown (boss-run.sh:185-190/224-227), the stale warning is never written to the journal either (status and doctor do warn). Correct the documented behavior (stale is a warning while conservative usage remains in force) or make the runtime treat staleness as documented, and align the journal claim."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 1995,
+      "title": "Quota wait tests can hang the suite instead of failing and use a fixed /tmp path",
+      "description": "The new background-wait tests ignore wait_for's return value (lines 1975, 2035, 2094, 2175) and then call unbounded `wait \"$qpid\"` / `wait \"$apid\"` / `wait \"$spid\"` (lines 1995, 2064, 2101) or a synchronous boss run (2190-2192) with no timeout. If the wait/resume/stop path regresses, the suite hangs until the one-hour fake reset or the CI job timeout instead of reporting a failure. The seed check also uses a fixed shared path QSEED_SRC=/tmp/boss-quota-seed-unused.json (line 2210) and asserts it is absent (2263), so any pre-existing file at that path makes the test fail; it should live under $TMP. Wrap background waits in bounded polling with an explicit fail, and use $TMP for the seed path."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 2322,
+      "title": "Quota gating test coverage cites tasks as complete but leaves several contracted paths untested",
+      "description": "Only queued pre-start (plan), active apply pre-start, apply post-turn and a blocked manual dispatch are exercised. There is no test for blocked preflight before explore/test-fix/review/review-fix, for post-turn gating after explore/test-fix/review/review-fix (including the skipped-mismatch paths above), for restarting while the quota is still blocked (which would catch finding 1), for successful retry clearing manual waiting state (finding 2), for the config cache, for MAX_CODEX_LINES or malformed window fields, or for archive/README example parsing (task 6.3). QDOC_BLK is written at tests/run.sh:2322-2323 but never used, so the doctor blocked branch is entirely untested. These gaps contradict the verification wording of tasks 1.1, 3.2, 3.3, 4.2, 5.1 and 6.3; add targeted fixtures for the listed paths and remove or assert the dead doctor fixture."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 69,
+      "title": "Empty array expansion under set -u breaks bash 3.2 portability in the wait loop",
+      "description": "quota_wait_loop initializes `local -a kinds=()` and expands \"${kinds[@]}\" at line 69. Under bash 3.2 with `set -u` (the project's retained portability rule), expanding an empty array is an unbound-variable error; this occurs when a persisted quota_wait has no kinds/providers/provider. quota_evaluate_kinds_json guards its empty-array expansion with an early length check, but the wait loop does not. Guard the call when the element count is zero (or pass no array), consistent with the runtime's existing bash 3.2 pattern."
+    }
+  ],
+  "reviewed_sha": "550cae579efc2831c549b59235a2727015a362a3"
+}
