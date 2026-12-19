@@ -2526,7 +2526,7 @@ readme_cfg="$(quota_boss "$QSTUB/no-codex-readme" "$QSTUB/no-claude-readme" "" c
 rrc=$?
 check_eq "quota docs: README example config-json" "0" "$rrc"
 check_eq "quota docs: README example quota defaults" "90/97/60" "$(printf '%s' "$readme_cfg" | jq -r '"\(.quota.five_hour_stop_percent)/\(.quota.week_stop_percent)/\(.quota.poll_s)"')"
-if [ -n "$REAL_OPENSPEC" ]; then
+if [ -n "$REAL_OPENSPEC" ] && [ -d "$ROOT/openspec/changes/boss-quota-monitoring" ]; then
   QARCH="$TMP/archive-quota-copy"
   rm -rf "$QARCH"
   mkdir -p "$QARCH"
@@ -2757,6 +2757,41 @@ check_eq "quota review-fix mismatch: phase stays review" "review" "$(printf '%s'
 check_eq "quota review-fix mismatch: state mismatch" "mismatch" "$(jq -r '.model.status // empty' "$P_PRM/.boss/state.json")"
 check_contains "quota review-fix mismatch: journal" "on model mismatch during review fix" "$(cat "$P_PRM/.boss/journal.md")"
 check_not_contains "quota review-fix mismatch: no test gate" "test gate for q-fix-review-m" "$(cat "$P_PRM/.boss/journal.md")"
+
+# 15m. Manual quota clearing must leave unrelated paused states untouched and
+# must not invent a state file for non-monitored plan/review starts.
+new_stub_state quota-manual-preserve
+P_QPRES="$TMP/proj-quota-manual-preserve"
+make_project "$P_QPRES" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QPRES/boss.toml"
+mkdir -p "$P_QPRES/.boss"
+jq -n '{status: "paused", paused: true, stop_requested: true,
+  pause_reason: "dirty_workspace", active_change: "c1", phase: "apply",
+  last_result: {status: "tests_failed", change: "c1"},
+  quota_wait: {provider: "claude", resume_at: 12345},
+  quota_resume: {phase: "apply"}}' >"$P_QPRES/.boss/state.json"
+qpres_before="$(sha256sum "$P_QPRES/.boss/state.json" | cut -d' ' -f1)"
+qpres_plan="$(quota_boss "$QSTUB/no-codex-pres" "$QSTUB/no-claude-pres" "" plan start scope-p --project "$P_QPRES")"
+check_eq "quota manual preserve: plan starts" "started" "$(printf '%s' "$qpres_plan" | jq -r '.status')"
+check_eq "quota manual preserve: plan leaves state untouched" "$qpres_before" "$(sha256sum "$P_QPRES/.boss/state.json" | cut -d' ' -f1)"
+qpres_rev="$(quota_boss "$QSTUB/no-codex-pres" "$QSTUB/no-claude-pres" "" review start q-pres --project "$P_QPRES" --runner opencode)"
+check_eq "quota manual preserve: review starts" "started" "$(printf '%s' "$qpres_rev" | jq -r '.status')"
+qpres_state="$(cat "$P_QPRES/.boss/state.json")"
+check_eq "quota manual preserve: status paused" "paused" "$(printf '%s' "$qpres_state" | jq -r '.status')"
+check_eq "quota manual preserve: paused true" "true" "$(printf '%s' "$qpres_state" | jq -r '.paused')"
+check_eq "quota manual preserve: stop_requested true" "true" "$(printf '%s' "$qpres_state" | jq -r '.stop_requested')"
+check_eq "quota manual preserve: pause reason" "dirty_workspace" "$(printf '%s' "$qpres_state" | jq -r '.pause_reason')"
+check_eq "quota manual preserve: last_result kept" "tests_failed" "$(printf '%s' "$qpres_state" | jq -r '.last_result.status')"
+check_eq "quota manual preserve: quota_wait kept" "claude" "$(printf '%s' "$qpres_state" | jq -r '.quota_wait.provider')"
+check_eq "quota manual preserve: quota_resume kept" "apply" "$(printf '%s' "$qpres_state" | jq -r '.quota_resume.phase')"
+qpres_text="$(quota_boss "$QSTUB/no-codex-pres" "$QSTUB/no-claude-pres" "" status --project "$P_QPRES")"
+check_contains "quota manual preserve: text keeps paused marker" "status: paused (paused)" "$qpres_text"
+new_stub_state quota-manual-nostate
+P_QNS="$TMP/proj-quota-manual-nostate"
+make_project "$P_QNS" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QNS/boss.toml"
+quota_boss "$QSTUB/no-codex-ns" "$QSTUB/no-claude-ns" "" plan start scope-n --project "$P_QNS" >/dev/null
+check_eq "quota manual preserve: no state file invented" "absent" "$([ -e "$P_QNS/.boss/state.json" ] && echo present || echo absent)"
 
 # 16. Version, manifest, generated wrappers and installer in a temporary HOME.
 new_stub_state install

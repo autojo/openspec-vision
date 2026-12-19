@@ -245,7 +245,15 @@ quota_post_turn_gate() {
 # manual worker commands: write waiting_quota and return 0 when blocked, 1 when
 # the worker may start.
 quota_clear_manual_wait() {
-  local project="$1"
+  local project="$1" file state
+  file="$(state_file_for "$project")"
+  [ -f "$file" ] || return 0
+  state="$(state_read_json "$project")"
+  if ! printf '%s' "$state" | jq -e '
+    ((.status // "") == "waiting_quota")
+    or (((.paused // false) == true) and ((.pause_reason // "") == "quota_exhausted"))' >/dev/null 2>&1; then
+    return 0
+  fi
   state_update "$project" '
     . as $s
     | .quota_wait = null
@@ -253,10 +261,7 @@ quota_clear_manual_wait() {
     | .pause_reason = null
     | .paused = false
     | .stop_requested = false
-    | .status = (if ($s.status // "") == "waiting_quota"
-        or (($s.status // "") == "paused" and (($s.pause_reason // "") == "quota_exhausted"))
-        then (if ($s.active_change // $s.active.change // "") == "" then "idle" else "running" end)
-        else ($s.status // "idle") end)
+    | .status = (if ($s.active_change // $s.active.change // "") == "" then "idle" else "running" end)
     | .last_result = (if (($s.last_result.status // "") == "waiting_quota") then null else $s.last_result end)
     | .updated_at = $at
   ' --arg at "$(now_iso)" 2>/dev/null || true

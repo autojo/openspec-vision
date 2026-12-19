@@ -1,0 +1,20 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 254,
+      "title": "Manual quota clearing corrupts unrelated paused and waiting states",
+      "description": "quota_clear_manual_wait unconditionally sets quota_wait=null, quota_resume=null, pause_reason=null, paused=false and stop_requested=false for every non-blocked manual quota check, including the non-monitored opencode branch (line 271) and successful claude/codex checks (line 281) used by cmd_plan, cmd_dispatch and cmd_review. It only conditionally repairs status (lines 256-259), and never checks that the existing state was a quota wait or pause. Probe: a project state with status=paused, paused=true, active_change=c1, last_result.status=tests_failed, passed through quota_manual_block with an opencode runner, ended as {status:\"paused\", paused:false, pause_reason:null, last_result:{status:\"tests_failed\"}}, and boss status text showed 'status: paused' without '(paused)'. Running boss plan start or boss review (common read-ish manual commands) on a project paused for dirty_workspace, tests_failed, model_mismatch, review_findings or archive_failed now silently clears paused/stop flags and any persisted quota_wait/quota_resume of the active change; non-monitored plan/review commands also create a minimal .boss/state.json where none existed. Restrict quota_clear_manual_wait to states that are actually quota waits (status=waiting_quota, or paused with pause_reason=quota_exhausted) and leave unrelated pause/stop/wait state untouched; add a test that a paused non-quota project state survives plan start/review unchanged."
+    },
+    {
+      "severity": "P2",
+      "file": "tests/run.sh",
+      "line": 2529,
+      "title": "The new quota archive dry-run breaks the suite once the change is archived",
+      "description": "The new test copies ROOT/openspec and runs `openspec archive boss-quota-monitoring --yes --json` whenever REAL_OPENSPEC is present, but unlike the earlier boss-autonomous-loop archive block at tests/run.sh:1652 it is not guarded by `[ -d \"$ROOT/openspec/changes/boss-quota-monitoring\" ]`. The workflow follow-up requires archiving this change after review/merge; after archive `openspec archive` exits 1 with `archive_change_not_found` and the three checks at tests/run.sh:2535-2537 fail permanently. Verified in a temp copy: first archive rc 0, second rc 1 with archive_change_not_found. Guard the block on the active change directory existing (or skip when already archived) so the suite stays green after the required archive, as the prior change's archive test does."
+    }
+  ],
+  "reviewed_sha": "751369c791e0951390e356a9a4fd20a94345653a"
+}
