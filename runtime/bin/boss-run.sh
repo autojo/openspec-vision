@@ -706,7 +706,14 @@ cmd_run() {
             break
           fi
           if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
-          model_result="$(exec 8>&-; run_exploration "$project" "$active" "$plan_runner" "$branch")" || exit 1
+          if ! model_result="$(exec 8>&-; run_exploration "$project" "$active" "$plan_runner" "$branch")"; then
+            pause_change "$project" "because sending the prompt to the plan worker failed" \
+              "$(jq -nc --arg change "$active" --arg phase "$phase" --arg at "$(now_iso)" \
+                '{status: "prompt_failed", change: $change, phase: $phase, at: $at}')"
+            outcome="prompt_failed"
+            stop_loop=1
+            break
+          fi
           quota_post_turn_gate "$project" "$(quota_runner_kind "$plan_runner")" "$active" "explore"
           gate_rc=$?
           if [ "$gate_rc" -eq 2 ]; then
@@ -753,7 +760,14 @@ cmd_run() {
           if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
           test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
           apply_prompt="$(compose_apply_prompt "$project" "$active" "$apply_runner" "$branch" "$test_cmd")"
-          model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt")" || exit 1
+          if ! model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt")"; then
+            pause_change "$project" "because sending the prompt to the apply worker failed" \
+              "$(jq -nc --arg change "$active" --arg phase "$phase" --arg at "$(now_iso)" \
+                '{status: "prompt_failed", change: $change, phase: $phase, at: $at}')"
+            outcome="prompt_failed"
+            stop_loop=1
+            break
+          fi
           quota_post_turn_gate "$project" "$(quota_runner_kind "$apply_runner")" "$active" "apply"
           gate_rc=$?
           if [ "$gate_rc" -eq 2 ]; then
@@ -816,9 +830,16 @@ cmd_run() {
             if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
             test_tail="$(test_output_tail "$(printf '%s' "$test_out" | jq -r '.log')" 40)"
             local fix_prompt
-            fix_prompt="$(compose_test_fix_prompt "$active" "$test_result" "$test_count" "$test_tail" "$(printf '%s' "$test_out" | jq -r '.command')")"
+            fix_prompt="$(compose_test_fix_prompt "$project" "$active" "$test_result" "$test_count" "$test_tail" "$(printf '%s' "$test_out" | jq -r '.command')")"
             journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1)))"
-            model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
+            if ! model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")"; then
+              pause_change "$project" "because sending the prompt to the apply worker failed" \
+                "$(jq -nc --arg change "$active" --arg phase "$phase" --arg at "$(now_iso)" \
+                  '{status: "prompt_failed", change: $change, phase: $phase, at: $at}')"
+              outcome="prompt_failed"
+              stop_loop=1
+              break
+            fi
             quota_post_turn_gate "$project" "$(quota_runner_kind "$apply_runner")" "$active" "test"
             gate_rc=$?
             if [ "$gate_rc" -eq 2 ]; then
@@ -861,7 +882,7 @@ cmd_run() {
           fi
           ;;
         review)
-          local review_name review_runner review_out review_verdict review_findings review_round max_rounds apply_runner model_result
+          local review_name review_runner review_out review_verdict review_findings review_round max_rounds apply_runner model_result test_cmd
           review_name="$(review_runner_configured "$project" 2>/dev/null || true)"
           if [ -z "$review_name" ]; then
             state_update "$project" '.last_review = {result: "skipped", reason: "no_review_runner", at: $at} | .active.last_review = .last_review' --arg at "$(now_iso)"
@@ -877,7 +898,14 @@ cmd_run() {
             break
           fi
           if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
-          review_out="$(exec 8>&-; review_worker_turn "$project" "$active" "$review_runner")" || exit 1
+          if ! review_out="$(exec 8>&-; review_worker_turn "$project" "$active" "$review_runner")"; then
+            pause_change "$project" "because sending the prompt to the review worker failed" \
+              "$(jq -nc --arg change "$active" --arg phase "$phase" --arg at "$(now_iso)" \
+                '{status: "prompt_failed", change: $change, phase: $phase, at: $at}')"
+            outcome="prompt_failed"
+            stop_loop=1
+            break
+          fi
           quota_post_turn_gate "$project" "$(quota_runner_kind "$review_runner")" "$active" "review"
           gate_rc=$?
           if [ "$gate_rc" -eq 2 ]; then
@@ -924,9 +952,17 @@ cmd_run() {
             if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
             local finding_text fix_prompt
             finding_text="$(printf '%s' "$review_findings" | jq -r '.[]? | if type == "string" then . else tostring end')"
-            fix_prompt="$(compose_review_fix_prompt "$active" "$finding_text")"
+            test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
+            fix_prompt="$(compose_review_fix_prompt "$project" "$active" "$finding_text" "$test_cmd")"
             journal_append "$project" "returning review findings for $active to the apply worker"
-            model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || exit 1
+            if ! model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")"; then
+              pause_change "$project" "because sending the prompt to the apply worker failed" \
+                "$(jq -nc --arg change "$active" --arg phase "$phase" --arg at "$(now_iso)" \
+                  '{status: "prompt_failed", change: $change, phase: $phase, at: $at}')"
+              outcome="prompt_failed"
+              stop_loop=1
+              break
+            fi
             quota_post_turn_gate "$project" "$(quota_runner_kind "$apply_runner")" "$active" "review"
             gate_rc=$?
             if [ "$gate_rc" -eq 2 ]; then

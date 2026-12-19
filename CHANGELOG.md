@@ -1,3 +1,18 @@
+## 2.1.1
+
+### Fixed
+
+- Apply, test-fix and review-fix prompts route the configured test command
+  through `boss run-locked --project ...` and require the worker to wait for
+  it, so worker tests cannot race the boss suite-lock gate.
+- Prompt delivery failures no longer leave a stale worker-turn baseline:
+  `send_prompt` returns an error instead of exiting, callers finish the
+  worker-turn ownership snapshot, and the run loop pauses with
+  `prompt_failed` so the next `boss run` can resume cleanly. A stalled waiter
+  is watched briefly for a working state or visible delivery tag before being
+  treated as failed.
+- `BOSS_VERSION` is `2.1.1`.
+
 ## 2.1.0
 
 ### Added

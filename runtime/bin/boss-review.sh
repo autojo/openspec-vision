@@ -88,7 +88,9 @@ review_worker_turn() {
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   journal_append "$project" "review round for $change at $sha started (reviewer $(printf '%s' "$runner" | jq -r '.name'))"
-  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind"
+  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind"; then
+    return 1
+  fi
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid"
   session_id="$worker_session"

@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.1.0"
+BOSS_VERSION="2.1.1"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -22,6 +22,7 @@ BOSS_AGENT_START_TIMEOUT_MS="${BOSS_AGENT_START_TIMEOUT_MS:-120000}"
 BOSS_AGENT_BUSY_RETRY_MS="${BOSS_AGENT_BUSY_RETRY_MS:-30000}"
 BOSS_AGENT_TUI_TIMEOUT_MS="${BOSS_AGENT_TUI_TIMEOUT_MS:-60000}"
 BOSS_AGENT_PROMPT_TIMEOUT_MS="${BOSS_AGENT_PROMPT_TIMEOUT_MS:-90000}"
+BOSS_AGENT_PROMPT_GRACE_MS="${BOSS_AGENT_PROMPT_GRACE_MS:-10000}"
 BOSS_AGENT_PROMPT_RETRY_S="${BOSS_AGENT_PROMPT_RETRY_S:-2}"
 BOSS_AGENT_SETTLE_TIMEOUT_MS="${BOSS_AGENT_SETTLE_TIMEOUT_MS:-7200000}"
 BOSS_RUNNER_READY_TIMEOUT_MS="${BOSS_RUNNER_READY_TIMEOUT_MS:-90000}"
@@ -58,13 +59,20 @@ log() {
 
 die_json() {
   local code="$1" msg="$2" extra="${3:-}"
+  prompt_error_json "$code" "$msg" "$extra"
+  exit 1
+}
+
+# prompt_error_json <code> <message> [<extra-json>] -- print the standard JSON
+# error object to stderr without exiting, for callers that must clean up state.
+prompt_error_json() {
+  local code="$1" msg="$2" extra="${3:-}"
   if [ -n "$extra" ] && printf '%s' "$extra" | jq -e . >/dev/null 2>&1; then
     jq -nc --arg code "$code" --arg msg "$msg" --argjson extra "$extra" \
       '{error: $code, message: $msg} + $extra' >&2
   else
     jq -nc --arg code "$code" --arg msg "$msg" '{error: $code, message: $msg}' >&2
   fi
-  exit 1
 }
 
 usage_error() {
@@ -1197,6 +1205,16 @@ explore_prompt_for() {
   printf 'Do not implement code in this turn; only the change artifacts belong to the exploration.\n'
 }
 
+test_lock_instruction() {
+  local project="$1" test_cmd="$2" proj_q test_q
+  [ -n "$test_cmd" ] || return 0
+  proj_q="$(printf '%s' "$project" | sed "s/'/'\\\\''/g")"
+  test_q="$(printf '%s' "$test_cmd" | sed "s/'/'\\\\''/g")"
+  printf 'Run the project tests through the shared suite lock, never directly and never in the background:\n'
+  printf "  boss run-locked --project '%s' -- bash -lc '%s'\n" "$proj_q" "$test_q"
+  printf 'Wait for that command to finish and report the executed test count and result before ending your turn.\n'
+}
+
 compose_apply_prompt() {
   local project="$1" change="$2" runner="$3" branch="$4" test_cmd="$5"
   local kind cmd template
@@ -1209,7 +1227,8 @@ compose_apply_prompt() {
   printf 'Run '\''openspec instructions apply --change "%s" --json'\'' in the project and follow the returned instruction and task list.\n' "$change"
   printf 'Context files: openspec/changes/%s/proposal.md, openspec/changes/%s/design.md, openspec/changes/%s/specs, openspec/changes/%s/tasks.md.\n' "$change" "$change" "$change" "$change"
   if [ -n "$test_cmd" ]; then
-    printf 'The project test command is: %s\nRun it and report the executed test count and result.\n' "$test_cmd"
+    printf 'The project test command is: %s\n' "$test_cmd"
+    test_lock_instruction "$project" "$test_cmd"
   fi
   printf 'Commit policy: do not commit; the boss commits tested work.\n'
   printf 'End your turn when the change is applied or you are blocked, and report what remains.\n'
@@ -1221,18 +1240,23 @@ compose_explore_prompt() {
 }
 
 compose_test_fix_prompt() {
-  local change="$1" result="$2" count="$3" log_tail="$4" test_cmd="$5"
+  local project="$1" change="$2" result="$3" count="$4" log_tail="$5" test_cmd="$6"
   printf 'The test gate for change "%s" did not pass (result: %s, executed tests: %s).\n' "$change" "$result" "${count:-unknown}"
   printf 'Configured test command: %s\n' "$test_cmd"
+  test_lock_instruction "$project" "$test_cmd"
   printf 'Fix the implementation so the tests pass with a positive executed test count, then report the count and result.\n'
   printf 'Test output tail:\n%s\n' "$log_tail"
   printf 'End your turn when done or blocked.\n'
 }
 
 compose_review_fix_prompt() {
-  local change="$1" findings="$2"
+  local project="$1" change="$2" findings="$3" test_cmd="${4:-}"
   printf 'The independent review of change "%s" reported findings.\n' "$change"
   printf 'Fix every finding, keep the test gate green, and report what changed.\n'
+  if [ -n "$test_cmd" ]; then
+    printf 'Configured test command: %s\n' "$test_cmd"
+    test_lock_instruction "$project" "$test_cmd"
+  fi
   printf 'Findings:\n%s\n' "$findings"
   printf 'End your turn when done or blocked.\n'
 }
@@ -1548,9 +1572,18 @@ pane_has_paste_placeholder() {
   printf '%s' "$visible" | grep -q '\[Pasted text'
 }
 
+pane_visible_contains() {
+  local target="$1" needle="$2" pane visible
+  [ -n "$needle" ] || return 1
+  pane="$(exec 8>&-; herdr agent get "$target" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+  [ -n "$pane" ] || pane="$target"
+  visible="$(exec 8>&-; herdr pane read "$pane" --source visible --lines 60 2>/dev/null || true)"
+  printf '%s' "$visible" | grep -Fq -- "$needle"
+}
+
 send_prompt() {
   local agent="$1" text="$2" kind="${3:-}" out rc code deadline wait_s now remaining rpc_timeout state
-  local nonce send_text
+  local nonce send_text grace_deadline
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
   send_text="$text
 
@@ -1567,8 +1600,9 @@ Delivery tag (ignore): $nonce"
       return 0
     fi
     code="$(printf '%s' "$out" | jq -r '.error.code // "unknown"' 2>/dev/null || true)"
-    die_json "prompt_failed" "sending prompt to $agent failed: $code" \
+    prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
       "$(herdr_error_extra "$out")"
+    return 1
   fi
   while :; do
     now="$(now_ms)"
@@ -1621,16 +1655,37 @@ Delivery tag (ignore): $nonce"
             return 0
             ;;
         esac
-        die_json "prompt_failed" "sending prompt to $agent failed: $code" \
+        # A stalled waiter can be a status-reporting lag: the prompt may have
+        # reached the worker and be running, or its delivery tag may already be
+        # visible. Watch briefly before declaring delivery failed.
+        grace_deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_GRACE_MS ))
+        while [ "$(now_ms)" -lt "$grace_deadline" ]; do
+          sleep 0.3 2>/dev/null || sleep 1
+          state="$(agent_state_of "$agent")"
+          case "$state" in
+            working|blocked|done)
+              log "prompt reported $code but the agent became '$state'; treating it as accepted"
+              return 0
+              ;;
+          esac
+          if pane_visible_contains "$agent" "$nonce"; then
+            log "prompt reported $code but its delivery tag is visible; treating it as accepted"
+            return 0
+          fi
+        done
+        prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
           "$(herdr_error_extra "$out")"
+        return 1
         ;;
       *)
-        die_json "prompt_failed" "sending prompt to $agent failed: $code" \
+        prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
           "$(herdr_error_extra "$out")"
+        return 1
         ;;
     esac
   done
-  die_json "prompt_failed" "prompt did not take effect for $agent within $(( BOSS_AGENT_PROMPT_TIMEOUT_MS / 1000 ))s"
+  prompt_error_json "prompt_failed" "prompt did not take effect for $agent within $(( BOSS_AGENT_PROMPT_TIMEOUT_MS / 1000 ))s"
+  return 1
 }
 
 # wait_worker_settle <agent-or-pane> [<timeout-ms>] [<kind>] [<session-id>]
