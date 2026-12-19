@@ -23,11 +23,13 @@ set_state_phase() {
 # --- quota wait loop and gating -----------------------------------------
 
 quota_stop_during_wait() {
-  local project="$1" state active phase
+  local project="$1" state active phase at
   rm -f "$(stop_file_for "$project")" 2>/dev/null || true
   state="$(state_read_json "$project")"
   active="$(printf '%s' "$state" | jq -r '.active_change // .active.change // empty')"
   phase="$(printf '%s' "$state" | jq -r '.phase // empty')"
+  at="$(now_iso)"
+  operator_cancel_pending_and_overrides "$project" "$at" "stop" || true
   state_update "$project" '
     .paused = true
     | .stop_requested = false
@@ -306,8 +308,18 @@ quota_manual_blocked_json() {
       context: ($w.context // null), phase: ($w.phase // null)}'
 }
 
+# pause_change <project> <reason> <result-json> [<request-context-json>] --
+# pause with the named result, create one operator request for actionable stop
+# kinds and suppress it when a requested stop wins the boundary race. Returns 1
+# (with PAUSE_OUTCOME=stopped) when the stop won.
 pause_change() {
-  local project="$1" reason="$2" result_json="${3:-null}"
+  local project="$1" reason="$2" result_json="${3:-null}" context_json="${4:-}"
+  PAUSE_OUTCOME=""
+  if stop_requested_now "$project"; then
+    honor_stop "$project"
+    PAUSE_OUTCOME="stopped"
+    return 1
+  fi
   state_update "$project" '
     .paused = true
     | .stop_requested = false
@@ -315,16 +327,29 @@ pause_change() {
     | .last_result = $r
     | .updated_at = $at
   ' --argjson r "$result_json" --arg at "$(now_iso)"
-  local active phase
+  local active phase kind
   active="$(state_read_json "$project" | jq -r '.active_change // .active.change // empty')"
   phase="$(state_read_json "$project" | jq -r '.phase // empty')"
   journal_append "$project" "paused $reason; active change ${active:-none} phase ${phase:-none}"
+  kind="$(printf '%s' "$result_json" | jq -r '.status // empty' 2>/dev/null || true)"
+  if operator_request_actionable "$kind"; then
+    [ -n "$context_json" ] || context_json="$result_json"
+    printf '%s' "$context_json" | jq -e 'type == "object"' >/dev/null 2>&1 || context_json="$result_json"
+    if ! operator_request_create "$project" "$kind" "$reason" "$context_json" >/dev/null; then
+      if [ -f "$(stop_file_for "$project")" ]; then
+        honor_stop "$project"
+        PAUSE_OUTCOME="stopped"
+        return 1
+      fi
+    fi
+  fi
+  return 0
 }
 
 # pause_worker_turn_failure <project> <change> <phase> <rc> <what> -- map a
 # worker call failure to a named pause outcome in WORKER_FAILURE_OUTCOME.
 pause_worker_turn_failure() {
-  local project="$1" change="$2" phase="$3" rc="$4" what="$5" status reason
+  local project="$1" change="$2" phase="$3" rc="$4" what="$5" status reason result context
   case "$rc" in
     2)
       status="worker_settle_unavailable"
@@ -339,10 +364,14 @@ pause_worker_turn_failure() {
       reason="because sending the prompt to the $what worker failed"
       ;;
   esac
-  pause_change "$project" "$reason" \
-    "$(jq -nc --arg change "$change" --arg phase "$phase" --arg status "$status" --arg at "$(now_iso)" \
-      '{status: $status, change: $change, phase: $phase, at: $at}')"
-  WORKER_FAILURE_OUTCOME="$status"
+  result="$(jq -nc --arg change "$change" --arg phase "$phase" --arg status "$status" --arg what "$what" --arg at "$(now_iso)" \
+    '{status: $status, change: $change, phase: $phase, operation: $what, at: $at}')"
+  context="$result"
+  if pause_change "$project" "$reason" "$result" "$context"; then
+    WORKER_FAILURE_OUTCOME="$status"
+  else
+    WORKER_FAILURE_OUTCOME="${PAUSE_OUTCOME:-stopped}"
+  fi
 }
 
 # dirty_guard_check_and_pause <project> <context> [<active-change>] -- fail
@@ -365,14 +394,8 @@ dirty_guard_check_and_pause() {
     result="$(jq -nc --arg change "$active" --arg err "$err" --arg at "$(now_iso)" \
       '{status: "snapshot_error", change: (if $change == "" then null else $change end), error: $err, at: $at}')"
     DIRTY_GUARD_OUTCOME="snapshot_error"
-    if [ -n "$active" ]; then
-      pause_change "$project" "$context: working-tree snapshot failed: $err" "$result"
-    else
-      state_update "$project" '
-        .status = "paused" | .paused = true | .stop_requested = false
-        | .last_result = $r | .updated_at = $at
-      ' --argjson r "$result" --arg at "$(now_iso)"
-      journal_append "$project" "$context: working-tree snapshot failed: $err"
+    if ! pause_change "$project" "$context: working-tree snapshot failed: $err" "$result" "$result"; then
+      DIRTY_GUARD_OUTCOME="${PAUSE_OUTCOME:-stopped}"
     fi
     return 1
   fi
@@ -380,22 +403,18 @@ dirty_guard_check_and_pause() {
   result="$(jq -nc --arg change "$active" --argjson paths "$paths" --arg at "$(now_iso)" \
     '{status: "dirty_workspace", change: (if $change == "" then null else $change end), paths: $paths, at: $at}')"
   DIRTY_GUARD_OUTCOME="dirty_workspace"
-  if [ -n "$active" ]; then
-    pause_change "$project" "$context: unrelated uncommitted files in the checkout" "$result"
-  else
-    state_update "$project" '
-      .status = "paused" | .paused = true | .stop_requested = false
-      | .last_result = $r | .updated_at = $at
-    ' --argjson r "$result" --arg at "$(now_iso)"
-    journal_append "$project" "$context: unrelated uncommitted files in the checkout"
+  if ! pause_change "$project" "$context: unrelated uncommitted files in the checkout" "$result" "$result"; then
+    DIRTY_GUARD_OUTCOME="${PAUSE_OUTCOME:-stopped}"
   fi
   return 1
 }
 
 honor_stop() {
-  local project="$1" active phase result
+  local project="$1" active phase result at
   rm -f "$(stop_file_for "$project")" 2>/dev/null || true
-  state_update "$project" '.paused = true | .stop_requested = false | .status = "paused" | .updated_at = $at' --arg at "$(now_iso)"
+  at="$(now_iso)"
+  operator_cancel_pending_and_overrides "$project" "$at" "stop" || true
+  state_update "$project" '.paused = true | .stop_requested = false | .status = "paused" | .updated_at = $at' --arg at "$at"
   active="$(state_read_json "$project" | jq -r '.active_change // .active.change // empty')"
   phase="$(state_read_json "$project" | jq -r '.phase // empty')"
   result="$(jq -nc --arg active "$active" --arg phase "$phase" --arg at "$(now_iso)" \
@@ -405,7 +424,7 @@ honor_stop() {
 }
 
 cmd_stop() {
-  local project_name="" json_only=0 arg project active phase held=false
+  local project_name="" json_only=0 arg project active phase held=false pending_id="" at sup_active=false
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
@@ -418,34 +437,45 @@ cmd_stop() {
   done
   project="$(resolve_project "$project_name")"
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
-  printf '%s\n' "$(now_iso)" >"$(stop_file_for "$project")" 2>/dev/null || true
+  at="$(now_iso)"
+  if supervisor_lock_held "$project"; then
+    sup_active=true
+    printf '%s\n' "$at" >"$(supervisor_stop_file_for "$project")" 2>/dev/null || true
+  fi
+  printf '%s\n' "$at" >"$(stop_file_for "$project")" 2>/dev/null || true
   if run_lock_held "$project"; then
     held=true
     if [ -f "$(state_file_for "$project")" ]; then
-      state_update "$project" '.stop_requested = true | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+      state_update "$project" '.stop_requested = true | .updated_at = $at' --arg at "$at" 2>/dev/null || true
     fi
   else
     rm -f "$(stop_file_for "$project")" 2>/dev/null || true
+    pending_id="$(state_read_json "$project" | jq -r '.pending_request.id // empty' 2>/dev/null || true)"
     if [ -f "$(state_file_for "$project")" ]; then
-      state_update "$project" '.stop_requested = false | .paused = true | .status = "paused" | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+      state_update "$project" '.stop_requested = false | .paused = true | .status = "paused" | .updated_at = $at' --arg at "$at" 2>/dev/null || true
     else
-      state_update "$project" '{status: "paused", paused: true, stop_requested: false, active_change: null, phase: null, updated_at: $at}' --arg at "$(now_iso)" 2>/dev/null || true
+      state_update "$project" '{status: "paused", paused: true, stop_requested: false, active_change: null, phase: null, updated_at: $at}' --arg at "$at" 2>/dev/null || true
     fi
+    operator_cancel_pending_and_overrides "$project" "$at" "stop" || true
   fi
   active="$(state_read_json "$project" | jq -r '.active_change // .active.change // empty')"
   phase="$(state_read_json "$project" | jq -r '.phase // empty')"
   journal_append "$project" "stop requested"
   if [ "$held" = "true" ]; then
-    jq -nc --arg project "$project" --arg active "$active" --arg phase "$phase" \
+    jq -nc --arg project "$project" --arg active "$active" --arg phase "$phase" --argjson sup "$sup_active" \
       '{project: $project, status: "stop_requested", requested: true,
         stop_requested: true, active_change: (if $active == "" then null else $active end),
-        phase: (if $phase == "" then null else $phase end)}'
+        phase: (if $phase == "" then null else $phase end),
+        supervisor_stop_requested: $sup,
+        cancelled_request_id: null}'
   else
-    jq -nc --arg project "$project" --arg active "$active" --arg phase "$phase" \
+    jq -nc --arg project "$project" --arg active "$active" --arg phase "$phase" --arg cancelled "$pending_id" --argjson sup "$sup_active" \
       '{project: $project, status: "paused", stopped: true,
         requested: true, stop_requested: false, paused: true,
         active_change: (if $active == "" then null else $active end),
-        phase: (if $phase == "" then null else $phase end)}'
+        phase: (if $phase == "" then null else $phase end),
+        supervisor_stop_requested: $sup,
+        cancelled_request_id: (if $cancelled == "" then null else $cancelled end)}'
   fi
 }
 
@@ -543,17 +573,36 @@ cmd_run() {
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
   BOSS_RUN_PROJECT="$project"
-  # A crash during a worker turn leaves its baseline in state; adopt only the
-  # files changed during that turn before checking the working tree.
-  state_finish_worker_turn "$project"
-  # Refuse/pause a resumed active change when unrelated uncommitted work
-  # exists; only the active change's own recorded work is allowed.
   project_state="$(state_read_json "$project")"
-  local initial_active
-  initial_active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
-  if [ -n "$initial_active" ]; then
-    if ! dirty_guard_check_and_pause "$project" "on resume" "$initial_active"; then
-      outcome="$DIRTY_GUARD_OUTCOME"
+  local pending_before
+  pending_before="$(printf '%s' "$project_state" | jq -c '.pending_request // null' 2>/dev/null || printf 'null')"
+  if [ -n "$pending_before" ] && [ "$pending_before" != "null" ]; then
+    if [ "${BOSS_EXPLICIT_RESUME:-0}" != "1" ]; then
+      # A plain run with an open request does no work at all: no ownership/dirty
+      # mutation, gate, worker, counter reset or pause clearing.
+      outcome="pending_operator_request"
+    else
+      if ! operator_request_resolve_on_resume "$project"; then
+        exit 1
+      fi
+      if [ "${REQUEST_RESUME_OUTCOME:-}" = "inspect" ]; then
+        outcome="operator_inspect"
+      fi
+    fi
+  fi
+  if [ -z "$outcome" ]; then
+    # A crash during a worker turn leaves its baseline in state; adopt only the
+    # files changed during that turn before checking the working tree.
+    state_finish_worker_turn "$project"
+    # Refuse/pause a resumed active change when unrelated uncommitted work
+    # exists; only the active change's own recorded work is allowed.
+    project_state="$(state_read_json "$project")"
+    local initial_active
+    initial_active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
+    if [ -n "$initial_active" ]; then
+      if ! dirty_guard_check_and_pause "$project" "on resume" "$initial_active"; then
+        outcome="$DIRTY_GUARD_OUTCOME"
+      fi
     fi
   fi
   if [ -z "$outcome" ]; then
@@ -563,25 +612,31 @@ cmd_run() {
     # waiting_quota state is not cleared before its quota is re-probed.
     rm -f "$(stop_file_for "$project")" 2>/dev/null || true
     if [ "${BOSS_EXPLICIT_RESUME:-0}" = "1" ] && [ -n "$initial_active" ]; then
-      local resume_state resume_status resume_kind resume_phase
+      local resume_state resume_status resume_kind resume_phase resume_dispatch resume_override
       resume_state="$(state_read_json "$project")"
       resume_status="$(printf '%s' "$resume_state" | jq -r '.last_result.status // empty')"
       resume_kind="$(printf '%s' "$resume_state" | jq -r '.pending_fix.kind // empty')"
-      if [ "$resume_kind" = "$resume_status" ] && { [ "$resume_status" = "tests_failed" ] || [ "$resume_status" = "review_findings" ]; }; then
+      resume_dispatch="$(printf '%s' "$resume_state" | jq -c '.resume_dispatch // null')"
+      if [ "$resume_dispatch" = "null" ] && [ "$resume_kind" = "$resume_status" ] && { [ "$resume_status" = "tests_failed" ] || [ "$resume_status" = "review_findings" ]; }; then
         if [ "$resume_status" = "tests_failed" ]; then resume_phase="test"; else resume_phase="review"; fi
+        resume_override="$(printf '%s' "$resume_state" | jq -c --arg k "$resume_status" '.budget_overrides[$k] // null')"
         state_update "$project" '
           .resume_dispatch = .pending_fix
           | .phase = $p
           | (if (.active | type) == "object" then .active.phase = $p else . end)
           | .apply_fix_rounds = 0
           | .review_window_shas = []
+          | .budget_overrides = ((.budget_overrides // {}) | del(.[$kind]))
           | .updated_at = $at
-        ' --arg p "$resume_phase" --arg at "$(now_iso)"
+        ' --arg p "$resume_phase" --arg kind "$resume_status" --arg at "$(now_iso)"
+        if [ "$resume_override" != "null" ]; then
+          journal_budget_override_cleared "$project" "$resume_status" "$resume_override" "fresh continue"
+        fi
         journal_append "$project" "explicit resume from $resume_status budget pause: fresh budget window (max_apply_fix_rounds=$max_apply_fix, max_review_rounds=$max_review); dispatching stored $resume_kind fix"
       fi
     fi
     if [ ! -f "$(state_file_for "$project")" ]; then
-      state_update "$project" '{status: "running", paused: false, stop_requested: false, active_change: null, phase: null, updated_at: $at}' --arg at "$(now_iso)"
+      state_update "$project" '{status: "running", paused: false, stop_requested: false, active_change: null, phase: null, pending_request: null, last_request: null, budget_overrides: {}, request_seq: 0, updated_at: $at}' --arg at "$(now_iso)"
       journal_append "$project" "loop run started"
     else
       local quota_wait_pending=false quota_wait_rc=0
@@ -677,6 +732,7 @@ cmd_run() {
       branch="$(git_ensure_change_branch "$project" "$next" "$base")" || exit 1
       local started
       started="$(now_iso)"
+      budget_overrides_clear_all "$project" "new change"
       state_update "$project" '
         .version = 1
         | .active_change = $change
@@ -694,6 +750,7 @@ cmd_run() {
         | .plan_worker = null
         | .apply_fix_rounds = 0
         | .review_window_shas = []
+        | .budget_overrides = {}
         | .pending_fix = null
         | .resume_dispatch = null
         | .last_test = null
@@ -772,23 +829,29 @@ cmd_run() {
           fi
           if [ "$gate_rc" -eq 1 ]; then exit 1; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
-            local mismatch_json
+            local mismatch_json mismatch_result
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
-            pause_change "$project" "on model mismatch during exploration" \
-              "$(jq -nc --arg change "$active" --arg phase "explore" --argjson m "$mismatch_json" \
-                '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-            outcome="model_mismatch"
+            mismatch_result="$(jq -nc --arg change "$active" --arg phase "explore" --argjson m "$mismatch_json" --arg at "$(now_iso)" \
+              '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: $at}')"
+            if pause_change "$project" "on model mismatch during exploration" "$mismatch_result" "$mismatch_result"; then
+              outcome="model_mismatch"
+            else
+              outcome="${PAUSE_OUTCOME:-stopped}"
+            fi
             stop_loop=1
             break
           fi
           if [ "$gate_rc" -eq 3 ]; then continue; fi
           if ! artifacts_ready "$project" "$active"; then
-            local art
+            local art art_result
             art="$(artifacts_ready_json "$project" "$active")"
-            pause_change "$project" "because exploration did not write the change artifacts" \
-              "$(jq -nc --arg change "$active" --argjson a "$art" \
-                '{status: "artifacts_missing", change: $change, artifacts: $a, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-            outcome="artifacts_missing"
+            art_result="$(jq -nc --arg change "$active" --argjson a "$art" --arg at "$(now_iso)" \
+              '{status: "artifacts_missing", change: $change, artifacts: $a, at: $at}')"
+            if pause_change "$project" "because exploration did not write the change artifacts" "$art_result" "$art_result"; then
+              outcome="artifacts_missing"
+            else
+              outcome="${PAUSE_OUTCOME:-stopped}"
+            fi
             stop_loop=1
             break
           fi
@@ -825,12 +888,15 @@ cmd_run() {
           fi
           if [ "$gate_rc" -eq 1 ]; then exit 1; fi
           if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
-            local mismatch_json
+            local mismatch_json mismatch_result
             mismatch_json="$(state_read_json "$project" | jq -c '.model')"
-            pause_change "$project" "on model mismatch during apply" \
-              "$(jq -nc --arg change "$active" --arg phase "apply" --argjson m "$mismatch_json" \
-                '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-            outcome="model_mismatch"
+            mismatch_result="$(jq -nc --arg change "$active" --arg phase "apply" --argjson m "$mismatch_json" --arg at "$(now_iso)" \
+              '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: $at}')"
+            if pause_change "$project" "on model mismatch during apply" "$mismatch_result" "$mismatch_result"; then
+              outcome="model_mismatch"
+            else
+              outcome="${PAUSE_OUTCOME:-stopped}"
+            fi
             stop_loop=1
             break
           fi
@@ -864,23 +930,36 @@ cmd_run() {
             journal_append "$project" "test gate for $active: $test_result (executed $test_count)"
           fi
           if [ "$test_result" = "pass" ]; then
+            budget_override_clear_kind "$project" "tests_failed" "green test gate"
             set_state_phase "$project" commit
             state_update "$project" '.apply_fix_rounds = 0 | .pending_fix = null | .resume_dispatch = null | .last_result = {status: "tests_passed", change: $c, count: $n, at: $at} | .updated_at = $at' \
               --arg c "$active" --argjson n "$test_count" --arg at "$(now_iso)"
           else
+            local effective_apply extra_rounds budget_at budget_result budget_context
             fix_rounds="$(state_read_json "$project" | jq -r '.apply_fix_rounds // 0')"
-            if [ "$fix_rounds" -ge "$max_apply_fix" ] 2>/dev/null; then
-              local budget_at
+            effective_apply="$(operator_effective_limit_for "$project" "tests_failed" "$max_apply_fix")"
+            if [ "$fix_rounds" -ge "$effective_apply" ] 2>/dev/null; then
               budget_at="$(now_iso)"
-              pause_change "$project" "after the test gate stayed red for $active ($fix_rounds/$max_apply_fix test-fix attempts in this window)" \
-                "$(jq -nc --arg change "$active" --argjson t "$test_out" --argjson rounds "$fix_rounds" --argjson limit "$max_apply_fix" --arg at "$budget_at" \
-                  '{status: "tests_failed", change: $change, test: $t, fix_rounds: $rounds, limit: $limit, max_apply_fix_rounds: $limit, at: $at}')"
-              state_update "$project" '
-                .pending_fix = {kind: "tests_failed", change: $change, test: $t, fix_rounds: $rounds, limit: $limit, at: $at}
-                | .updated_at = $at
-              ' --arg change "$active" --argjson t "$test_out" --argjson rounds "$fix_rounds" --argjson limit "$max_apply_fix" --arg at "$budget_at"
-              journal_append "$project" "budget pause for $active: test-fix window $fix_rounds/$max_apply_fix exhausted; effective limit max_apply_fix_rounds=$max_apply_fix"
-              outcome="tests_failed"
+              extra_rounds="$(state_read_json "$project" | jq -r '.budget_overrides.tests_failed.extra_rounds // 0')"
+              budget_result="$(jq -nc --arg change "$active" --argjson t "$test_out" --argjson rounds "$fix_rounds" \
+                --argjson limit "$effective_apply" --argjson base "$max_apply_fix" --argjson extra "$extra_rounds" --arg at "$budget_at" \
+                '{status: "tests_failed", change: $change, test: $t, fix_rounds: $rounds, limit: $limit, max_apply_fix_rounds: $limit, base_limit: $base, extra_rounds: $extra, effective_limit: $limit, at: $at}')"
+              budget_context="$(jq -nc --arg change "$active" --argjson t "$test_out" --argjson counter "$fix_rounds" \
+                --argjson base "$max_apply_fix" --argjson extra "$extra_rounds" --argjson effective "$effective_apply" --arg at "$budget_at" \
+                '{budget_kind: "test_fix", counter: $counter, fix_rounds: $counter, configured_limit: $base, base_limit: $base,
+                  extra_rounds: $extra, effective_limit: $effective, pending_fix_kind: "tests_failed",
+                  change: $change, test: {result: $t.result, count: $t.count, failed: $t.failed}, at: $at}')"
+              if pause_change "$project" "after the test gate stayed red for $active ($fix_rounds/$effective_apply test-fix attempts in this window)" "$budget_result" "$budget_context"; then
+                state_update "$project" '
+                  .pending_fix = {kind: "tests_failed", change: $change, test: $t, fix_rounds: $rounds, limit: $limit, base_limit: $base, extra_rounds: $extra, effective_limit: $limit, at: $at}
+                  | .updated_at = $at
+                ' --arg change "$active" --argjson t "$test_out" --argjson rounds "$fix_rounds" --argjson limit "$effective_apply" \
+                  --argjson base "$max_apply_fix" --argjson extra "$extra_rounds" --arg at "$budget_at"
+                journal_append "$project" "budget pause for $active: test-fix window $fix_rounds/$effective_apply exhausted; effective limit max_apply_fix_rounds=$effective_apply (base=$max_apply_fix extra=$extra_rounds)"
+                outcome="tests_failed"
+              else
+                outcome="${PAUSE_OUTCOME:-stopped}"
+              fi
               stop_loop=1
               break
             fi
@@ -896,7 +975,7 @@ cmd_run() {
             test_tail="$(test_output_tail "$(printf '%s' "$test_out" | jq -r '.log')" 40)"
             local fix_prompt
             fix_prompt="$(compose_test_fix_prompt "$project" "$active" "$test_result" "$test_count" "$test_tail" "$(printf '%s' "$test_out" | jq -r '.command')")"
-            journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1))/$max_apply_fix)"
+            journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1))/$effective_apply)"
             local fix_worker_rc=0
             model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || fix_worker_rc=$?
             if [ "$fix_worker_rc" -ne 0 ]; then
@@ -915,12 +994,15 @@ cmd_run() {
             if [ "$gate_rc" -eq 1 ]; then exit 1; fi
             state_update "$project" '.apply_fix_rounds = ((.apply_fix_rounds // 0) + 1) | .pending_fix = null | .resume_dispatch = null | .updated_at = $at' --arg at "$(now_iso)"
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
-              local mismatch_json
+              local mismatch_json mismatch_result
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
-              pause_change "$project" "on model mismatch during test fix" \
-                "$(jq -nc --arg change "$active" --argjson m "$mismatch_json" \
-                  '{status: "model_mismatch", change: $change, model: $m, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-              outcome="model_mismatch"
+              mismatch_result="$(jq -nc --arg change "$active" --arg phase "test" --argjson m "$mismatch_json" --arg at "$(now_iso)" \
+                '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: $at}')"
+              if pause_change "$project" "on model mismatch during test fix" "$mismatch_result" "$mismatch_result"; then
+                outcome="model_mismatch"
+              else
+                outcome="${PAUSE_OUTCOME:-stopped}"
+              fi
               stop_loop=1
               break
             fi
@@ -936,6 +1018,7 @@ cmd_run() {
           fi
           commit_sha="$(git_commit_all "$project" "feat(boss): apply $active")" || die_json "commit_failed" "could not commit the applied change $active"
           [ -n "$commit_sha" ] || commit_sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
+          budget_override_clear_kind "$project" "tests_failed" "commit"
           state_update "$project" '.apply_fix_rounds = 0 | .pending_fix = null | .resume_dispatch = null | .last_result = {status: "committed", change: $c, commit: $s, at: $at} | .active.owned_paths = [] | .active.owned_fingerprints = {} | .active.turn_baseline = null | .updated_at = $at' \
             --arg c "$active" --arg s "$commit_sha" --arg at "$(now_iso)"
           journal_append "$project" "committed change $active on $(printf '%s' "$commit_sha" | cut -c1-7)"
@@ -948,13 +1031,14 @@ cmd_run() {
           ;;
         review)
           local review_name review_runner review_out review_verdict review_findings review_round window_round apply_runner model_result test_cmd
-          local resume_kind review_from_resume=0 gate_rc review_rc=0
+          local resume_kind review_from_resume=0 gate_rc review_rc=0 effective_review
           review_name="$(review_runner_configured "$project" 2>/dev/null || true)"
           if [ -z "$review_name" ]; then
             state_update "$project" '.last_review = {result: "skipped", reason: "no_review_runner", at: $at} | .active.last_review = .last_review' --arg at "$(now_iso)"
             set_state_phase "$project" archive
             continue
           fi
+          effective_review="$(operator_effective_limit_for "$project" "review_findings" "$max_review")"
           resume_kind="$(printf '%s' "$project_state" | jq -r '.resume_dispatch.kind // empty')"
           if [ "$resume_kind" = "review_findings" ]; then
             review_from_resume=1
@@ -990,12 +1074,15 @@ cmd_run() {
             fi
             if [ "$gate_rc" -eq 1 ]; then exit 1; fi
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
-              local mismatch_json
+              local mismatch_json mismatch_result
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
-              pause_change "$project" "on reviewer model mismatch" \
-                "$(jq -nc --arg change "$active" --argjson m "$mismatch_json" \
-                  '{status: "model_mismatch", change: $change, model: $m, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-              outcome="model_mismatch"
+              mismatch_result="$(jq -nc --arg change "$active" --arg phase "review" --argjson m "$mismatch_json" --arg at "$(now_iso)" \
+                '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: $at}')"
+              if pause_change "$project" "on reviewer model mismatch" "$mismatch_result" "$mismatch_result"; then
+                outcome="model_mismatch"
+              else
+                outcome="${PAUSE_OUTCOME:-stopped}"
+              fi
               stop_loop=1
               break
             fi
@@ -1004,24 +1091,37 @@ cmd_run() {
             review_findings="$(printf '%s' "$review_out" | jq -c '.findings // []')"
             review_round="$(printf '%s' "$review_out" | jq -r '.round // 1')"
             window_round="$(printf '%s' "$review_out" | jq -r '.window_round // .round // 1')"
-            journal_append "$project" "review for $active: $review_verdict (round $review_round, window $window_round/$max_review)"
+            journal_append "$project" "review for $active: $review_verdict (round $review_round, window $window_round/$effective_review)"
           fi
           if [ "$review_verdict" = "clean" ]; then
+            budget_override_clear_kind "$project" "review_findings" "clean review"
             set_state_phase "$project" archive
           elif [ "$review_verdict" = "findings" ]; then
-            if [ "$review_from_resume" -ne 1 ] && [ "$window_round" -ge "$max_review" ] 2>/dev/null; then
-              local review_at review_sha_at
+            if [ "$review_from_resume" -ne 1 ] && [ "$window_round" -ge "$effective_review" ] 2>/dev/null; then
+              local review_at review_sha_at review_result review_context extra_rounds
               review_at="$(now_iso)"
+              extra_rounds="$(state_read_json "$project" | jq -r '.budget_overrides.review_findings.extra_rounds // 0')"
               review_sha_at="$(printf '%s' "${review_out:-}" | jq -r '.reviewed_sha // empty' 2>/dev/null || true)"
-              pause_change "$project" "after $window_round review round(s) in the current window still had findings ($window_round/$max_review)" \
-                "$(jq -nc --arg change "$active" --argjson f "$review_findings" --argjson r "$review_round" --argjson wr "$window_round" --argjson limit "$max_review" --arg at "$review_at" --arg sha "$review_sha_at" \
-                  '{status: "review_findings", change: $change, findings: $f, review_round: $r, window_round: $wr, limit: $limit, max_review_rounds: $limit, reviewed_sha: (if $sha == "" then null else $sha end), at: $at}')"
-              state_update "$project" '
-                .pending_fix = {kind: "review_findings", change: $change, findings: $f, review_round: $r, window_round: $wr, limit: $limit, reviewed_sha: (if $sha == "" then null else $sha end), at: $at}
-                | .updated_at = $at
-              ' --arg change "$active" --argjson f "$review_findings" --argjson r "$review_round" --argjson wr "$window_round" --argjson limit "$max_review" --arg at "$review_at" --arg sha "$review_sha_at"
-              journal_append "$project" "budget pause for $active: review window $window_round/$max_review exhausted; effective limit max_review_rounds=$max_review"
-              outcome="review_findings"
+              review_result="$(jq -nc --arg change "$active" --argjson f "$review_findings" --argjson r "$review_round" --argjson wr "$window_round" \
+                --argjson limit "$effective_review" --argjson base "$max_review" --argjson extra "$extra_rounds" --arg at "$review_at" --arg sha "$review_sha_at" \
+                '{status: "review_findings", change: $change, findings: $f, review_round: $r, window_round: $wr, limit: $limit, max_review_rounds: $limit, base_limit: $base, extra_rounds: $extra, effective_limit: $limit, reviewed_sha: (if $sha == "" then null else $sha end), at: $at}')"
+              review_context="$(jq -nc --arg change "$active" --argjson f "$review_findings" --argjson r "$review_round" --argjson wr "$window_round" \
+                --argjson base "$max_review" --argjson extra "$extra_rounds" --argjson effective "$effective_review" --arg at "$review_at" --arg sha "$review_sha_at" \
+                '{budget_kind: "review", counter: $wr, window_round: $wr, configured_limit: $base, base_limit: $base,
+                  extra_rounds: $extra, effective_limit: $effective, pending_fix_kind: "review_findings",
+                  change: $change, review_round: $r, reviewed_sha: (if $sha == "" then null else $sha end),
+                  findings: $f, at: $at}')"
+              if pause_change "$project" "after $window_round review round(s) in the current window still had findings ($window_round/$effective_review)" "$review_result" "$review_context"; then
+                state_update "$project" '
+                  .pending_fix = {kind: "review_findings", change: $change, findings: $f, review_round: $r, window_round: $wr, limit: $limit, base_limit: $base, extra_rounds: $extra, effective_limit: $limit, reviewed_sha: (if $sha == "" then null else $sha end), at: $at}
+                  | .updated_at = $at
+                ' --arg change "$active" --argjson f "$review_findings" --argjson r "$review_round" --argjson wr "$window_round" \
+                  --argjson limit "$effective_review" --argjson base "$max_review" --argjson extra "$extra_rounds" --arg at "$review_at" --arg sha "$review_sha_at"
+                journal_append "$project" "budget pause for $active: review window $window_round/$effective_review exhausted; effective limit max_review_rounds=$effective_review (base=$max_review extra=$extra_rounds)"
+                outcome="review_findings"
+              else
+                outcome="${PAUSE_OUTCOME:-stopped}"
+              fi
               stop_loop=1
               break
             fi
@@ -1056,12 +1156,15 @@ cmd_run() {
             fi
             if [ "$gate_rc" -eq 1 ]; then exit 1; fi
             if [ "$(state_read_json "$project" | jq -r '.model.status // empty')" = "mismatch" ]; then
-              local mismatch_json
+              local mismatch_json mismatch_result
               mismatch_json="$(state_read_json "$project" | jq -c '.model')"
-              pause_change "$project" "on model mismatch during review fix" \
-                "$(jq -nc --arg change "$active" --argjson m "$mismatch_json" \
-                  '{status: "model_mismatch", change: $change, model: $m, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-              outcome="model_mismatch"
+              mismatch_result="$(jq -nc --arg change "$active" --arg phase "review" --argjson m "$mismatch_json" --arg at "$(now_iso)" \
+                '{status: "model_mismatch", change: $change, phase: $phase, model: $m, at: $at}')"
+              if pause_change "$project" "on model mismatch during review fix" "$mismatch_result" "$mismatch_result"; then
+                outcome="model_mismatch"
+              else
+                outcome="${PAUSE_OUTCOME:-stopped}"
+              fi
               stop_loop=1
               break
             fi
@@ -1071,10 +1174,14 @@ cmd_run() {
             fi
             set_state_phase "$project" test
           else
-            pause_change "$project" "because the review produced no valid verdict ($review_verdict)" \
-              "$(jq -nc --arg change "$active" --arg v "$review_verdict" \
-                '{status: "review_unverifiable", change: $change, verdict: $v, at: (now | strftime("%Y-%m-%dT%H:%M:%S%z"))}')"
-            outcome="review_unverifiable"
+            local unverifiable_result
+            unverifiable_result="$(jq -nc --arg change "$active" --arg v "$review_verdict" --arg at "$(now_iso)" \
+              '{status: "review_unverifiable", change: $change, verdict: $v, at: $at}')"
+            if pause_change "$project" "because the review produced no valid verdict ($review_verdict)" "$unverifiable_result" "$unverifiable_result"; then
+              outcome="review_unverifiable"
+            else
+              outcome="${PAUSE_OUTCOME:-stopped}"
+            fi
             stop_loop=1
             break
           fi
@@ -1088,11 +1195,15 @@ cmd_run() {
           fi
           archive_result="$(exec 8>&-; archive_change_and_merge "$project" "$active" "$branch" "$base")" || archive_rc=$?
           if [ "$archive_rc" -ne 0 ]; then
+            local archive_fail_result
             archive_err="$archive_result"
-            pause_change "$project" "because openspec archive failed for $active" \
-              "$(jq -nc --arg change "$active" --arg error "$archive_err" --arg at "$(now_iso)" \
-                '{status: "archive_failed", change: $change, error: $error, at: $at}')"
-            outcome="archive_failed"
+            archive_fail_result="$(jq -nc --arg change "$active" --arg error "$archive_err" --arg at "$(now_iso)" \
+              '{status: "archive_failed", change: $change, error: $error, at: $at}')"
+            if pause_change "$project" "because openspec archive failed for $active" "$archive_fail_result" "$archive_fail_result"; then
+              outcome="archive_failed"
+            else
+              outcome="${PAUSE_OUTCOME:-stopped}"
+            fi
             stop_loop=1
             break
           fi
@@ -1100,6 +1211,7 @@ cmd_run() {
           archived_json="$(printf '%s' "$archived_json" | jq -c --argjson r "$archive_result" '. + [$r]')"
           archived_count=$((archived_count + 1))
           next_after="$(next_change_for "$project")"
+          budget_overrides_clear_all "$project" "archive"
           state_update "$project" '
             .active_change = null
             | .phase = null
@@ -1112,6 +1224,7 @@ cmd_run() {
             | .plan_worker = null
             | .apply_fix_rounds = 0
             | .review_window_shas = []
+            | .budget_overrides = {}
             | .pending_fix = null
             | .resume_dispatch = null
             | .status = "idle"
@@ -1150,10 +1263,12 @@ cmd_run() {
   done
 
   local final_state final_status active_out phase_out branch_out next_out final_cfg final_quota
-  local final_limits final_budgets
+  local final_limits final_effective_limits final_budgets final_pending
   final_state="$(state_read_json "$project")"
   final_limits="$(printf '%s' "$limits_json")"
-  final_budgets="$(printf '%s' "$final_state" | jq -c --argjson limits "$final_limits" '
+  final_effective_limits="$(operator_request_effective_limits_json "$final_limits" "$final_state")"
+  final_pending="$(printf '%s' "$final_state" | jq -c '.pending_request // null')"
+  final_budgets="$(printf '%s' "$final_state" | jq -c --argjson limits "$final_effective_limits" '
     {apply_fix_rounds: (.apply_fix_rounds // 0),
      max_apply_fix_rounds: $limits.max_apply_fix_rounds,
      review_window_rounds: ((.review_window_shas // []) | unique | length),
@@ -1169,7 +1284,10 @@ cmd_run() {
   [ -n "$next_out" ] || next_out="$(next_change_for_excluding "$project" "$active_out")"
   final_cfg="$(config_json "$project" 2>/dev/null || printf '{}')"
   final_quota="$(quota_overview_json "$project" "$final_state" "$final_cfg" 2>/dev/null || printf '{}')"
-  journal_append "$project" "loop run ended: ${outcome:-done}"
+  if [ "${outcome:-}" != "pending_operator_request" ]; then
+    journal_append "$project" "loop run ended: ${outcome:-done}"
+  fi
+  operator_request_notice_stderr "$project" "$final_pending" "$final_limits" "$final_effective_limits"
   run_lock_release "$project"
   jq -nc --arg project "$project" --arg status "$final_status" \
     --arg outcome "${outcome:-done}" --arg active "$active_out" --arg phase "$phase_out" \
@@ -1178,6 +1296,7 @@ cmd_run() {
     --argjson s "$final_state" \
     --argjson quota "$final_quota" \
     --argjson limits "$final_limits" \
+    --argjson effective_limits "$final_effective_limits" \
     --argjson budgets "$final_budgets" \
     '{project: $project, status: $status, outcome: $outcome,
       paused: ($s.paused // false),
@@ -1190,8 +1309,12 @@ cmd_run() {
       last_result: ($s.last_result // null),
       model: ($s.model // null),
       limits: $limits,
+      effective_limits: $effective_limits,
+      budget_overrides: ($s.budget_overrides // {}),
       budgets: $budgets,
       pending_fix: ($s.pending_fix // null),
+      pending_request: ($s.pending_request // null),
+      last_request: ($s.last_request // null),
       quota: $quota,
       waiting_quota: ($quota.waiting_quota // false),
       resume_at: ($quota.resume_at // null),

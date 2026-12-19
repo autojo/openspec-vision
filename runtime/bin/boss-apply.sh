@@ -5,7 +5,7 @@
 
 record_worker_state() {
   local project="$1" key="$2" worker="$3" runner="$4" role="$5"
-  local started_at started_ms session_id session_source kind full_worker
+  local started_at started_ms session_id session_source kind full_worker fingerprint
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
   started_at="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   [ -n "$started_at" ] || started_at="$(now_iso)"
@@ -23,12 +23,14 @@ record_worker_state() {
       session_source="herdr"
     fi
   fi
+  fingerprint="$(runner_config_fingerprint "$runner")"
   full_worker="$(printf '%s' "$worker" | jq -c --arg role "$role" --arg started "$started_at" \
-    --argjson started_ms "$started_ms" \
+    --argjson started_ms "$started_ms" --arg fingerprint "$fingerprint" \
     --arg sid "$session_id" --arg src "$session_source" --argjson runner "$runner" '
     . + {role: $role,
          started_at: $started,
          started_ms: $started_ms,
+         config_fingerprint: $fingerprint,
          session_id: (if $sid == "" then null else $sid end),
          session_source: (if $src == "" then null else $src end),
          runner_model: ($runner.model // null),
@@ -53,15 +55,19 @@ record_worker_state() {
 ensure_role_worker() {
   local project="$1" key="$2" role="$3" runner="$4" label="$5" agent="$6" cwd="$7"
   local state existing="" worker="" old_runner old_tab old_pane runner_name kind started_ms started_at
+  local new_fp old_fp
   runner_name="$(printf '%s' "$runner" | jq -r '.name // empty')"
   kind="$(printf '%s' "$runner" | jq -r '.kind // empty')"
+  new_fp="$(runner_config_fingerprint "$runner")"
   state="$(state_read_json "$project")"
   existing="$(printf '%s' "$state" | jq -c --arg k "$key" '.workers[$k] // empty')"
   if [ -n "$existing" ] && [ "$existing" != "null" ]; then
     old_runner="$(printf '%s' "$existing" | jq -r '.runner // empty')"
     old_tab="$(printf '%s' "$existing" | jq -r '.tab_id // empty')"
     old_pane="$(printf '%s' "$existing" | jq -r '.pane_id // empty')"
-    if [ "$old_runner" = "$runner_name" ] && { tab_is_live "$old_tab" || [ -n "$(agent_state_of "$old_pane")" ]; }; then
+    old_fp="$(printf '%s' "$existing" | jq -r '.config_fingerprint // empty')"
+    if [ "$old_runner" = "$runner_name" ] && [ -n "$old_fp" ] && [ "$old_fp" = "$new_fp" ] \
+      && { tab_is_live "$old_tab" || [ -n "$(agent_state_of "$old_pane")" ]; }; then
       worker="$existing"
     else
       close_tab "$old_tab"
@@ -247,6 +253,7 @@ cmd_dispatch() {
   test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
   prompt="$(worker_apply_prompt_text "$project" "$change" "$runner" "$branch" "$test_cmd")"
   [ -n "$note" ] && prompt="$prompt"$'\n'"$note"
+  budget_overrides_clear_all "$project" "new change"
   state_update "$project" '
     .version = 1
     | .active_change = $change
@@ -268,6 +275,7 @@ cmd_dispatch() {
     | .plan_worker = null
     | .apply_fix_rounds = 0
     | .review_window_shas = []
+    | .budget_overrides = {}
     | .pending_fix = null
     | .resume_dispatch = null
     | .last_test = null
@@ -340,6 +348,8 @@ cmd_dispatch() {
       workspace_id: $w.workspace_id, branch: $branch,
       model: ($state.model // $w.model), worker_model: $w.model,
       effort: $w.effort,
+      manual: true, supervised: false,
+      hint: "one-shot manual apply start; use boss supervise or boss run for autonomous phases",
       waited: $wait, model_verification: $model_result,
       active_change: $state.active_change, phase: $state.phase}'
 }

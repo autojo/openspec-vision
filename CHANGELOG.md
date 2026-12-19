@@ -1,3 +1,92 @@
+## 2.4.0
+
+### Added
+
+- Long-lived foreground `boss supervise [--project <path>]` command with its
+  own `.boss/supervisor.lock` and `.boss/supervisor.json` state, `boss stop`
+  integration (`boss stop` stops both child and supervisor), truthful status
+  text/JSON reporting (live/stale PID, child state, waiting request id,
+  retries, last error and stop reason) and journal/`.boss/supervisor.log`
+  transition records.
+- Supervisor child orchestration: launches `boss run` for active/queued work
+  and `boss resume` when a pending operator request is answered, waits
+  without starting children for unanswered requests, automatically continues
+  after `boss answer` without a manual `boss resume`, exits cleanly on
+  `boss stop`/`operator_inspect`, and watches idle queue/goal work without
+  journal spam. Child crashes/nonzero exits retry with bounded exponential
+  backoff and a configured retry cap; `run_locked` is treated as a temporary
+  lock wait.
+- Runner configuration fingerprint on worker records; a changed `kind`,
+  `model`, `effort`, `variant`, `agent`, `profile`, `args`, `env` or native
+  launch setting closes the stale tab and starts a fresh worker, while an
+  unchanged runner or matching fingerprint still reuses it.
+- Bounded worker tab start/readiness retry with failed-tab cleanup and
+  backoff for `agent_pane_busy`, `agent_not_ready` and readiness timeouts;
+  no prompt is sent to an unready tab and the final error keeps the
+  `prompt_failed`/operator-request path.
+- `boss dispatch` output now marks `manual: true`, `supervised: false` and a
+  hint to use `boss supervise`/`boss run`; it remains a one-shot manual
+  apply start. Added the `supervise` command wrapper and documented the
+  foreground supervisor in the skill and README.
+
+### Changed
+
+- `BOSS_VERSION` is `2.4.0`; the runtime manifest includes
+  `runtime/bin/boss-supervisor.sh` and the installer installs it.
+
+## 2.3.0
+
+### Added
+
+- Durable operator requests on every actionable pause (`tests_failed`,
+  `review_findings`, `prompt_failed`, `worker_settle_unavailable`,
+  `worker_settle_timeout`, `model_mismatch`, `dirty_workspace`,
+  `snapshot_error`, `archive_failed`, `artifacts_missing`,
+  `review_unverifiable`): one `pending_request` in `.boss/state.json` with a
+  monotonic restart-safe id, stop kind, change, phase, reason, stop-specific
+  context and tailored choices, visible in the journal, `boss status`,
+  `boss request [--project <path>] [--json]`, `boss run --json` and a readable
+  stderr notice. `last_request` retains the last consumed or cancelled request;
+  quota waits, operator stops, `no_next_change` and normal phase transitions
+  create no request.
+- `boss answer <id> <choice> [--extra-rounds <n>] [--project <path>] [--json]`
+  validates and atomically records the operator's decision without starting a
+  run or touching `boss.toml`; identical repeats are idempotent, conflicting or
+  stale answers fail with `request_not_found`, `no_pending_request`,
+  `invalid_request_choice`, `invalid_extra_rounds` or
+  `request_already_answered` and leave state unchanged.
+- Per-occurrence budget continuation: budget requests offer `continue` (fresh
+  configured window), `continue-extra --extra-rounds <n>` (exactly `n` extra
+  rounds for this occurrence/window) and `inspect`; other actionable requests
+  offer `retry` and `inspect`. Extra rounds live only in state
+  (`budget_overrides`) with base, extra, effective limit, source and request
+  id, never change `[limits]` in `boss.toml` or environment variables, apply
+  only for the current window and expire with the window (green test, commit,
+  clean review, archive, new change, fresh `continue`, `inspect`, cancelled
+  stop). Status, journal and run JSON report base/extra/effective limits and
+  the request id.
+
+### Changed
+
+- Plain `boss run` with an open request (answered or unanswered) does no work
+  and returns paused with outcome `pending_operator_request` and the request;
+  it does not re-run a gate or review, reset counters or change pending state.
+  Explicit `boss resume` consumes the recorded answer or records the stop's
+  default (`continue` for a budget pause, `retry` otherwise, source `resume`):
+  `continue`/`continue-extra` dispatch the stored fix without re-gating or
+  re-reviewing, `retry` resumes the paused phase, and `inspect` leaves the loop
+  paused with outcome `operator_inspect`.
+- `boss stop` cancels an open request into `last_request` (resolution
+  `stop_cancelled`), expires per-occurrence overrides and preserves the active
+  change and stored pending fix; a stop that wins a boundary race suppresses
+  request creation.
+- The boss skill presents pending requests with stop kind, reason, all tailored
+  choices and exact `boss answer`/`boss resume` commands, waits for the
+  operator's own decision, never answers or resumes for the operator and never
+  modifies `[limits]` in `boss.toml` to unblock an occurrence.
+- `BOSS_VERSION` is `2.3.0`; the runtime manifest includes
+  `runtime/bin/boss-request.sh` and the installer installs it.
+
 ## 2.2.0
 
 ### Added

@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.2.0"
+BOSS_VERSION="2.4.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -676,6 +676,39 @@ resolve_role_runner() {
   fi
   [ -n "$name" ] || die_json "role_runner_missing" "no runner configured for role '$role' in $project/boss.toml"
   resolve_runner_json "$project" "$name"
+}
+
+# runner_config_fingerprint <runner-json> -- stable hash of the native launch
+# settings. Prompt/template fields are excluded so only runner changes that
+# require a fresh native worker process force a tab restart.
+runner_config_fingerprint() {
+  local runner="$1" canonical
+  canonical="$(printf '%s' "$runner" | jq -cS '
+    {kind: (.kind // null),
+     model: (.model // null),
+     effort: (.effort // null),
+     variant: (.variant // null),
+     agent: (.agent // null),
+     profile: (.profile // null),
+     permission_mode: (.permission_mode // null),
+     settings: (.settings // null),
+     start: (.start // null),
+     args: (.args // null),
+     env: (.env // null),
+     commit: (.commit // null)}' 2>/dev/null || printf '{}')"
+  sha1_hex "$canonical"
+}
+
+sleep_ms() {
+  local ms="${1:-0}"
+  case "$ms" in ''|*[!0-9]*|0) return 0 ;; esac
+  if [ "$ms" -ge 1000 ]; then
+    sleep "$((ms / 1000))" 2>/dev/null || sleep 1
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys, time; time.sleep(float(sys.argv[1]) / 1000.0)' "$ms" 2>/dev/null || sleep 1
+  else
+    sleep 0.1 2>/dev/null || sleep 1
+  fi
 }
 
 # --- runner argument builders -------------------------------------------
@@ -1628,10 +1661,9 @@ opencode_worker_backfill() {
   return "$rc"
 }
 
-# start_worker_tab <project> <role> <runner-json> <label> <agent> <cwd>
-# -- create a native Herdr tab and start the harness there. Prints compact JSON
-# {workspace_id,pane_id,tab_id,agent,role,kind,runner,model,effort,session_id}.
-start_worker_tab() {
+# start_worker_tab_once <project> <role> <runner-json> <label> <agent> <cwd>
+# -- one native Herdr tab create/start/readiness attempt.
+start_worker_tab_once() {
   local project="$1" role="$2" runner="$3" label="$4" agent="$5" cwd="$6"
   local kind runner_name model effort ws pane tab created env_line out rc code deadline started=0 msg pane_text tail_json dialog_json extra
   local opencode_before="[]" opencode_session="" opencode_started_ms=""
@@ -1720,6 +1752,38 @@ start_worker_tab() {
       session_id: (if $sid == "" then null else $sid end),
       session_source: (if $src == "" then null else $src end),
       started_ms: ($started_ms | tonumber? // null)}'
+}
+
+# start_worker_tab <project> <role> <runner-json> <label> <agent> <cwd> --
+# bounded retry around a failed transient tab start/readiness attempt. Every
+# failed attempt closes its tab inside start_worker_tab_once; no prompt is sent
+# until a tab is ready. The final named error is propagated unchanged.
+start_worker_tab() {
+  local project="$1" role="$2" runner="$3" label="$4" agent="$5" cwd="$6"
+  local retries="${BOSS_WORKER_START_RETRIES:-2}" delay_ms="${BOSS_WORKER_START_RETRY_MS:-1000}"
+  local attempt=1 out err err_file rc code
+  case "$retries" in ''|*[!0-9]*) retries=2 ;; esac
+  case "$delay_ms" in ''|*[!0-9]*) delay_ms=1000 ;; esac
+  while :; do
+    err_file="$(mktemp "${TMPDIR:-/tmp}/boss-worker-start.XXXXXX" 2>/dev/null || mktemp)" || err_file="/dev/null"
+    out="$(start_worker_tab_once "$project" "$role" "$runner" "$label" "$agent" "$cwd" 2>"$err_file")"
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      rm -f "$err_file" 2>/dev/null || true
+      printf '%s\n' "$out"
+      return 0
+    fi
+    err="$(cat "$err_file" 2>/dev/null || true)"
+    rm -f "$err_file" 2>/dev/null || true
+    code="$(printf '%s' "$err" | jq -r '.error // empty' 2>/dev/null || true)"
+    if [ "$code" != "agent_not_ready" ] || [ "$attempt" -gt "$retries" ]; then
+      [ -n "$err" ] && printf '%s\n' "$err" >&2
+      return 1
+    fi
+    log "worker start for $agent failed (attempt $attempt/$((retries + 1))); retrying in ${delay_ms}ms"
+    sleep_ms "$delay_ms"
+    attempt=$((attempt + 1))
+  done
 }
 
 agent_state_of() {
@@ -2121,6 +2185,424 @@ journal_append() {
   file="$(journal_file_for "$project")"
   mkdir -p "$(dirname "$file")" 2>/dev/null || true
   printf '%s - %s\n' "$(now_iso)" "$(one_line "$text")" >>"$file" 2>/dev/null || true
+}
+
+# --- operator requests and per-occurrence budget overrides ----------------
+
+operator_request_actionable() {
+  case "${1:-}" in
+    tests_failed|review_findings|prompt_failed|worker_settle_unavailable|\
+    worker_settle_timeout|model_mismatch|dirty_workspace|snapshot_error|\
+    archive_failed|artifacts_missing|review_unverifiable) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+operator_request_is_budget() {
+  case "${1:-}" in
+    tests_failed|review_findings) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# operator_request_effective_limits_json <base-limits-json> <state-json> --
+# configured base limits plus active per-occurrence overrides.
+operator_request_effective_limits_json() {
+  local limits="$1" state="$2"
+  jq -nc --argjson limits "$limits" --argjson s "$state" '
+    ($s.budget_overrides // {}) as $o
+    | {max_apply_fix_rounds: (($o.tests_failed.effective_limit // $limits.max_apply_fix_rounds)),
+       max_review_rounds: (($o.review_findings.effective_limit // $limits.max_review_rounds))}'
+}
+
+# operator_effective_limit_for <project> <kind> <base-limit> -- effective int.
+operator_effective_limit_for() {
+  local project="$1" kind="$2" base="$3" eff
+  eff="$(state_read_json "$project" | jq -r --arg k "$kind" '.budget_overrides[$k].effective_limit // empty' 2>/dev/null || true)"
+  case "$eff" in
+    ''|*[!0-9]*) printf '%s\n' "$base" ;;
+    *) printf '%s\n' "$eff" ;;
+  esac
+}
+
+journal_budget_override_cleared() {
+  local project="$1" kind="$2" override="$3" reason="$4" line
+  [ -n "$override" ] && [ "$override" != "null" ] && [ "$override" != "{}" ] || return 0
+  line="$(printf '%s' "$override" | jq -r --arg k "$kind" --arg reason "$reason" '
+    "budget override cleared for \($k): base=\(.base_limit // "?") extra=\(.extra_rounds // 0) effective=\(.effective_limit // "?") source=\(.source // "continue-extra") request=\(.request_id // "-") reason=\($reason)"' 2>/dev/null || true)"
+  [ -n "$line" ] && journal_append "$project" "$line"
+}
+
+journal_budget_overrides_cleared() {
+  local project="$1" overrides="$2" reason="$3" line
+  [ -n "$overrides" ] && [ "$overrides" != "{}" ] && [ "$overrides" != "null" ] || return 0
+  while IFS= read -r line; do
+    [ -n "$line" ] && journal_append "$project" "$line"
+  done < <(printf '%s' "$overrides" | jq -r --arg reason "$reason" '
+    to_entries[] |
+    "budget override cleared for \(.key): base=\(.value.base_limit // "?") extra=\(.value.extra_rounds // 0) effective=\(.value.effective_limit // "?") source=\(.value.source // "continue-extra") request=\(.value.request_id // "-") reason=\($reason)"' 2>/dev/null || true)
+}
+
+budget_override_clear_kind() {
+  local project="$1" kind="$2" reason="$3" state old at
+  state="$(state_read_json "$project")"
+  old="$(printf '%s' "$state" | jq -c --arg k "$kind" '.budget_overrides[$k] // null' 2>/dev/null || printf 'null')"
+  [ -n "$old" ] && [ "$old" != "null" ] || return 0
+  at="$(now_iso)"
+  state_update "$project" '.budget_overrides = ((.budget_overrides // {}) | del(.[$k])) | .updated_at = $at' --arg k "$kind" --arg at "$at"
+  journal_budget_override_cleared "$project" "$kind" "$old" "$reason"
+}
+
+budget_overrides_clear_all() {
+  local project="$1" reason="$2" state old at
+  state="$(state_read_json "$project")"
+  old="$(printf '%s' "$state" | jq -c '.budget_overrides // {}' 2>/dev/null || printf '{}')"
+  [ -n "$old" ] && [ "$old" != "{}" ] && [ "$old" != "null" ] || return 0
+  at="$(now_iso)"
+  state_update "$project" '.budget_overrides = {} | .updated_at = $at' --arg at "$at"
+  journal_budget_overrides_cleared "$project" "$old" "$reason"
+}
+
+operator_request_choices_json() {
+  local kind="$1" id="$2" context="${3:-{}}"
+  local base counter effective extra budget_name retry_desc paths
+  if operator_request_is_budget "$kind"; then
+    base="$(printf '%s' "$context" | jq -r '.configured_limit // .base_limit // empty' 2>/dev/null || true)"
+    counter="$(printf '%s' "$context" | jq -r '.counter // .fix_rounds // .window_round // 0' 2>/dev/null || true)"
+    effective="$(printf '%s' "$context" | jq -r '.effective_limit // empty' 2>/dev/null || true)"
+    extra="$(printf '%s' "$context" | jq -r '.extra_rounds // 0' 2>/dev/null || true)"
+    if [ "$kind" = "tests_failed" ]; then budget_name="test-fix"; else budget_name="review"; fi
+    jq -nc --arg id "$id" --arg budget_name "$budget_name" \
+      --arg base "${base:-?}" --arg counter "${counter:-0}" \
+      --arg effective "${effective:-?}" --arg extra "${extra:-0}" '
+      [
+        {id: "continue",
+         label: "Continue with a fresh budget window",
+         description: ("Reset the " + $budget_name + " window counter and continue with the configured base limit (base " + $base + ", extra 0); dispatch the stored fix without re-running the gate or review; boss.toml stays unchanged."),
+         command: ("boss answer " + $id + " continue")},
+        {id: "continue-extra",
+         label: "Grant extra rounds to this window",
+         description: ("Keep the window counter at " + $counter + "/" + $effective + " and add exactly n extra rounds for this occurrence only (base " + $base + ", extra " + $extra + " + n); boss.toml stays unchanged."),
+         command: ("boss answer " + $id + " continue-extra --extra-rounds <n>"),
+         requires_extra_rounds: true},
+        {id: "inspect",
+         label: "Inspect and stay paused",
+         description: "Clear the request and leave the loop paused with outcome operator_inspect; no work starts.",
+         command: ("boss answer " + $id + " inspect")}
+      ]'
+    return 0
+  fi
+  case "$kind" in
+    dirty_workspace)
+      paths="$(printf '%s' "$context" | jq -r '(.paths // []) | join(", ")' 2>/dev/null || true)"
+      retry_desc="After cleaning, stashing or committing the listed unrelated paths${paths:+ ($paths)}, record retry and run boss resume to continue."
+      ;;
+    model_mismatch) retry_desc="After fixing the model or runner mismatch, record retry and run boss resume to retry the paused phase." ;;
+    prompt_failed) retry_desc="After fixing the prompt delivery or harness failure, record retry and run boss resume to retry the paused phase." ;;
+    worker_settle_unavailable) retry_desc="After confirming the worker is not still running and its session record is readable, record retry and run boss resume to retry the paused phase." ;;
+    worker_settle_timeout) retry_desc="After confirming or stopping the still-running worker turn, record retry and run boss resume to retry the paused phase." ;;
+    snapshot_error) retry_desc="After fixing the working-tree snapshot error, record retry and run boss resume to retry the paused phase." ;;
+    archive_failed) retry_desc="After fixing the archive error, record retry and run boss resume to retry the archive phase." ;;
+    artifacts_missing) retry_desc="After creating or updating the missing change artifacts, record retry and run boss resume to retry the paused phase." ;;
+    review_unverifiable) retry_desc="After fixing the reviewer or review verdict output, record retry and run boss resume to retry the review phase." ;;
+    *) retry_desc="After fixing the cause, record retry and run boss resume to retry the paused phase." ;;
+  esac
+  jq -nc --arg id "$id" --arg desc "$retry_desc" '
+    [
+      {id: "retry", label: "Retry the paused phase", description: $desc,
+       command: ("boss answer " + $id + " retry")},
+      {id: "inspect", label: "Inspect and stay paused",
+       description: "Clear the request and leave the loop paused with outcome operator_inspect; no work starts.",
+       command: ("boss answer " + $id + " inspect")}
+    ]'
+}
+
+# operator_request_create <project> <kind> <reason> [<context-json>] -- persist
+# one pending operator request with a monotonic restart-safe id. Prints the
+# pending request JSON. Does not create a duplicate and does not create when a
+# stop marker or stop_requested is set.
+operator_request_create() {
+  local project="$1" kind="$2" reason="$3" context="${4:-}"
+  operator_request_actionable "$kind" || return 1
+  local state seq epoch id at base_limits eff_limits change phase choices req choice_desc line
+  local base_apply base_review eff_apply eff_review
+  state="$(state_read_json "$project")"
+  if printf '%s' "$state" | jq -e '(.pending_request // null) != null' >/dev/null 2>&1; then
+    printf '%s' "$state" | jq -c '.pending_request'
+    return 0
+  fi
+  if [ -f "$(stop_file_for "$project")" ] || printf '%s' "$state" | jq -e '.stop_requested == true' >/dev/null 2>&1; then
+    return 1
+  fi
+  [ -n "$context" ] || context='{}'
+  printf '%s' "$context" | jq -e 'type == "object"' >/dev/null 2>&1 || context='{}'
+  seq="$(printf '%s' "$state" | jq -r '(.request_seq // 0) + 1')"
+  epoch="$(date +%s)"
+  id="req-$seq-$epoch"
+  at="$(now_iso)"
+  change="$(printf '%s' "$state" | jq -r '.active_change // .active.change // empty')"
+  phase="$(printf '%s' "$state" | jq -r '.phase // empty')"
+  choices="$(operator_request_choices_json "$kind" "$id" "$context")"
+  req="$(jq -nc --arg id "$id" --arg kind "$kind" --arg change "$change" --arg phase "$phase" \
+    --arg reason "$reason" --arg at "$at" --argjson choices "$choices" --argjson context "$context" '
+    {id: $id, status: "pending", kind: $kind,
+     change: (if $change == "" then null else $change end),
+     phase: (if $phase == "" then null else $phase end),
+     reason: $reason, created_at: $at,
+     choices: $choices, context: $context, answer: null,
+     answer_command: ("boss answer " + $id + " <choice> [--extra-rounds <n>]"),
+     resume_command: "boss resume",
+     consumes_with: "boss resume consumes the recorded answer"}')"
+  state_update "$project" '
+    . as $s
+    | if ($s.pending_request // null) != null then .
+      else .pending_request = $req
+        | .last_request = ($s.last_request // null)
+        | .budget_overrides = ($s.budget_overrides // {})
+        | .request_seq = $seq
+        | .updated_at = $at end
+  ' --argjson req "$req" --argjson seq "$seq" --arg at "$at" || return 1
+  state="$(state_read_json "$project")"
+  if ! printf '%s' "$state" | jq -e --arg id "$id" '.pending_request.id == $id' >/dev/null 2>&1; then
+    printf '%s' "$state" | jq -c '.pending_request'
+    return 0
+  fi
+  choice_desc="$(printf '%s' "$choices" | jq -r 'map(.id + (if .requires_extra_rounds then " --extra-rounds <n>" else "" end)) | join(", ")')"
+  choice_cmds="$(printf '%s' "$choices" | jq -r 'map(.command) | join("; ")')"
+  base_limits="$(config_limits_json "$project" 2>/dev/null || printf '{"max_apply_fix_rounds":3,"max_review_rounds":5}')"
+  eff_limits="$(operator_request_effective_limits_json "$base_limits" "$state")"
+  base_apply="$(printf '%s' "$base_limits" | jq -r '.max_apply_fix_rounds')"
+  base_review="$(printf '%s' "$base_limits" | jq -r '.max_review_rounds')"
+  eff_apply="$(printf '%s' "$eff_limits" | jq -r '.max_apply_fix_rounds')"
+  eff_review="$(printf '%s' "$eff_limits" | jq -r '.max_review_rounds')"
+  line="operator request $id created: kind=$kind change=${change:-none} phase=${phase:-none} reason=$(one_line "$reason"); choices: $choice_desc; commands: $choice_cmds; answer: boss answer $id <choice> [--extra-rounds <n>]; resume: boss resume consumes the recorded answer; base limits max_apply_fix_rounds=$base_apply max_review_rounds=$base_review; effective limits max_apply_fix_rounds=$eff_apply max_review_rounds=$eff_review"
+  journal_append "$project" "$line"
+  printf '%s' "$state" | jq -c '.pending_request'
+}
+
+# operator_request_resolve_on_resume <project> -- consume the pending request
+# for an explicit resume. Records the default decision with source "resume" when
+# unanswered; atomically clears pending_request while storing resume_dispatch,
+# the window state and any override. Sets REQUEST_RESUME_OUTCOME to inspect,
+# retry, continue or continue-extra.
+operator_request_resolve_on_resume() {
+  local project="$1" state pending request_id kind answer choice extra source at
+  local base_limits base_apply base_review current_base base_limit reached_effective
+  local old_override old_base old_extra old_effective ctx_configured ctx_effective ctx_extra
+  local new_extra new_effective new_override resolved_req phase_dest has_extra
+  state="$(state_read_json "$project")"
+  pending="$(printf '%s' "$state" | jq -c '.pending_request // null')"
+  if [ -z "$pending" ] || [ "$pending" = "null" ]; then
+    REQUEST_RESUME_OUTCOME=""
+    return 0
+  fi
+  request_id="$(printf '%s' "$pending" | jq -r '.id // empty')"
+  kind="$(printf '%s' "$pending" | jq -r '.kind // empty')"
+  answer="$(printf '%s' "$pending" | jq -c '.answer // null')"
+  at="$(now_iso)"
+  extra=""
+  if [ "$answer" = "null" ]; then
+    if operator_request_is_budget "$kind"; then choice="continue"; else choice="retry"; fi
+    source="resume"
+    answer="$(jq -nc --arg c "$choice" --arg src "$source" --arg at "$at" '{choice: $c, source: $src, answered_at: $at}')"
+  else
+    choice="$(printf '%s' "$answer" | jq -r '.choice // empty')"
+    source="$(printf '%s' "$answer" | jq -r '.source // "answer"')"
+    extra="$(printf '%s' "$answer" | jq -r 'if has("extra_rounds") and .extra_rounds != null then (.extra_rounds | tostring) else "" end')"
+  fi
+  case "$choice" in
+    continue|continue-extra)
+      if ! operator_request_is_budget "$kind"; then
+        choice="inspect"
+      fi
+      ;;
+    retry) ;;
+    inspect) ;;
+    *) choice="retry" ;;
+  esac
+  if [ "$choice" = "continue-extra" ]; then
+    case "$extra" in
+      ''|*[!0-9]*)
+        prompt_error_json "invalid_extra_rounds" "continue-extra requires a positive integer --extra-rounds value"
+        REQUEST_RESUME_OUTCOME=""
+        return 1
+        ;;
+    esac
+    extra="$(printf '%s' "$extra" | sed 's/^0*//')"
+    case "$extra" in
+      ''|0)
+        prompt_error_json "invalid_extra_rounds" "continue-extra requires a positive integer --extra-rounds value"
+        REQUEST_RESUME_OUTCOME=""
+        return 1
+        ;;
+    esac
+  fi
+  base_limits="$(config_limits_json "$project")" || return 1
+  base_apply="$(printf '%s' "$base_limits" | jq -r '.max_apply_fix_rounds')"
+  base_review="$(printf '%s' "$base_limits" | jq -r '.max_review_rounds')"
+  resolved_req="$(printf '%s' "$pending" | jq -c --argjson ans "$answer" --arg at "$at" \
+    '. + {answer: $ans, status: "consumed", resolution: "consumed", resolved_at: $at}')"
+  case "$choice" in
+    inspect)
+      old_override="$(printf '%s' "$state" | jq -c --arg k "$kind" '.budget_overrides[$k] // null')"
+      state_update "$project" '
+        .pending_request = null
+        | .last_request = $req
+        | .paused = true
+        | .status = "paused"
+        | (if $budget_kind then .budget_overrides = ((.budget_overrides // {}) | del(.[$kind])) else . end)
+        | .updated_at = $at
+      ' --argjson req "$resolved_req" --arg kind "$kind" --argjson budget_kind "$(operator_request_is_budget "$kind" && printf true || printf false)" --arg at "$at" || return 1
+      if [ "$old_override" != "null" ]; then
+        journal_budget_override_cleared "$project" "$kind" "$old_override" "inspect"
+      fi
+      journal_append "$project" "operator request $request_id consumed: choice=inspect (source $source); outcome operator_inspect; loop stays paused"
+      REQUEST_RESUME_OUTCOME="inspect"
+      return 0
+      ;;
+    retry)
+      state_update "$project" '
+        .pending_request = null
+        | .last_request = $req
+        | .updated_at = $at
+      ' --argjson req "$resolved_req" --arg at "$at" || return 1
+      if [ "$(printf '%s' "$pending" | jq -r '.answer // "null"')" = "null" ]; then
+        journal_append "$project" "operator request $request_id recorded default decision on resume: choice=$choice source=resume"
+      fi
+      journal_append "$project" "operator request $request_id consumed: choice=retry (source $source); retrying paused phase"
+      REQUEST_RESUME_OUTCOME="retry"
+      return 0
+      ;;
+    continue)
+      if [ "$kind" = "tests_failed" ]; then phase_dest="test"; else phase_dest="review"; fi
+      old_override="$(printf '%s' "$state" | jq -c --arg k "$kind" '.budget_overrides[$k] // null')"
+      state_update "$project" '
+        .resume_dispatch = .pending_fix
+        | .phase = $p
+        | (if (.active | type) == "object" then .active.phase = $p else . end)
+        | (if $kind == "tests_failed" then .apply_fix_rounds = 0 else .review_window_shas = [] end)
+        | .budget_overrides = ((.budget_overrides // {}) | del(.[$kind]))
+        | .pending_request = null
+        | .last_request = $req
+        | .updated_at = $at
+      ' --arg p "$phase_dest" --arg kind "$kind" --argjson req "$resolved_req" --arg at "$at" || return 1
+      if [ "$old_override" != "null" ]; then
+        journal_budget_override_cleared "$project" "$kind" "$old_override" "fresh continue"
+      fi
+      if [ "$(printf '%s' "$pending" | jq -r '.answer // "null"')" = "null" ]; then
+        journal_append "$project" "operator request $request_id recorded default decision on resume: choice=continue source=resume"
+      fi
+      journal_append "$project" "operator request $request_id consumed: choice=continue (source $source); fresh budget window (base max_apply_fix_rounds=$base_apply max_review_rounds=$base_review); dispatching stored $kind fix"
+      REQUEST_RESUME_OUTCOME="continue"
+      return 0
+      ;;
+    continue-extra)
+      if [ "$kind" = "tests_failed" ]; then
+        phase_dest="test"
+        current_base="$base_apply"
+      else
+        phase_dest="review"
+        current_base="$base_review"
+      fi
+      ctx_configured="$(printf '%s' "$pending" | jq -r '.context.configured_limit // .context.base_limit // empty')"
+      ctx_effective="$(printf '%s' "$pending" | jq -r '.context.effective_limit // empty')"
+      ctx_extra="$(printf '%s' "$pending" | jq -r '.context.extra_rounds // 0')"
+      old_override="$(printf '%s' "$state" | jq -c --arg k "$kind" '.budget_overrides[$k] // null')"
+      base_limit="${ctx_configured:-$current_base}"
+      if [ "$old_override" != "null" ]; then
+        old_base="$(printf '%s' "$old_override" | jq -r '.base_limit // empty')"
+        old_extra="$(printf '%s' "$old_override" | jq -r '.extra_rounds // 0')"
+        old_effective="$(printf '%s' "$old_override" | jq -r '.effective_limit // empty')"
+        [ -n "$old_base" ] && base_limit="$old_base"
+        reached_effective="${ctx_effective:-${old_effective:-$base_limit}}"
+        new_effective=$(( reached_effective + extra ))
+      else
+        reached_effective="${ctx_effective:-${ctx_configured:-$current_base}}"
+        new_effective=$(( reached_effective + extra ))
+      fi
+      new_extra=$(( new_effective - base_limit ))
+      if [ "$new_extra" -lt 0 ] 2>/dev/null; then new_extra=0; fi
+      new_override="$(jq -nc --argjson base "$base_limit" --argjson extra "$new_extra" \
+        --argjson eff "$new_effective" --arg rid "$request_id" --arg at "$at" \
+        '{extra_rounds: $extra, base_limit: $base, effective_limit: $eff, request_id: $rid, source: "continue-extra", updated_at: $at}')"
+      state_update "$project" '
+        .resume_dispatch = .pending_fix
+        | .phase = $p
+        | (if (.active | type) == "object" then .active.phase = $p else . end)
+        | .budget_overrides = ((.budget_overrides // {}) + {($kind): $ov})
+        | .pending_request = null
+        | .last_request = $req
+        | .updated_at = $at
+      ' --arg p "$phase_dest" --arg kind "$kind" --argjson ov "$new_override" --argjson req "$resolved_req" --arg at "$at" || return 1
+      journal_append "$project" "budget override set for $kind: base=$base_limit extra=$new_extra effective=$new_effective source=continue-extra request=$request_id (window counter kept)"
+      journal_append "$project" "operator request $request_id consumed: choice=continue-extra --extra-rounds $extra (source $source); dispatching stored $kind fix under effective limit $new_effective"
+      REQUEST_RESUME_OUTCOME="continue-extra"
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+# operator_cancel_pending_and_overrides <project> <at> <reason> -- stop wins:
+# move a pending request to last_request as cancelled and expire all overrides
+# while preserving active change and pending_fix state.
+operator_cancel_pending_and_overrides() {
+  local project="$1" at="$2" reason="$3" state pending overrides id kind
+  state="$(state_read_json "$project")"
+  pending="$(printf '%s' "$state" | jq -c '.pending_request // null')"
+  overrides="$(printf '%s' "$state" | jq -c '.budget_overrides // {}')"
+  if { [ -z "$pending" ] || [ "$pending" = "null" ]; } && { [ -z "$overrides" ] || [ "$overrides" = "{}" ]; }; then
+    return 0
+  fi
+  state_update "$project" '
+    . as $s
+    | (if ($s.pending_request // null) != null then
+         .last_request = (($s.pending_request // {}) + {status: "cancelled", resolution: "stop_cancelled", cancelled_at: $at})
+         | .pending_request = null
+       else . end)
+    | .budget_overrides = {}
+    | .updated_at = $at
+  ' --arg at "$at" || return 1
+  if [ -n "$pending" ] && [ "$pending" != "null" ]; then
+    id="$(printf '%s' "$pending" | jq -r '.id // empty')"
+    kind="$(printf '%s' "$pending" | jq -r '.kind // empty')"
+    journal_append "$project" "operator request $id ($kind) cancelled by $reason; resolution stop_cancelled; active change and pending_fix preserved"
+  fi
+  journal_budget_overrides_cleared "$project" "$overrides" "cancelled stop"
+}
+
+operator_request_notice_stderr() {
+  local project="$1" request="$2" base_limits="$3" effective_limits="$4"
+  [ -n "$request" ] && [ "$request" != "null" ] || return 0
+  local id status kind change phase reason choices answer_command resume_command
+  local base_apply base_review eff_apply eff_review cnt i
+  id="$(printf '%s' "$request" | jq -r '.id // empty')"
+  status="$(printf '%s' "$request" | jq -r '.status // "pending"')"
+  kind="$(printf '%s' "$request" | jq -r '.kind // empty')"
+  change="$(printf '%s' "$request" | jq -r '.change // "-"')"
+  phase="$(printf '%s' "$request" | jq -r '.phase // "-"')"
+  reason="$(printf '%s' "$request" | jq -r '.reason // ""')"
+  choices="$(printf '%s' "$request" | jq -r '(.choices // []) | map(.id + (if .requires_extra_rounds then " --extra-rounds <n>" else "" end)) | join(", ")')"
+  answer_command="$(printf '%s' "$request" | jq -r '.answer_command // ("boss answer " + .id + " <choice> [--extra-rounds <n>]")')"
+  resume_command="$(printf '%s' "$request" | jq -r '.resume_command // "boss resume"')"
+  base_apply="$(printf '%s' "$base_limits" | jq -r '.max_apply_fix_rounds // 3')"
+  base_review="$(printf '%s' "$base_limits" | jq -r '.max_review_rounds // 5')"
+  eff_apply="$(printf '%s' "$effective_limits" | jq -r '.max_apply_fix_rounds // 3')"
+  eff_review="$(printf '%s' "$effective_limits" | jq -r '.max_review_rounds // 5')"
+  {
+    printf 'operator request %s [%s] kind=%s change=%s phase=%s\n' "$id" "$status" "$kind" "$change" "$phase"
+    printf 'reason: %s\n' "$reason"
+    printf 'base limits: max_apply_fix_rounds=%s max_review_rounds=%s; effective limits: max_apply_fix_rounds=%s max_review_rounds=%s\n' "$base_apply" "$base_review" "$eff_apply" "$eff_review"
+    printf 'choices: %s\n' "$choices"
+    printf '  answer: %s --project %s\n' "$answer_command" "$project"
+    printf '  resume: %s --project %s (%s)\n' "$resume_command" "$project" "$(printf '%s' "$request" | jq -r '.consumes_with // "boss resume consumes the recorded answer"')"
+    cnt="$(printf '%s' "$request" | jq -r '(.choices // []) | length')"
+    i=0
+    while [ "$i" -lt "$cnt" ]; do
+      printf '  choice %s: %s\n' "$(printf '%s' "$request" | jq -r --argjson i "$i" '.choices[$i].id')" "$(printf '%s' "$request" | jq -r --argjson i "$i" '.choices[$i].command // empty')"
+      i=$((i + 1))
+    done
+  } >&2
 }
 
 # state_update_worker_session <project> <key> <session-id> [<source>] -- persist

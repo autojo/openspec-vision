@@ -3,6 +3,7 @@ run	Start or resume the autonomous OpenSpec change loop	Run `boss run $ARGUMENTS
 stop	Stop the autonomous loop at the next safe boundary	Run `boss stop $ARGUMENTS` and summarize the stop result for the user. On error, report the error message from stderr.
 resume	Resume a paused or stopped autonomous loop	Run `boss resume $ARGUMENTS` and summarize the loop result JSON for the user. On error, report the error message from stderr.
 status	Show the active change, phase, branch, worker, tests, review, queue and journal	Run `boss status $ARGUMENTS` and summarize the project state for the user. On error, report the error message from stderr.
+supervise	Run the long-lived foreground supervisor for a project	Run `boss supervise $ARGUMENTS` in a persistent foreground tab and summarize the supervisor lifecycle; this command stays alive until stopped. On error, report the error message from stderr.
 queue	View or edit the project change queue	Run `boss queue $ARGUMENTS` and summarize the queue for the user. On error, report the error message from stderr.
 goal	Show or set the optional short project goal	Run `boss goal $ARGUMENTS` and summarize the goal for the user. On error, report the error message from stderr.
 journal	Append to or view the project loop journal	Run `boss journal $ARGUMENTS` and summarize the journal for the user. On error, report the error message from stderr.

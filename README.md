@@ -28,7 +28,7 @@ symlinks:
 - the runtime from `runtime/bin/` and `runtime/lib/` into `~/.local/bin`:
   `boss`, `boss-lib.sh`, `boss-apply.sh`, `boss-status.sh`, `boss-review.sh`,
   `boss-run.sh`, `boss-doctor.sh`, `boss-model.sh`, `boss-test.sh`,
-  `boss_model.py`, `boss_state.py` and `boss_quota.py`;
+  `boss-request.sh`, `boss_model.py`, `boss_state.py` and `boss_quota.py`;
 - the generated OpenCode/Claude command wrappers from `commands/`;
 - the OpenCode `boss-*` agent profiles;
 - the Herdr integrations for `opencode`, `claude` and `codex`.
@@ -204,17 +204,71 @@ The optional project `[limits]` table sets positive integer round budgets:
 | `max_review_rounds` | `5` | Distinct reviewed commits per review window |
 
 `BOSS_MAX_APPLY_FIX_ROUNDS` and `BOSS_MAX_REVIEW_ROUNDS` override the project
-values for one process. Unknown keys or non-positive values are rejected with
-`invalid_limits_config`. `boss config-json`, `boss doctor`, `boss status` and
-`boss run --json` expose the effective limits and current window counters.
+values for one process only. Unknown keys or non-positive values are rejected
+with `invalid_limits_config`. `boss config-json`, `boss doctor`, `boss status`
+and `boss run --json` expose the configured base limits, effective limits and
+current window counters.
 
 The test-fix counter resets after a green gate, a commit, a new change or an
 explicit resume from a budget pause. Review rounds count distinct reviewed
 commits in the current window, so repeating a review of the same commit does
 not consume another round. A budget pause keeps the failure or findings in
-state; `boss resume` starts a fresh window and sends the stored fix directly to
-the apply worker without re-running the gate or re-reviewing the same commit.
-A fresh window that reaches its limit again pauses again.
+state and records an operator request; `boss resume` consumes the decision and
+sends the stored fix directly to the apply worker without re-running the gate
+or re-reviewing the same commit. A fresh window that reaches its limit again
+pauses with a new request id.
+
+### Operator requests
+
+Every operator-actionable pause creates exactly one durable request in
+`.boss/state.json` (`pending_request`) with a stable monotonic id, stop kind,
+active change, phase, reason, stop-specific context and tailored choices. The
+request is shown in `.boss/journal.md`, `boss status` (text and JSON),
+`boss request [--project <path>] [--json]`, `boss run` output JSON and a
+readable stderr notice. Covered stop kinds are `tests_failed`,
+`review_findings`, `prompt_failed`, `worker_settle_unavailable`,
+`worker_settle_timeout`, `model_mismatch`, `dirty_workspace`, `snapshot_error`,
+`archive_failed`, `artifacts_missing` and `review_unverifiable`. Quota waits,
+operator stops, `no_next_change` and normal phase transitions create no
+request.
+
+Budget requests (`tests_failed`, `review_findings`) offer:
+
+- `continue` — reset the window to the configured base limits and dispatch the
+  stored fix;
+- `continue-extra --extra-rounds <n>` — keep the window counter and add exactly
+  `n` extra rounds for this occurrence/window;
+- `inspect` — clear the request and remain paused for inspection.
+
+Other actionable requests offer `retry` and `inspect`. Record a decision with
+`boss answer <id> <choice> [--extra-rounds <n>]`; it validates and stores the
+answer atomically without starting a run or changing `boss.toml`, and repeating
+the same answer is idempotent. Named errors are `request_not_found`,
+`no_pending_request`, `invalid_request_choice`, `invalid_extra_rounds` and
+`request_already_answered`; rejected and conflicting answers leave state
+unchanged.
+
+An explicit `boss resume` consumes the recorded answer (or records the stop's
+default: `continue` for a budget pause, `retry` otherwise, source `resume`).
+`continue`/`continue-extra` dispatch the stored failure or findings without
+re-running the gate or review; `retry` resumes the paused phase; `inspect`
+leaves the loop paused with outcome `operator_inspect`. Plain `boss run` with
+an open request (answered or unanswered) does no work and returns paused with
+outcome `pending_operator_request`, without re-running a gate or review or
+changing counters or pending state. A restart keeps the same request id,
+choices and answer; a stale id cannot match a newer request.
+
+Per-occurrence extra rounds live only in state (`budget_overrides`) with
+`extra_rounds`, `base_limit`, `effective_limit`, `request_id` and `source`; they
+never change `[limits]` in `boss.toml` or environment variables and apply
+only for the current window. Overrides expire with the window: green test gate,
+commit, clean review, archive, new change, fresh `continue`, `inspect` or a
+cancelled stop; later windows and changes start from the configured base
+limits. Status, journal and `boss run --json` report base, extra and effective
+limits with the request id. `boss stop` cancels an open request (moving it to
+`last_request` with resolution `stop_cancelled`) while leaving the active
+change, branch and stored pending fix inspectable, and suppress request
+creation when stop wins a boundary race.
 
 OpenCode workers resolve and persist their OpenCode session id on start, reuse
 and after prompt acceptance. The boss waits on the OpenCode session timing
@@ -222,6 +276,31 @@ record before advancing to tests, treats Herdr `idle` as insufficient for a
 real OpenCode runtime, and pauses with `worker_settle_unavailable` when no
 readable session can be bound. Stub environments without an OpenCode session
 API keep the Herdr fallback.
+
+### Foreground supervisor
+
+`boss supervise --project <path>` is the long-lived foreground entry point
+started once in a persistent Herdr tab. It owns a dedicated
+`.boss/supervisor.lock` and persistent `.boss/supervisor.json` state, launches
+child `boss run`/`boss resume` processes, and stays alive until `boss stop` or
+an operator `inspect`. It waits while a pending operator request is unanswered;
+when `boss answer` records the decision the supervisor consumes it and
+continues automatically without a manual `boss resume`. It also keeps watching
+the queue/goal while idle so newly queued work starts without a new trigger,
+retries child crashes/nonzero exits with bounded exponential backoff and marks
+the supervisor failed after the retry cap, and treats `run_locked` as a
+temporary lock wait. `boss stop` stops both the child loop and the supervisor
+and prevents restart. Status text/JSON expose the supervisor, PID, child,
+waiting request id, retry count and last error; journal and
+`.boss/supervisor.log` record supervisor transitions.
+
+`boss dispatch` is a one-shot manual apply start (`manual: true`,
+`supervised: false`); it does not run tests, review, archive or supervise
+later phases. Use `boss supervise` (or a foreground one-shot `boss run`) for
+autonomous operation. Worker tabs are restarted when the current runner
+configuration fingerprint changes, and transient worker-tab start/readiness
+timeouts retry with cleanup and backoff before surfacing `prompt_failed`.
+The installer installs `boss-supervisor.sh` with the rest of the runtime.
 
 When blocked, `boss run` persists `waiting_quota` in `.boss/state.json`,
 creates no branch, tab or worker on a blocked start, keeps an active change's
@@ -245,9 +324,12 @@ Runtime state, ignored through `.gitignore`:
 
 - `.boss/state.json` — active change, phase, branch, worker, model
   verification, last test result, last review result, quota state/wait
-  (`waiting_quota`) and last result. Crash-recoverable: a restart reads it and
-  resumes the same active change at its recorded phase instead of starting a
-  duplicate, including a persisted quota wait.
+  (`waiting_quota`), last result, operator request state (`pending_request`,
+  `last_request`, `request_seq`), per-occurrence budget overrides
+  (`budget_overrides`) and pending fix/resume dispatch. Crash-recoverable: a
+  restart reads it and resumes the same active change at its recorded phase
+  instead of starting a duplicate, including a persisted quota wait and an
+  open operator request.
 - `.boss/journal.md` — human-readable history of starts, tests, reviews,
   archives, stops and resumes.
 - `.boss/run.lock` — project-scoped run lock; a second boss process driving the
@@ -262,6 +344,9 @@ boss run [--project <path>] [--runner <name>] [--once] [--max-changes <n>] [--js
 boss stop [--project <path>] [--json]
 boss resume [--project <path>] [--runner <name>] [--json]
 boss status [--project <path>] [--json]
+boss supervise [--project <path>]
+boss request [--project <path>] [--json]
+boss answer <id> <choice> [--extra-rounds <n>] [--project <path>] [--json]
 boss queue [list|next|add <change>|remove <change>] [--project <path>] [--json]
 boss goal [show|set <text>] [--project <path>] [--json]
 boss journal [--project <path>] [--json] [--tail <n>] [<text>]
@@ -279,27 +364,34 @@ boss --version
 boss --help
 ```
 
-`boss run` starts or resumes the autonomous loop. `boss stop` requests a stop
-at the next safe boundary (never in the middle of a commit, archive or merge)
-and leaves the branch, queue and state inspectable. `boss resume` (or a new
+`boss run` starts or resumes the autonomous loop for one foreground process.
+`boss supervise` wraps it in a long-lived foreground supervisor that keeps
+running across pauses, operator answers, idle queue periods and transient
+failures. `boss stop` requests a stop at the next safe boundary (never in the
+middle of a commit, archive or merge), stops any active supervisor too, and
+leaves the branch, queue and state inspectable. `boss resume` (or a new
 `boss run`) clears the pause and resumes the same active change.
 
 `boss status --json` exposes `active_change`, `phase`, `branch`, `worker`,
 `last_test`, `last_review`, `quota`, `waiting_quota`, `resume_at`,
-`next_change`, `queue`, `goal`, `journal_tail` and `paused`. The `quota` object
-reports provider snapshots, windows, thresholds, observed time, source,
-blocked/unknown state, blocking windows, `waiting_quota` and `resume_at`.
-`boss run --json` includes the same quota fields, including when stopped
-during a wait (`status: paused`, `outcome: stopped` with the waiting state
-preserved). `boss queue` and `boss journal` provide the queue and journal views.
+`next_change`, `queue`, `goal`, `journal_tail`, `paused`, `pending_request`,
+`last_request`, `limits`, `effective_limits` and `budget_overrides`. The
+`quota` object reports provider snapshots, windows, thresholds, observed time,
+source, blocked/unknown state, blocking windows, `waiting_quota` and
+`resume_at`. `boss run --json` includes the same quota and request fields,
+including when stopped during a wait (`status: paused`, `outcome: stopped` with
+the waiting state preserved) or paused with `pending_operator_request`.
+`boss request` shows the pending request with exact `boss answer`/`boss resume`
+commands, and `boss answer` records the operator's choice. `boss queue` and
+`boss journal` provide the queue and journal views.
 `boss status` also prints readable text lines such as
 `quota codex: ok (5h 41%, week 30%)` and
 `quota wait: claude week 100% (threshold 97%) until ...`.
 
 Removed commands from the old multi-transport surface (`mission`, `job`,
-`finish`, `park`, `retarget`, `retrigger`, `interrupt`, `answer`, `inbox`,
-`reconcile`, `wait`, `recover`, `claim`, `acp-event`) fail cleanly with
-`command_removed`.
+`finish`, `park`, `retarget`, `retrigger`, `interrupt`, `inbox`, `reconcile`,
+`wait`, `recover`, `claim`, `acp-event`) fail cleanly with `command_removed`.
+`boss answer` now records an operator request decision.
 
 ## The serial change lifecycle
 

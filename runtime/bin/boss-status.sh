@@ -4,9 +4,14 @@
 
 status_build_json() {
   local project="$1" cfg state queue goal journal_file journal_text journal_tail active_change next_change derived quota_json limits_json
+  local effective_limits_json budget_overrides_json supervisor_json
   cfg="$(config_json "$project")" || return 1
   limits_json="$(config_limits_json "$project" "$cfg")" || return 1
   state="$(state_read_json "$project")"
+  effective_limits_json="$(operator_request_effective_limits_json "$limits_json" "$state")"
+  budget_overrides_json="$(printf '%s' "$state" | jq -c '.budget_overrides // {}')"
+  supervisor_json="$(supervisor_overview_json "$project" 2>/dev/null || printf '{}')"
+  [ -n "$supervisor_json" ] || supervisor_json='{}'
   queue="$(queue_list_json "$project")"
   goal="$(goal_text_of "$project")"
   journal_file="$(journal_file_for "$project")"
@@ -34,7 +39,9 @@ status_build_json() {
     --argjson queue "$queue" --arg goal "$goal" --arg journal_text "$journal_text" \
     --arg journal_tail "$journal_tail" --arg next_change "$next_change" \
     --argjson lock_held "$lock_held" --argjson quota "$quota_json" \
-    --argjson limits "$limits_json" '
+    --argjson limits "$limits_json" --argjson effective_limits "$effective_limits_json" \
+    --argjson budget_overrides "$budget_overrides_json" \
+    --argjson supervisor "$supervisor_json" '
     ($s.active_change // $s.active.change // $s.change // null) as $active
     | ($s.phase // $s.active.phase // null) as $phase
     | ($s.branch // $s.active.branch // null) as $branch
@@ -57,13 +64,18 @@ status_build_json() {
         last_result: ($s.last_result // null),
         model: ($s.model // $worker.model // null),
         limits: $limits,
+        effective_limits: $effective_limits,
+        budget_overrides: $budget_overrides,
         budgets: {
           apply_fix_rounds: ($s.apply_fix_rounds // 0),
-          max_apply_fix_rounds: $limits.max_apply_fix_rounds,
+          max_apply_fix_rounds: $effective_limits.max_apply_fix_rounds,
           review_window_rounds: (($s.review_window_shas // []) | unique | length),
-          max_review_rounds: $limits.max_review_rounds
+          max_review_rounds: $effective_limits.max_review_rounds
         },
+        pending_request: ($s.pending_request // null),
+        last_request: ($s.last_request // null),
         pending_fix: ($s.pending_fix // null),
+        supervisor: $supervisor,
         quota: $quota,
         waiting_quota: ($quota.waiting_quota // false),
         resume_at: ($quota.resume_at // null),
@@ -130,7 +142,42 @@ cmd_status() {
         (if (.last_review.model_status // "") != "" then " (\(.last_review.model_status))" else "" end) end
      else "last review: -" end),
     "limits: max_apply_fix_rounds=\(.limits.max_apply_fix_rounds // 3) max_review_rounds=\(.limits.max_review_rounds // 5)",
+    "effective limits: max_apply_fix_rounds=\(.effective_limits.max_apply_fix_rounds // 3) max_review_rounds=\(.effective_limits.max_review_rounds // 5)",
+    (.budget_overrides // {} | to_entries[] |
+      "budget override \(.key): base=\(.value.base_limit // "?") extra=\(.value.extra_rounds // 0) effective=\(.value.effective_limit // "?") source=\(.value.source // "continue-extra") request=\(.value.request_id // "-")"),
     "budget window: test-fix \(.budgets.apply_fix_rounds // 0)/\(.budgets.max_apply_fix_rounds // 3), review \(.budgets.review_window_rounds // 0)/\(.budgets.max_review_rounds // 5)",
+    (if (.supervisor // {}) != {} then
+       (.supervisor // {}) as $sup
+       | "supervisor: \($sup.status // "stopped")" +
+         (if ($sup.pid // null) != null then " (pid \($sup.pid))" else "" end) +
+         (if ($sup.live // false) then " live" else " not-running" end) +
+         (if ($sup.stale // false) then " stale" else "" end) +
+         (if ($sup.child_pid // null) != null then " child=\($sup.child_pid)" +
+            (if ($sup.child_mode // null) != null then " mode=\($sup.child_mode)" else "" end)
+          else "" end) +
+         (if ($sup.child_outcome // null) != null then " child_outcome=\($sup.child_outcome)" else "" end) +
+         (if ($sup.waiting_request_id // null) != null then " waiting_request=\($sup.waiting_request_id)" else "" end) +
+         (if ($sup.retry_attempt // 0) > 0 then " retry=\($sup.retry_attempt)" else "" end) +
+         (if ($sup.next_retry_at // null) != null then " next_retry=\($sup.next_retry_at)" else "" end) +
+         (if ($sup.last_error // null) != null then " error=\($sup.last_error)" else "" end) +
+         (if ($sup.stop_reason // null) != null then " stop_reason=\($sup.stop_reason)" else "" end)
+     else empty end),
+    (if (.pending_request // null) != null then
+       (.pending_request) as $r
+       | "operator request: \($r.id) [\($r.status // "pending")]",
+         "operator request kind: \($r.kind)",
+         "operator request change: \($r.change // "-")",
+         "operator request phase: \($r.phase // "-")",
+         "operator request reason: \($r.reason // "")",
+         "operator request choices: \((($r.choices // []) | map(.id + (if .requires_extra_rounds then " --extra-rounds <n>" else "" end)) | join(", ")))",
+         (($r.choices // [])[] |
+           "  choice \(.id): \(.label // .id) - \(.description // "") [\(.command // ("boss answer " + $r.id + " " + .id))]"),
+         "operator request answer: \($r.answer_command // ("boss answer " + $r.id + " <choice> [--extra-rounds <n>]"))",
+         "operator request resume: \($r.resume_command // "boss resume") (\($r.consumes_with // "boss resume consumes the recorded answer"))",
+         (if ($r.answer // null) != null then
+            "operator request answered: \($r.answer.choice) (source \($r.answer.source // "-"))"
+          else "operator request answer: unanswered (boss resume records the default)" end)
+     else empty end),
     (if (.quota // null) != null then
       (
         ((if ((.quota.providers // {}) | length) > 0 then .quota.providers

@@ -4,7 +4,7 @@ description: Runs the autonomous OpenSpec change loop for a project from a short
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.2.0"
+  version: "2.4.0"
 ---
 
 # Boss – autonomous OpenSpec change loop
@@ -27,9 +27,11 @@ during a change; `boss doctor` warns when it is tracked by Git.
 The optional `[limits]` table sets `max_apply_fix_rounds` (default 3
 consecutive failed test-fix attempts per window) and `max_review_rounds`
 (default 5 distinct reviewed commits per window). Environment overrides
-`BOSS_MAX_APPLY_FIX_ROUNDS` and `BOSS_MAX_REVIEW_ROUNDS` win for one process.
-`boss status`, `boss run --json` and the journal report effective limits and
-window counters; a budget pause names the reached limit and counter.
+`BOSS_MAX_APPLY_FIX_ROUNDS` and `BOSS_MAX_REVIEW_ROUNDS` win for one process
+only. `boss status`, `boss run --json` and the journal report base and
+effective limits and window counters; a budget pause names the reached limit
+and counter and records an operator request. Per-occurrence extra rounds never
+change `[limits]` in `boss.toml`.
 
 The optional `[quota]` table configures subscription quota monitoring for
 Claude Code and Codex runners: `enabled` (default true), thresholds
@@ -94,6 +96,26 @@ For the active change the runtime runs:
    start the next change without asking for approval. Stop when the operator
    requests it or no next concrete change can be derived.
 
+## Supervised foreground operation
+
+Start `boss supervise --project <path>` once in a persistent Herdr tab when a
+project should keep working without repeated manual triggers. The long-lived
+foreground supervisor stays alive across child `boss run`/`boss resume`
+processes: it waits for quota resets, watches the visible queue and goal while
+idle, retries transient child crashes with bounded backoff, and automatically
+continues after an operator answer is recorded with `boss answer`. While a
+healthy supervisor is running, do not repeatedly rerun `boss run` or
+`boss resume`; the supervisor detects the recorded answer and consumes it
+itself without a manual `boss resume`. A pending unanswered request still waits
+for the operator's own decision; the supervisor never answers it.
+
+`boss stop` stops both the child loop and the supervisor and prevents restart;
+use it when the operator wants the project to stop. `boss run` remains a
+foreground one-shot loop, and `boss dispatch` is a one-shot manual apply start
+that does not supervise later phases. Use `boss supervise` for unattended
+progress and report its status, waiting request, retries or clean stop from the
+journal and `boss status`.
+
 ## Stop, resume, recovery and quota waiting
 
 Request a stop with `boss stop`; the loop honours it at the next safe boundary
@@ -110,11 +132,47 @@ worker cannot be bound to a readable session, pause with
 `worker_settle_unavailable` instead of starting the test gate concurrently.
 Stub environments without an OpenCode session API keep the Herdr fallback.
 
-An explicit `boss resume` from a `tests_failed` or `review_findings` budget
-pause starts a fresh budget window and sends the stored failure or findings to
-the apply worker without re-running the gate or re-reviewing the same commit.
-Reaching the limit again in that fresh window pauses again; ordinary crash
-recovery does not grant a fresh window.
+## Operator requests
+
+When `boss run`, `boss status` or `boss request` reports a pending operator request,
+present the request id, stop kind, reason and all tailored choices to the
+operator together with the exact `boss answer <id> <choice>
+[--extra-rounds <n>]` and `boss resume` commands. Wait for the operator's own decision.
+
+- Never answer a request on the operator's behalf, and never choose or record
+  a default without the operator's own decision.
+- Never modify `[limits]` in `boss.toml` to unblock one occurrence; keep the
+  operator-owned configuration and environment untouched.
+- Budget pauses (`tests_failed`, `review_findings`) offer `continue` (fresh
+  configured window), `continue-extra --extra-rounds <n>` (exactly n extra
+  rounds for this occurrence) and `inspect` (stay paused). Extra rounds from
+  `continue-extra` apply only for the current window, never to later changes,
+  later windows or other projects.
+- Other actionable stops (`prompt_failed`, `worker_settle_unavailable`,
+  `worker_settle_timeout`, `model_mismatch`, `dirty_workspace`,
+  `snapshot_error`, `archive_failed`, `artifacts_missing`,
+  `review_unverifiable`) offer `retry` and `inspect`.
+- `boss answer` validates and records the decision atomically without starting
+  work or changing `boss.toml`. An explicit `boss resume` consumes the recorded
+  answer: `continue` and `continue-extra` dispatch the stored failure or
+  findings without re-running the gate or re-reviewing the same commit, `retry`
+  resumes the paused phase, and `inspect` leaves the loop paused with outcome
+  `operator_inspect`. Without a recorded answer, explicit `boss resume` records
+  the stop's default (`continue` for a budget pause, `retry` otherwise, source
+  `resume`).
+- Plain `boss run` with an open request (answered or unanswered) does no work
+  and returns paused with outcome `pending_operator_request`; it does not
+  re-run a gate or review, reset counters or change pending state.
+- `boss stop` cancels an open request and leaves the active change and stored
+  pending fix inspectable. Per-occurrence overrides expire with their window
+  (green test, commit, clean review, archive, new change, fresh continue,
+  inspect or stop). Status, journal and run JSON report base, extra and
+  effective limits with the request id.
+
+A budget `continue` starts a fresh configured window and sends the stored
+failure or findings to the apply worker without re-running the gate or
+re-reviewing the same commit; reaching the limit again pauses with a new
+request id. Ordinary crash recovery does not grant a fresh window.
 
 Quota gating runs before every worker start (including before a change branch
 is created) and after every worker turn settles, using the phase's runner kind
