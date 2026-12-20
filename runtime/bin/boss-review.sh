@@ -75,7 +75,7 @@ review_write_findings() {
 review_worker_turn() {
   local project="$1" change="$2" runner="$3"
   local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round window_round findings_json result file md prompt resume_note
-  local prompt_start_ms wait_rc=0 session_source prev_shas
+  local prompt_start_ms wait_rc=0 session_source prev_shas prompt_rc=0
   sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$sha" ] || sha="unknown"
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
@@ -87,17 +87,19 @@ review_worker_turn() {
   agent="$(role_agent_name review "$change")"
   worker="$(exec 8>&-; ensure_role_worker "$project" review review "$runner" "review-$(normalize_name "$change")" "$agent" "$project")" || exit 1
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   journal_append "$project" "review round for $change at $sha started (reviewer $(printf '%s' "$runner" | jq -r '.name'))"
   prompt_start_ms="$(now_ms)"
-  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms"; then
-    return 1
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
+    "$runner" "$project" review "$worker_session" "$worker_started" || prompt_rc=$?
+  if [ "$prompt_rc" -ne 0 ]; then
+    return "$prompt_rc"
   fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" review "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"
   fi
-  worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid" "$prompt_start_ms" "$project" || wait_rc=$?
   if [ "$wait_rc" -eq 2 ]; then return 2; fi
   if [ "$wait_rc" -ne 0 ]; then return 3; fi

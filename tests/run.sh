@@ -888,6 +888,7 @@ check_contains "workers: herdr start --kind claude" "--kind claude" "$starts"
 check_contains "workers: codex model arg" "--model gpt-6.2-sol" "$starts"
 check_contains "workers: codex effort arg" "model_reasoning_effort=high" "$starts"
 check_contains "workers: codex profile arg" "--profile work" "$starts"
+check_contains "workers: codex nudge suppressed" "--config notice.hide_rate_limit_model_nudge=true" "$starts"
 check_contains "workers: codex default bypass" "--dangerously-bypass-approvals-and-sandbox" "$starts"
 check_contains "workers: claude model arg" "--model claude-opus-5-5" "$starts"
 # Codex plan prompt spelling gate.
@@ -933,6 +934,24 @@ sed -i 's|^args = \["--sandbox", "workspace-write"\]|args = ["--dangerously-bypa
 HERDR_AGENT_START_LOG="$STUB/starts-duplicate.log" run_boss session --project "$P_WORK" --runner codex >/dev/null
 dup_starts="$(cat "$STUB/starts-duplicate.log")"
 check_eq "codex duplicate bypass: exactly once" "1" "$(printf '%s' "$dup_starts" | grep -o -- '--dangerously-bypass-approvals-and-sandbox' | wc -l | tr -d ' ')"
+# Explicit rate-limit nudge setting precedence for -c/--config spellings.
+while IFS='|' read -r nudge_label nudge_args_json nudge_token; do
+  [ -n "$nudge_label" ] || continue
+  sed -i "s|^args = .*|args = $nudge_args_json|" "$P_WORK/boss.toml"
+  : >"$STUB/starts-nudge.log"
+  HERDR_AGENT_START_LOG="$STUB/starts-nudge.log" run_boss session --project "$P_WORK" --runner codex >/dev/null
+  nudge_starts="$(cat "$STUB/starts-nudge.log")"
+  check_eq "codex nudge explicit: exactly once ($nudge_label)" "1" \
+    "$(printf '%s' "$nudge_starts" | grep -o 'notice.hide_rate_limit_model_nudge' | wc -l | tr -d ' ')"
+  check_contains "codex nudge explicit: kept ($nudge_label)" "$nudge_token" "$nudge_starts"
+done <<'EOF'
+long-false|["--config", "notice.hide_rate_limit_model_nudge=false"]|--config notice.hide_rate_limit_model_nudge=false
+short-false|["-c", "notice.hide_rate_limit_model_nudge=false"]|-c notice.hide_rate_limit_model_nudge=false
+long-eq-true|["--config=notice.hide_rate_limit_model_nudge=true"]|--config=notice.hide_rate_limit_model_nudge=true
+short-eq-true|["-cnotice.hide_rate_limit_model_nudge=true"]|-cnotice.hide_rate_limit_model_nudge=true
+EOF
+check_eq "codex nudge: config.toml untouched by start args" "$codex_cfg_before" "$(cat "$HOMEDIR/.codex/config.toml")"
+sed -i 's|^args = .*|args = ["--dangerously-bypass-approvals-and-sandbox"]|' "$P_WORK/boss.toml"
 NOCODEX="$TMP/nocodex-bin"
 make_noflock_path "$NOCODEX"
 doc_nocodex="$(env PATH="$NOCODEX" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" bash "$ROOT/runtime/bin/boss" doctor --project "$P_WORK" --json)"
@@ -1030,6 +1049,15 @@ check_eq "model codex: mismatch confirmed null" "null" "$(printf '%s' "$out" | j
 check_eq "model codex: mismatch actual" "other-model" "$(printf '%s' "$out" | jq -r '.model.actual')"
 check_eq "model codex: mismatch effort_status independent" "mismatch" "$(printf '%s' "$out" | jq -r '.model.effort_status')"
 check_eq "model codex: raw mismatch effort_status independent" "mismatch" "$(printf '%s' "$out" | jq -r '.model_verification.effort_status')"
+cat >"$STUB/codex/2026/12/18/rollout-ses-drift.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"ses-drift"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-sol","reasoning_effort":"high"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6-luna","reasoning_effort":"medium"}}}
+EOF
+reset_project_branch m1
+out="$(env BOSS_CODEX_SESSIONS_DIR="$STUB/codex" HERDR_STUB_SESSION_ID=ses-drift PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 bash "$ROOT/runtime/bin/boss" dispatch m1 --project "$P_MODEL" --runner codex)"
+check_eq "model codex: latest settings drift status" "mismatch" "$(printf '%s' "$out" | jq -r '.model.status')"
+check_eq "model codex: latest settings drift actual" "gpt-6-luna" "$(printf '%s' "$out" | jq -r '.model.actual')"
 mkdir -p "$STUB/claude-mismatch"
 printf '{"type":"assistant","sessionId":"ses-mismatch","message":{"model":"other-claude"}}\n' >"$STUB/claude-mismatch/ses-mismatch.jsonl"
 reset_project_branch m1
@@ -2844,7 +2872,7 @@ check_eq "quota manual preserve: no state file invented" "absent" "$([ -e "$P_QN
 # 16. Version, manifest, generated wrappers and installer in a temporary HOME.
 new_stub_state install
 version_out="$(run_boss --version)"
-check_contains "version: names 2.4.0" "2.4.0" "$version_out"
+check_contains "version: names 2.5.0" "2.5.0" "$version_out"
 manifest_out="$("$ROOT/scripts/runtime-manifest.sh" --verify 2>&1)"; rc=$?
 check_eq "manifest: verify passes" "0" "$rc"
 check_contains "manifest: verify output" "runtime matches the manifest" "$manifest_out"
@@ -2865,7 +2893,7 @@ check_eq "installer: runtime installed" "present" "$([ -x "$IHOME/.local/bin/bos
 check_eq "installer: no global config created" "absent" "$([ -e "$IHOME/.config/openspec-boss/boss.toml" ] && echo present || echo absent)"
 check_eq "installer: no retired ACP binary" "absent" "$([ -e "$IHOME/.local/bin/boss-acp" ] && echo present || echo absent)"
 installed_version="$(env HOME="$IHOME" "$IHOME/.local/bin/boss" --version 2>&1)"
-check_contains "installer: installed version" "2.4.0" "$installed_version"
+check_contains "installer: installed version" "2.5.0" "$installed_version"
 check_eq "installer: request runtime installed" "present" "$([ -f "$IHOME/.local/bin/boss-request.sh" ] && echo present || echo absent)"
 uninst_out="$(env PATH="$BIN:$PATH" HOME="$IHOME" "$REAL_SHELL" "$ROOT/install.sh" --uninstall 2>&1)"; rc=$?
 check_eq "installer: uninstall succeeds" "0" "$rc"
@@ -3518,6 +3546,77 @@ check_eq "or settle timeout: outcome" "worker_settle_timeout" "$(printf '%s' "$o
 check_eq "or settle timeout: request kind" "worker_settle_timeout" "$(printf '%s' "$or_wt_req" | jq -r '.kind')"
 check_eq "or settle timeout: choices" "retry,inspect" "$(printf '%s' "$or_wt_req" | jq -r '[.choices[].id] | join(",")')"
 check_eq "or settle timeout: context" "worker_settle_timeout|explore" "$(printf '%s' "$or_wt_req" | jq -r '"\(.context.status)|\(.context.phase)"')"
+
+# Stalled Codex prompt with a session model switch (the low-quota nudge case).
+new_stub_state codex-prompt-drift
+P_CD="$TMP/proj-codex-prompt-drift"
+make_project "$P_CD" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "codex"\nboss = "opencode"'
+seed_change "$P_CD" "drift-review"
+git -C "$P_CD" add openspec/changes/drift-review
+git -C "$P_CD" commit -qm "seed drift-review"
+seed_quota_active_state "$P_CD" "drift-review" review
+mkdir -p "$STUB/codex-drift/2026/12/20"
+cat >"$STUB/codex-drift/2026/12/20/rollout-ses-drift-review.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"ses-drift-review"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-sol","reasoning_effort":"high"}}
+{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6-luna","reasoning_effort":"medium"}}}
+EOF
+printf 'Switch to gpt-6-luna for lower credit usage?\nModel changed to gpt-6-luna high\n' >"$STUB/drift-pane.txt"
+out="$(HERDR_STUB_PROMPT_ERROR=agent_prompt_stalled HERDR_STUB_SESSION_ID=ses-drift-review \
+  BOSS_CODEX_SESSIONS_DIR="$STUB/codex-drift" HERDR_STUB_PANE_FILE="$STUB/drift-pane.txt" \
+  BOSS_AGENT_PROMPT_GRACE_MS=50 run_boss run --project "$P_CD" --once --json)"
+cd_req="$(jq -c '.pending_request // null' "$P_CD/.boss/state.json")"
+check_eq "codex drift: outcome" "model_mismatch" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "codex drift: request kind" "model_mismatch" "$(printf '%s' "$cd_req" | jq -r '.kind')"
+check_eq "codex drift: choices" "retry,inspect" "$(printf '%s' "$cd_req" | jq -r '[.choices[].id] | join(",")')"
+check_eq "codex drift: declared model" "gpt-6.2-sol" "$(printf '%s' "$cd_req" | jq -r '.context.model.declared // empty')"
+check_eq "codex drift: actual model" "gpt-6-luna" "$(printf '%s' "$cd_req" | jq -r '.context.model.actual // empty')"
+check_eq "codex drift: delivery error" "agent_prompt_stalled" "$(printf '%s' "$cd_req" | jq -r '.context.prompt_failure.delivery_error // empty')"
+check_contains "codex drift: pane evidence" "Switch to gpt-6-luna" "$(printf '%s' "$cd_req" | jq -r '.context.prompt_failure.pane_tail // empty')"
+check_eq "codex drift: single prompt" "1" "$(grep -c '^agent prompt ' "$HERDR_STUB_LOG" || true)"
+check_eq "codex drift: active change preserved" "drift-review" "$(jq -r '.active_change' "$P_CD/.boss/state.json")"
+check_eq "codex drift: phase preserved" "review" "$(jq -r '.phase' "$P_CD/.boss/state.json")"
+check_contains "codex drift: journal names declared/actual" "model changed from gpt-6.2-sol to gpt-6-luna" "$(cat "$P_CD/.boss/journal.md")"
+
+# Stalled Codex prompt with a matching model stays prompt_failed.
+new_stub_state codex-prompt-nodrift
+P_CN="$TMP/proj-codex-prompt-nodrift"
+make_project "$P_CN" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "codex"\nboss = "opencode"'
+seed_change "$P_CN" "nodrift-review"
+git -C "$P_CN" add openspec/changes/nodrift-review
+git -C "$P_CN" commit -qm "seed nodrift-review"
+seed_quota_active_state "$P_CN" "nodrift-review" review
+mkdir -p "$STUB/codex-nodrift/2026/12/20"
+cat >"$STUB/codex-nodrift/2026/12/20/rollout-ses-codex-nodrift.jsonl" <<'EOF'
+{"type":"session_meta","payload":{"id":"ses-codex-nodrift"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-sol","reasoning_effort":"high"}}
+EOF
+out="$(HERDR_STUB_PROMPT_ERROR=agent_prompt_stalled HERDR_STUB_SESSION_ID=ses-codex-nodrift \
+  BOSS_CODEX_SESSIONS_DIR="$STUB/codex-nodrift" BOSS_AGENT_PROMPT_GRACE_MS=50 \
+  run_boss run --project "$P_CN" --once --json)"
+cn_req="$(jq -c '.pending_request // null' "$P_CN/.boss/state.json")"
+check_eq "codex no-drift: outcome" "prompt_failed" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "codex no-drift: request kind" "prompt_failed" "$(printf '%s' "$cn_req" | jq -r '.kind')"
+check_eq "codex no-drift: single prompt" "1" "$(grep -c '^agent prompt ' "$HERDR_STUB_LOG" || true)"
+check_not_contains "codex no-drift: no model mismatch" "model_mismatch" "$(cat "$P_CN/.boss/journal.md")"
+
+# Stalled Codex prompt with an unreadable session record stays prompt_failed.
+new_stub_state codex-prompt-unverifiable
+P_CU="$TMP/proj-codex-prompt-unverifiable"
+make_project "$P_CU" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "codex"\nboss = "opencode"'
+seed_change "$P_CU" "unverifiable-review"
+git -C "$P_CU" add openspec/changes/unverifiable-review
+git -C "$P_CU" commit -qm "seed unverifiable-review"
+seed_quota_active_state "$P_CU" "unverifiable-review" review
+mkdir -p "$STUB/codex-unverifiable"
+out="$(HERDR_STUB_PROMPT_ERROR=timeout HERDR_STUB_SESSION_ID=ses-unknown-codex \
+  BOSS_CODEX_SESSIONS_DIR="$STUB/codex-unverifiable" BOSS_AGENT_PROMPT_GRACE_MS=50 \
+  run_boss run --project "$P_CU" --once --json)"
+cu_req="$(jq -c '.pending_request // null' "$P_CU/.boss/state.json")"
+check_eq "codex unverifiable: outcome" "prompt_failed" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "codex unverifiable: request kind" "prompt_failed" "$(printf '%s' "$cu_req" | jq -r '.kind')"
+check_eq "codex unverifiable: single prompt" "1" "$(grep -c '^agent prompt ' "$HERDR_STUB_LOG" || true)"
+check_not_contains "codex unverifiable: no model mismatch" "model_mismatch" "$(cat "$P_CU/.boss/journal.md")"
 
 # Model mismatch request.
 P_OR_MM="$TMP/proj-or-model-mismatch"
@@ -4368,7 +4467,6 @@ sed -i "s|^command = .*|command = \"$SUP_GATE\"|" "$P_SUP_ANS/boss.toml"
 printf -- '- [ ] sup-ans — pending\n' >"$P_SUP_ANS/openspec/queue.md"
 out="$(HERDR_NEVER_FIX=1 run_boss run --project "$P_SUP_ANS" --once --json)"
 ans_sup_id="$(jq -r '.pending_request.id // empty' "$P_SUP_ANS/.boss/state.json")"
-ans_gates_before=2
 env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
   BOSS_SUPERVISOR_POLL_MS=50 HERDR_NEVER_FIX=0 \
   bash "$ROOT/runtime/bin/boss" supervise --project "$P_SUP_ANS" >"$STUB/ans.out" 2>"$STUB/ans.err" &
@@ -4415,7 +4513,7 @@ env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TM
   BOSS_SUPERVISOR_POLL_MS=50 \
   bash "$ROOT/runtime/bin/boss" supervise --project "$P_SUP_IDLE" >"$STUB/idle.out" 2>"$STUB/idle.err" &
 idle_pid=$!
-wait_for_bg "supervisor idle: idle state" '[ -f "$P_SUP_IDLE/.boss/supervisor.json" ] && [ "$(jq -r ".status // empty" "$P_SUP_IDLE/.boss/supervisor.json")" = "idle" ]' "$idle_pid"
+wait_for_bg "supervisor idle: idle state" '[ -f "$P_SUP_IDLE/.boss/supervisor.json" ] && [ "$(jq -r ".status // empty" "$P_SUP_IDLE/.boss/supervisor.json")" = "idle" ] && grep -q "supervisor idle" "$P_SUP_IDLE/.boss/journal.md"' "$idle_pid"
 idle_journal_lines="$(wc -l <"$P_SUP_IDLE/.boss/journal.md" | tr -d ' ')"
 sleep 0.25
 check_eq "supervisor idle: journal quiet" "$idle_journal_lines" "$(wc -l <"$P_SUP_IDLE/.boss/journal.md" | tr -d ' ')"
@@ -4548,7 +4646,6 @@ jq --arg fp "$fp_same" --arg at "$fp_now" --argjson ms "$fp_now_ms" '
     config_fingerprint:$fp, session_id:null, session_source:null} | .worker = null' \
   "$P_FP_SAME/.boss/state.json" >"$P_FP_SAME/.boss/state.json.tmp" && mv "$P_FP_SAME/.boss/state.json.tmp" "$P_FP_SAME/.boss/state.json"
 printf '%s\n' "$P_FP_SAME" >"$HERDR_STUB_CWD_FILE"
-same_herdr_before="$(wc -l <"$HERDR_STUB_LOG" | tr -d ' ')"
 env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
   BOSS_OPENCODE_SESSION_WAIT_MS=100 HERDR_STUB_START_MARKER="$STUB/fp-same-started" \
   OPENCODE_STUB_SESSION_ID=ses-fp-same OPENCODE_STUB_SESSION_MARKER="$STUB/fp-same-started" \

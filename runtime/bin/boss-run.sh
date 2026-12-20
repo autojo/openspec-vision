@@ -350,22 +350,40 @@ pause_change() {
 # worker call failure to a named pause outcome in WORKER_FAILURE_OUTCOME.
 pause_worker_turn_failure() {
   local project="$1" change="$2" phase="$3" rc="$4" what="$5" status reason result context
+  local model_json prompt_failure_json declared actual delivery
   case "$rc" in
     2)
       status="worker_settle_unavailable"
       reason="because the OpenCode worker could not be bound to a readable session while $what"
+      result="$(jq -nc --arg change "$change" --arg phase "$phase" --arg status "$status" --arg what "$what" --arg at "$(now_iso)" \
+        '{status: $status, change: $change, phase: $phase, operation: $what, at: $at}')"
       ;;
     3)
       status="worker_settle_timeout"
       reason="because the worker did not settle while $what"
+      result="$(jq -nc --arg change "$change" --arg phase "$phase" --arg status "$status" --arg what "$what" --arg at "$(now_iso)" \
+        '{status: $status, change: $change, phase: $phase, operation: $what, at: $at}')"
+      ;;
+    4)
+      status="model_mismatch"
+      model_json="$(state_read_json "$project" | jq -c '.model // {}' 2>/dev/null || printf '{}')"
+      prompt_failure_json="$(state_read_json "$project" | jq -c '.prompt_failure // {}' 2>/dev/null || printf '{}')"
+      declared="$(printf '%s' "$model_json" | jq -r '.declared // empty' 2>/dev/null || true)"
+      actual="$(printf '%s' "$model_json" | jq -r '.actual // .confirmed // empty' 2>/dev/null || true)"
+      delivery="$(printf '%s' "$prompt_failure_json" | jq -r '.delivery_error // empty' 2>/dev/null || true)"
+      reason="because the Codex $what worker model changed from ${declared:-declared} to ${actual:-another model} while sending the prompt${delivery:+ ($delivery)}"
+      result="$(jq -nc --arg change "$change" --arg phase "$phase" --arg what "$what" --arg at "$(now_iso)" \
+        --argjson m "$model_json" --argjson pf "$prompt_failure_json" \
+        '{status: "model_mismatch", change: $change, phase: $phase, operation: $what, at: $at,
+          model: $m, prompt_failure: $pf}')"
       ;;
     *)
       status="prompt_failed"
       reason="because sending the prompt to the $what worker failed"
+      result="$(jq -nc --arg change "$change" --arg phase "$phase" --arg status "$status" --arg what "$what" --arg at "$(now_iso)" \
+        '{status: $status, change: $change, phase: $phase, operation: $what, at: $at}')"
       ;;
   esac
-  result="$(jq -nc --arg change "$change" --arg phase "$phase" --arg status "$status" --arg what "$what" --arg at "$(now_iso)" \
-    '{status: $status, change: $change, phase: $phase, operation: $what, at: $at}')"
   context="$result"
   if pause_change "$project" "$reason" "$result" "$context"; then
     WORKER_FAILURE_OUTCOME="$status"

@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.4.0"
+BOSS_VERSION="2.5.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -745,6 +745,23 @@ codex_args_have_bypass_control() {
     or has_flag("--approve-for-me")' >/dev/null 2>&1
 }
 
+codex_args_have_nudge_setting() {
+  printf '%s' "$1" | jq -e '
+    def is_nudge: (. == "notice.hide_rate_limit_model_nudge")
+      or startswith("notice.hide_rate_limit_model_nudge=");
+    def arg_is_config($a; $i):
+      ((($a[$i] == "--config") or ($a[$i] == "-c"))
+        and (($a[$i + 1] // "") | is_nudge))
+      or (($a[$i] | startswith("--config="))
+        and (($a[$i] | ltrimstr("--config=")) | is_nudge))
+      or (($a[$i] | startswith("-c="))
+        and (($a[$i] | ltrimstr("-c=")) | is_nudge))
+      or (($a[$i] | startswith("-c")) and (($a[$i] | length) > 2)
+        and (($a[$i] | ltrimstr("-c")) | is_nudge));
+    [ (.args // [])[]? | tostring ] as $a
+    | [ range(0; $a | length) as $i | arg_is_config($a; $i) ] | any' >/dev/null 2>&1
+}
+
 codex_start_args() {
   local runner="$1" args model effort profile
   args="$(printf '%s' "$runner" | jq -r '(.args // [])[]? | tostring')"
@@ -755,6 +772,9 @@ codex_start_args() {
   [ -n "$model" ] && printf '%s\n' "--model" "$model"
   [ -n "$effort" ] && printf '%s\n' "--config" "model_reasoning_effort=$effort"
   [ -n "$profile" ] && printf '%s\n' "--profile" "$profile"
+  if ! codex_args_have_nudge_setting "$runner"; then
+    printf '%s\n' "--config" "notice.hide_rate_limit_model_nudge=true"
+  fi
   if ! codex_args_have_bypass_control "$runner"; then
     printf '%s\n' "--dangerously-bypass-approvals-and-sandbox"
   fi
@@ -1827,10 +1847,54 @@ pane_visible_contains() {
   printf '%s' "$visible" | grep -Fq -- "$needle"
 }
 
+pane_visible_tail() {
+  local target="$1" lines="${2:-20}" pane visible
+  pane="$(exec 8>&-; herdr agent get "$target" 2>/dev/null | jq -r '.result.agent.pane_id // empty' 2>/dev/null || true)"
+  [ -n "$pane" ] || pane="$target"
+  visible="$(exec 8>&-; herdr pane read "$pane" --source visible --lines "$lines" 2>/dev/null || true)"
+  printf '%s' "$visible" | tail -n "$lines" | head -c 2000
+}
+
+# codex_prompt_model_drift <project> <role> <runner-json> <started-at>
+# <session-id> <target> <delivery-code> -- on a stalled/timed-out Codex
+# prompt, compare the bound session model with the declared runner model.
+# Prints a diagnostic JSON object, records prompt_failure state and returns 0
+# only when the model drifted; otherwise returns 1 without changing state.
+codex_prompt_model_drift() {
+  local project="$1" role="$2" runner="$3" started_at="$4" session_id="$5" target="$6" code="$7"
+  local declared result status tail
+  [ -n "$project" ] && [ -n "$role" ] && [ -n "$runner" ] || return 1
+  declared="$(printf '%s' "$runner" | jq -r '.model // empty' 2>/dev/null || true)"
+  [ -n "$declared" ] || return 1
+  [ -n "$session_id" ] || session_id="$(agent_session_of "$target")"
+  result="$(verify_worker_model "$project" "$role" "$runner" "$started_at" "$session_id" 2>/dev/null || true)"
+  status="$(printf '%s' "$result" | jq -r '.status // empty' 2>/dev/null || true)"
+  [ "$status" = "mismatch" ] || return 1
+  tail="$(pane_visible_tail "$target" 20)"
+  if [ -f "$(state_file_for "$project")" ]; then
+    state_update "$project" '
+      .prompt_failure = {
+        kind: "codex_model_drift",
+        role: $role,
+        delivery_error: $code,
+        pane_tail: $tail,
+        at: $at
+      }
+      | .updated_at = $at
+    ' --arg role "$role" --arg code "$code" --arg tail "$tail" --arg at "$(now_iso)" 8>&- || true
+  fi
+  jq -nc --arg declared "$declared" --argjson model "$(printf '%s' "$result" | jq -c '.')" \
+    --arg code "$code" --arg tail "$tail" \
+    '{declared: $declared, actual: ($model.model // null), model: $model,
+      delivery_error: $code, pane_tail: $tail}'
+}
+
 send_prompt() {
   local agent="$1" text="$2" kind="${3:-}" cwd="${4:-}" sid="${5:-}" prompt_start="${6:-}"
+  local codex_runner="${7:-}" codex_project="${8:-}" codex_role="${9:-}"
+  local codex_session_id="${10:-}" codex_started_at="${11:-}"
   local out rc code deadline wait_s now remaining rpc_timeout state
-  local nonce send_text grace_deadline
+  local nonce send_text grace_deadline extra drift_json
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
   send_text="$text
 
@@ -1941,6 +2005,13 @@ Delivery tag (ignore): $nonce"
             return 0
           fi
         done
+        if [ "$kind" = "codex" ] && [ -n "$codex_runner" ] && [ -n "$codex_project" ]; then
+          if drift_json="$(codex_prompt_model_drift "$codex_project" "$codex_role" "$codex_runner" "$codex_started_at" "$codex_session_id" "$agent" "$code")"; then
+            extra="$(herdr_error_extra "$out" | jq -c --argjson d "$drift_json" '. + {model_drift: $d}')"
+            prompt_error_json "model_mismatch" "Codex model changed while sending prompt to $agent: $code" "$extra"
+            return 4
+          fi
+        fi
         prompt_error_json "prompt_failed" "sending prompt to $agent failed: $code" \
           "$(herdr_error_extra "$out")"
         return 1

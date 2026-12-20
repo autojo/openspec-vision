@@ -162,8 +162,13 @@ cmd_plan() {
   worker="$(exec 8>&-; start_worker_tab "$project" plan "$runner" "plan-$(normalize_name "$scope")" "$agent" "$project")" || exit 1
   sid="$(worker_opencode_session_id "$worker")"
   prompt_start_ms="$(now_ms)"
-  if ! send_prompt "$agent" "$plan_prompt" "$kind" "$project" "$sid" "$prompt_start_ms"; then
-    exit 1
+  local plan_prompt_rc=0
+  send_prompt "$agent" "$plan_prompt" "$kind" "$project" "$sid" "$prompt_start_ms" \
+    "$runner" "$project" plan \
+    "$(printf '%s' "$worker" | jq -r '.session_id // empty')" \
+    "$(printf '%s' "$worker" | jq -r '.started_at // empty')" || plan_prompt_rc=$?
+  if [ "$plan_prompt_rc" -ne 0 ]; then
+    exit "$plan_prompt_rc"
   fi
   jq -nc --arg project "$project" --arg status "started" --arg scope "$scope" \
     --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
@@ -303,9 +308,11 @@ cmd_dispatch() {
   local prompt_start_ms prompt_rc=0 wait_rc=0 session_source
   prompt_start_ms="$(now_ms)"
   state_begin_worker_turn "$project"
-  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms"; then
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
+    "$runner" "$project" apply "$worker_session" "$worker_started" || prompt_rc=$?
+  if [ "$prompt_rc" -ne 0 ]; then
     state_finish_worker_turn "$project"
-    exit 1
+    exit "$prompt_rc"
   fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" apply "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
@@ -364,23 +371,25 @@ run_exploration() {
   resume_note="$(quota_resume_note_for "$project" "explore")"
   if [ -n "$resume_note" ]; then prompt="$prompt"$'\n'"$resume_note"; fi
   agent="$(role_agent_name plan "$change")"
-  local prompt_start_ms wait_rc=0 session_source
+  local prompt_start_ms wait_rc=0 session_source prompt_rc=0
   worker="$(exec 8>&-; ensure_role_worker "$project" plan plan "$runner" "plan-$(normalize_name "$change")" "$agent" "$project")" || exit 1
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   state_update "$project" '.phase = "explore" | .status = "running" | .paused = false | .active.phase = "explore" | .updated_at = $at' --arg at "$(now_iso)"
   journal_append "$project" "exploration started for $change (plan worker $(printf '%s' "$worker" | jq -r '.agent'))"
   prompt_start_ms="$(now_ms)"
   state_begin_worker_turn "$project"
-  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms"; then
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
+    "$runner" "$project" plan "$worker_session" "$worker_started" || prompt_rc=$?
+  if [ "$prompt_rc" -ne 0 ]; then
     state_finish_worker_turn "$project"
-    return 1
+    return "$prompt_rc"
   fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" plan "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"
   fi
-  worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid" "$prompt_start_ms" "$project" || wait_rc=$?
   state_finish_worker_turn "$project"
   if [ "$wait_rc" -eq 2 ]; then return 2; fi
@@ -411,21 +420,23 @@ run_apply_prompt() {
   resume_note="$(quota_resume_note_for "$project" "$current_phase")"
   if [ -n "$resume_note" ]; then prompt="$prompt"$'\n'"$resume_note"; fi
   agent="$(apply_agent_name "$change")"
-  local prompt_start_ms wait_rc=0 session_source
+  local prompt_start_ms wait_rc=0 session_source prompt_rc=0
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
+  worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   prompt_start_ms="$(now_ms)"
   state_begin_worker_turn "$project"
-  if ! send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms"; then
+  send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
+    "$runner" "$project" apply "$worker_session" "$worker_started" || prompt_rc=$?
+  if [ "$prompt_rc" -ne 0 ]; then
     state_finish_worker_turn "$project"
-    return 1
+    return "$prompt_rc"
   fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" apply "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"
   fi
-  worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   wait_worker_settle "$(printf '%s' "$worker" | jq -r '.agent')" "" "$kind" "$worker_wait_sid" "$prompt_start_ms" "$project" || wait_rc=$?
   state_finish_worker_turn "$project"
   if [ "$wait_rc" -eq 2 ]; then return 2; fi

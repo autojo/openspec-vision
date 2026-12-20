@@ -1,3 +1,26 @@
+## 2.5.0
+
+### Added
+
+- Native Codex starts (apply, session, plan and review tabs) pass
+  `--config notice.hide_rate_limit_model_nudge=true` by default so Codex's
+  low-credit model-switch nudge cannot intercept a Herdr prompt. An explicit
+  `notice.hide_rate_limit_model_nudge` setting in runner `args` (in `-c` or
+  `--config` spelling) takes precedence without duplication;
+  `~/.codex/config.toml` is never edited.
+- A stalled or timed-out Codex prompt now compares the bound session's latest
+  model setting with the declared runner model (reading
+  `thread_settings_applied` as well as turn contexts). A drift pauses with
+  `model_mismatch` and an operator request carrying declared and actual model,
+  the Herdr delivery error and a bounded visible pane tail, with the same
+  diagnosis in the journal; the runtime never resends the prompt. Matching or
+  unverifiable session records keep the existing `prompt_failed` path.
+
+### Changed
+
+- `BOSS_VERSION` is `2.5.0`; the runtime behavior and documentation reflect
+  the Codex nudge suppression and stalled-prompt model-drift diagnosis.
+
 ## 2.4.0
 
 ### Added

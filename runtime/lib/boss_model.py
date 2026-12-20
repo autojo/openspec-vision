@@ -406,13 +406,19 @@ def read_codex_jsonl_record(root: str, since: float | None, session_id: str | No
         order: list[str] = []
         effort: str | None = None
         tokens: int | None = None
+        latest_setting_model: str | None = None
+        latest_setting_effort: str | None = None
         for record in _codex_file_records(path, CODEX_MAX_LINES, CODEX_MAX_FILE_BYTES):
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 payload = {}
             model = None
             record_effort = None
-            for container in (payload, record):
+            containers = [payload, record]
+            thread_settings = payload.get("thread_settings")
+            if isinstance(thread_settings, dict):
+                containers.insert(0, thread_settings)
+            for container in containers:
                 found_model, found_effort = codex_model_fields(container)
                 if found_model and not model:
                     model = found_model
@@ -424,12 +430,20 @@ def read_codex_jsonl_record(root: str, since: float | None, session_id: str | No
                     order.append(model)
             if record_effort:
                 effort = record_effort
+            record_type = str(record.get("type") or "").lower()
+            payload_type = str(payload.get("type") or "").lower()
+            if model and (record_type == "turn_context" or payload_type == "thread_settings_applied"):
+                latest_setting_model = model
+                if record_effort:
+                    latest_setting_effort = record_effort
             found_tokens = codex_tokens(record, payload)
             if found_tokens is not None:
                 tokens = found_tokens
         if not counts:
             continue
-        main = max(order, key=lambda name: counts.get(name, 0))
+        main = latest_setting_model or max(order, key=lambda name: counts.get(name, 0))
+        if latest_setting_effort:
+            effort = latest_setting_effort
         return result(
             "confirmed",
             source="codex_session",

@@ -49,9 +49,12 @@ Every worker is a native Herdr tab started with `--kind codex`, `--kind claude`
 or `--kind opencode` from the project runner definition. Runner arguments carry the declared model, effort and optional args:
 for Codex, `model` maps to `--model <value>`, `effort` to `--config
 model_reasoning_effort=<value>` and `profile` to `--profile <value>`; native
-Codex starts default to `--dangerously-bypass-approvals-and-sandbox` unless
-explicit sandbox or approval flags are present. Codex OpenSpec spellings are
-`$openspec-explore`, `$openspec-propose` and
+Codex starts default to `--config notice.hide_rate_limit_model_nudge=true` (an
+explicit `notice.hide_rate_limit_model_nudge` in runner `args` takes precedence
+and is not duplicated) and to
+`--dangerously-bypass-approvals-and-sandbox` unless explicit sandbox or
+approval flags are present. Never edit `~/.codex/config.toml`. Codex OpenSpec
+spellings are `$openspec-explore`, `$openspec-propose` and
 `$openspec-apply-change {change}`. Quota models use `billing = "quota"` in
 `[models]`.
 
@@ -59,9 +62,15 @@ After the first answer the boss reads the harness session record or OpenCode
 API and reports the model status as `confirmed`, `mismatch` or `unverifiable`.
 Never report `confirmed` without a readable record; a missing record is
 `unverifiable`, never fabricated `confirmed`. A mismatch pauses the turn for
-operator inspection. One boundary remains honest: for a Codex runner the
-`command-pattern deny list` is not enforced under bypass mode, and `boss
-doctor` reports that limit without ever writing `~/.codex/config.toml`.
+operator inspection. When a Codex prompt returns `agent_prompt_stalled` or
+times out, the boss compares the bound session's latest model setting with the
+declared runner model: a drift pauses with `model_mismatch`, records declared
+and actual model, the Herdr delivery error and a bounded pane tail in the
+operator request and journal, and never resends the prompt automatically; a
+matching or unverifiable record keeps the normal `prompt_failed` path. One
+boundary remains honest: for a Codex runner the `command-pattern deny list` is
+not enforced under bypass mode, and `boss doctor` reports that limit without
+ever writing `~/.codex/config.toml`.
 
 ## Goal and queue
 

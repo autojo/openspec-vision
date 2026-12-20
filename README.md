@@ -155,10 +155,14 @@ Runner fields:
 
 For Codex, `model` maps to `--model <value>`, `effort` to `--config
 model_reasoning_effort=<value>` and `profile` to `--profile <value>`. Native
-Codex starts default to `--dangerously-bypass-approvals-and-sandbox` unless an
-explicit sandbox, approval or bypass flag is already present. Codex OpenSpec
-spellings are `$openspec-explore`, `$openspec-propose` and the existing
-`$openspec-apply-change {change}`.
+Codex starts default to `--config notice.hide_rate_limit_model_nudge=true` so
+Codex's low-credit model-switch nudge cannot intercept a Herdr prompt; an
+explicit `notice.hide_rate_limit_model_nudge` setting in runner `args` takes
+precedence and is not duplicated, and `~/.codex/config.toml` is never edited.
+Codex starts also default to `--dangerously-bypass-approvals-and-sandbox`
+unless an explicit sandbox, approval or bypass flag is already present. Codex
+OpenSpec spellings are `$openspec-explore`, `$openspec-propose` and the
+existing `$openspec-apply-change {change}`.
 
 ### Subscription quota monitoring
 
@@ -435,8 +439,13 @@ reports `confirmed`, `mismatch` or `unverifiable` with its source. It never
 fabricates `confirmed` without a readable session record; a missing or
 unparsable record is `unverifiable`. A mismatch is reported and stops the
 current turn for operator inspection instead of silently switching models. A
-quota Codex apply with no readable record continues and reports its model
-status as `unverifiable`.
+stalled or timed-out Codex prompt also compares the bound session's latest
+model setting with the declared runner model: if the model drifted, the loop
+pauses with `model_mismatch`, records declared/actual model, the Herdr delivery
+error and a bounded pane tail in the operator request and journal, and never
+resends the prompt automatically; a matching or unverifiable record keeps the
+normal `prompt_failed` path. A quota Codex apply with no readable record
+continues and reports its model status as `unverifiable`.
 
 `boss model list` shows each runner's kind, model, effort, pinning and billing
 metadata; `boss model check <runner>` checks one runner without sending a
