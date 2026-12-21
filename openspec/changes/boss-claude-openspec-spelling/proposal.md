@@ -29,6 +29,8 @@ runner configured by the operator inherits the same mistake.
   skill name, without modifying the operator-owned `boss.toml`.
 - Update README, `boss/SKILL.md`, `CHANGELOG.md`, tests and the runtime
   manifest for the corrected spellings.
+- Append quota-pause journal entries before exposing `waiting_quota` state in
+  `runtime/bin/boss-run.sh`, keeping state and journal diagnostics consistent.
 
 ## Capabilities
 
@@ -47,7 +49,8 @@ None.
 
 ## Impact
 
-`runtime/bin/boss-lib.sh`, `runtime/bin/boss-doctor.sh`, `tests/run.sh`,
-`README.md`, `boss/SKILL.md`, `CHANGELOG.md` and `runtime/MANIFEST.sha256`.
+`runtime/bin/boss-lib.sh`, `runtime/bin/boss-doctor.sh`,
+`runtime/bin/boss-run.sh`, `tests/run.sh`, `README.md`, `boss/SKILL.md`,
+`CHANGELOG.md` and `runtime/MANIFEST.sha256`.
 Existing project `boss.toml` files are operator-owned and are not rewritten
 automatically; the change documents the required whoop4all-style update.

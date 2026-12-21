@@ -1,0 +1,27 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-claude-openspec-spelling/tasks.md",
+      "line": 43,
+      "title": "Verification block cites the previous commit's test count and log, not this commit's gate run",
+      "description": "tasks.md:41-44 reports `1742 passed, 0 failed` and cites log `/home/ps/.local/state/openspec-boss/logs/boss-claude-openspec-spelling-test-7rwdd2Wk`. That log has mtime 19:19:27 and is the runtime test gate for commit 100b15e; the journal records `100b15e` committed at 19:19:28 after executed 1742. This follow-up commit added 26 new assertions (3 doctor default + 4 engine_command + 8 extra wrong-prompt loop + 6 embedded-body + 3 propose-first + 2 version checks: 1742 + 26 = 1768), and the gate that actually accepted 0859dee ran at 20:55:11 with log `/home/ps/.local/state/openspec-boss/logs/boss-claude-openspec-spelling-test-tbfltasQ`, whose tail is `1768 passed, 0 failed` (journal: `test gate for boss-claude-openspec-spelling: pass (executed 1768)` then committed 0859dee at 20:55:12). Update the Verification section to cite the final commit's count and log (or clearly label the 1742 run as the earlier commit's evidence) so the task 2.4 report matches the committed tree."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-run.sh",
+      "line": 196,
+      "title": "Undocumented quota pause ordering change in boss-run.sh outside the change's proposal, design and tasks",
+      "description": "This commit reorders `quota_journal_pause` before `quota_pause_state` in three quota paths: `quota_preflight_for_runner` (boss-run.sh:196-197), `quota_post_turn_gate` (232-233) and `quota_manual_block` (292-293). The change's proposal, design, goals, tasks and CHANGELOG only describe Claude Code OpenSpec spellings, the plan-prompt gate, doctor and docs; the proposal Impact list (proposal.md:50-51) names `boss-lib.sh` and `boss-doctor.sh` but not `boss-run.sh`, and no task or spec covers quota pause/journal ordering. The reorder appears to be a race fix for the `skip explore quota incomplete` test (journal now exists before the waiting_quota state becomes observable), and is benign in itself, but it is an unannounced runtime behavior change in this change. Either document it in the proposal/Impact/tasks (and changelog if user-visible) or move it to a separate change; add a direct assertion on ordering if kept."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 1876,
+      "title": "Skill-version regression test can pass vacuously if both sed extractions stop matching",
+      "description": "The new check extracts `boss_version` and `skill_version` with sed (tests/run.sh:1876-1877) and then asserts `check_eq ... \"$boss_version\" \"$skill_version\"` plus `check_contains ... \"## $boss_version\" CHANGELOG` (1878-1879). If both sed patterns fail to match (for example a formatting change in either header), both variables become empty, `check_eq \"\" \"\"` passes, and `check_contains \"## \"` matches any changelog heading, so the test passes without checking any version. Assert that `boss_version` is non-empty (or compare against an explicit expected version) and that `skill_version` matches it, so a parser drift fails loudly."
+    }
+  ],
+  "reviewed_sha": "0859dee7abbcc7080e9b41cadc4b8e1246c0ebce"
+}

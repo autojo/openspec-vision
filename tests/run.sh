@@ -1875,6 +1875,8 @@ check_not_contains "docs: README no claude legacy apply" '/opsx:apply' "$(cat "$
 check_contains "docs: CHANGELOG codex parity" "Codex engine spellings" "$(cat "$ROOT/CHANGELOG.md")"
 boss_version="$(sed -n 's/^BOSS_VERSION="\([^"]*\)"$/\1/p' "$ROOT/runtime/bin/boss-lib.sh")"
 skill_version="$(sed -n 's/^  version: "\([^"]*\)"$/\1/p' "$ROOT/boss/SKILL.md" | head -n 1)"
+check_eq "skill: BOSS_VERSION parsed" "true" "$([ -n "$boss_version" ] && echo true || echo false)"
+check_eq "skill: metadata version parsed" "true" "$([ -n "$skill_version" ] && echo true || echo false)"
 check_eq "skill: metadata version matches BOSS_VERSION" "$boss_version" "$skill_version"
 check_contains "skill: metadata version in CHANGELOG" "## $boss_version" "$(cat "$ROOT/CHANGELOG.md")"
 help_text="$(run_boss --help 2>&1)"
@@ -2300,6 +2302,21 @@ check_eq "quota queued: no tab while waiting" "0" "$(grep -c '^tab create ' "$HE
 check_eq "quota queued: no worker while waiting" "0" "$([ -s "$HERDR_AGENT_START_LOG" ] && echo 1 || echo 0)"
 check_contains "quota queued: pause journal" "quota pause waiting_quota (pre_start)" "$(cat "$P_QQ/.boss/journal.md")"
 check_contains "quota queued: pause window detail" "provider=claude window=five_hour used=95% threshold=90%" "$(cat "$P_QQ/.boss/journal.md")"
+: >"$TMP/quota-pause-order.log"
+quota_order="$(QUOTA_ORDER_LOG="$TMP/quota-pause-order.log" bash -c '
+  . "$1/runtime/bin/boss-lib.sh"
+  . "$1/runtime/bin/boss-run.sh"
+  quota_runner_kind() { printf "codex\n"; }
+  quota_evaluate_kinds_json() { printf "%s" "{\"eligibility\":\"blocked\",\"provider\":\"codex\",\"blocking_windows\":[],\"resume_at\":null}"; }
+  quota_record_state() { :; }
+  quota_clear_manual_wait() { :; }
+  quota_journal_warnings() { :; }
+  journal_append() { printf "journal\n" >>"$QUOTA_ORDER_LOG"; }
+  state_update() { printf "state\n" >>"$QUOTA_ORDER_LOG"; }
+  quota_manual_block /p "{\"kind\":\"codex\"}" pre_start change phase
+  cat "$QUOTA_ORDER_LOG"
+' _ "$ROOT")"
+check_eq "quota pause: journal written before waiting state" "$(printf 'journal\nstate')" "$quota_order"
 # Simulate the reset arriving: the stale window's reset time is now past.
 write_claude_quota_file "$QQ_CLAUDE" 10 20 "$((QNOW_Q - 1))" "$((QNOW_Q + 3600))" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 wait_bounded "$qpid" 20; qrc=$?

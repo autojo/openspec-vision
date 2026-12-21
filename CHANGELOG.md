@@ -10,6 +10,8 @@
   when a Claude runner's `apply` template uses a legacy `/opsx:` spelling or
   does not mention `openspec-apply-change`; custom templates are advisory and
   `boss.toml` is never modified.
+- Quota-pause journal entries are written before the `waiting_quota` state
+  becomes observable, keeping state, journal and diagnostics consistent.
 - `BOSS_VERSION` is `2.8.0`.
 
 ## 2.7.0

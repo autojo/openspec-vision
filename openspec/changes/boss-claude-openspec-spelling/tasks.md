@@ -35,13 +35,19 @@
 - [x] 2.4 Run the full suite synchronously through
       `boss run-locked --project /home/ps/work/vision-skill -- bash -lc './tests/run.sh'`
       with the tree frozen and report the executed test count and result
+- [x] 2.5 Append the quota-pause journal entry before exposing `waiting_quota`
+      state in `runtime/bin/boss-run.sh`; assert the ordering directly in
+      `tests/run.sh`
 
 ## Verification
 
 - The worker deferred the direct `boss run-locked` run because the boss runtime
-  owns the acceptance test gate. The runtime gate executed the full suite after
-  the operator raised `tests.timeout_s` to 1800: **1742 passed, 0 failed**
-  (log `/home/ps/.local/state/openspec-boss/logs/boss-claude-openspec-spelling-test-7rwdd2Wk`).
+  owns the acceptance test gate. The runtime gate for commit `0859dee`
+  executed the full suite after the operator raised `tests.timeout_s` to 1800:
+  **1768 passed, 0 failed**
+  (log `/home/ps/.local/state/openspec-boss/logs/boss-claude-openspec-spelling-test-tbfltasQ`).
+  The following review-fix commit adds a direct quota-ordering assertion and
+  version parser guards; the next runtime gate reruns the full suite.
 
 ## Workflow follow-up
 
