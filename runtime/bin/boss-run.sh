@@ -193,8 +193,8 @@ quota_preflight_for_runner() {
   elig="$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')"
   case "$elig" in
     blocked)
-      quota_pause_state "$project" "$eval" "$context" "$change" "$phase" ""
       quota_journal_pause "$project" "$eval" "$context" "$change" "$phase"
+      quota_pause_state "$project" "$eval" "$context" "$change" "$phase" ""
       quota_wait_loop "$project"
       rc=$?
       [ "$rc" -eq 2 ] && return 2
@@ -229,8 +229,8 @@ quota_post_turn_gate() {
   elig="$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')"
   case "$elig" in
     blocked)
-      quota_pause_state "$project" "$eval" "post_turn" "$change" "$phase" ""
       quota_journal_pause "$project" "$eval" "post_turn" "$change" "$phase"
+      quota_pause_state "$project" "$eval" "post_turn" "$change" "$phase" ""
       quota_wait_loop "$project"
       rc=$?
       [ "$rc" -eq 2 ] && return 2
@@ -289,8 +289,8 @@ quota_manual_block() {
   quota_record_state "$project" "$eval"
   elig="$(printf '%s' "$eval" | jq -r '.eligibility // "eligible"')"
   if [ "$elig" = "blocked" ]; then
-    quota_pause_state "$project" "$eval" "$context" "$change" "$phase" "$change"
     quota_journal_pause "$project" "$eval" "$context" "$change" "$phase"
+    quota_pause_state "$project" "$eval" "$context" "$change" "$phase" "$change"
     return 0
   fi
   quota_clear_manual_wait "$project"

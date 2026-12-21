@@ -4,7 +4,7 @@ description: Starts or reconnects to an autonomous OpenSpec queue run for the cu
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.6.0"
+  version: "2.8.0"
 ---
 
 # Boss – autonomous OpenSpec change loop

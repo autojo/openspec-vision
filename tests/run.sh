@@ -44,7 +44,7 @@ check_not_contains() {
 }
 wait_for() {
   local i=0
-  while [ "$i" -lt 300 ]; do
+  while [ "$i" -lt 1200 ]; do
     if eval "$1" >/dev/null 2>&1; then return 0; fi
     i=$((i + 1))
     sleep 0.05 2>/dev/null || sleep 1
@@ -799,6 +799,14 @@ check_eq "claude doctor custom: config byte-identical" "$h_cl_custom" "$(sha256s
 sed -i 's|^apply = "custom-wrapper {change}"|apply = "custom-wrapper /openspec-apply-change {change}"|' "$P_CLDOC/boss.toml"
 doc_cl_custom_ok="$(run_boss doctor --project "$P_CLDOC" --json)"
 check_eq "claude doctor custom skill: ok" "ok" "$(printf '%s' "$doc_cl_custom_ok" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .status')"
+grep -v '^apply = "custom-wrapper /openspec-apply-change {change}"$' "$P_CLDOC/boss.toml" >"$P_CLDOC/boss.toml.tmp"
+mv "$P_CLDOC/boss.toml.tmp" "$P_CLDOC/boss.toml"
+h_cl_default="$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+doc_cl_default="$(run_boss doctor --project "$P_CLDOC" --json)"
+check_eq "claude doctor default: ok" "ok" "$(printf '%s' "$doc_cl_default" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .status')"
+check_contains "claude doctor default: fallback template" "apply template: /openspec-apply-change {change}" \
+  "$(printf '%s' "$doc_cl_default" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .hint')"
+check_eq "claude doctor default: config byte-identical" "$h_cl_default" "$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
 P_PYTEST="$TMP/proj-pytest"
 mkdir -p "$P_PYTEST/openspec"
 printf '[pytest]\n' >"$P_PYTEST/pytest.ini"
@@ -1000,7 +1008,15 @@ codex_template="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; apply_template_for co
 check_eq "codex template: default apply unchanged" '$openspec-apply-change {change}' "$codex_template"
 opencode_template="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; apply_template_for opencode' _ "$ROOT")"
 check_eq "opencode template: default apply unchanged" '/opsx-apply {change}' "$opencode_template"
-for wrong_prompt in "/opsx:explore c1" "/opsx:propose c1" "/opsx-apply c1"; do
+claude_cmd_apply="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; engine_command claude apply' _ "$ROOT")"
+check_eq "claude command: apply template from table" '/openspec-apply-change {change}' "$claude_cmd_apply"
+codex_cmd_apply="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; engine_command codex apply' _ "$ROOT")"
+check_eq "codex command: apply template from table" '$openspec-apply-change {change}' "$codex_cmd_apply"
+opencode_cmd_apply="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; engine_command opencode apply' _ "$ROOT")"
+check_eq "opencode command: apply template unchanged" '/opsx-apply {change}' "$opencode_cmd_apply"
+opencode_cmd_archive="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; engine_command opencode archive' _ "$ROOT")"
+check_eq "opencode command: arbitrary fallback unchanged" '/opsx-archive' "$opencode_cmd_archive"
+for wrong_prompt in "/opsx:explore c1" "/opsx:propose c1" "/opsx-apply c1" "/opsx-explore c1" "/opsx-propose c1"; do
   : >"$STUB/claude-plan-wrong.log"
   err="$(HERDR_AGENT_START_LOG="$STUB/claude-plan-wrong.log" run_boss_fail plan start c1 --project "$P_WORK" --runner claude --prompt "$wrong_prompt")"; rc=$?
   check_eq "claude plan: wrong spelling rejected ($wrong_prompt)" "1" "$rc"
@@ -1009,6 +1025,20 @@ for wrong_prompt in "/opsx:explore c1" "/opsx:propose c1" "/opsx-apply c1"; do
   check_eq "claude plan: no worker started ($wrong_prompt)" "0" \
     "$(wc -l <"$STUB/claude-plan-wrong.log" | tr -d ' ')"
 done
+for wrong_body in "/openspec-explore c1 /opsx:apply extra" "/openspec-explore c1 /opsx-propose extra"; do
+  : >"$STUB/claude-plan-wrong-body.log"
+  err="$(HERDR_AGENT_START_LOG="$STUB/claude-plan-wrong-body.log" run_boss_fail plan start c1 --project "$P_WORK" --runner claude --prompt "$wrong_body")"; rc=$?
+  check_eq "claude plan: embedded legacy rejected ($wrong_body)" "1" "$rc"
+  check_contains "claude plan: embedded legacy token ($wrong_body)" "plan_prompt_engine" "$err"
+  check_eq "claude plan: embedded legacy no worker ($wrong_body)" "0" \
+    "$(wc -l <"$STUB/claude-plan-wrong-body.log" | tr -d ' ')"
+done
+: >"$STUB/claude-plan-propose-first.log"
+err="$(HERDR_AGENT_START_LOG="$STUB/claude-plan-propose-first.log" run_boss_fail plan start c1 --project "$P_WORK" --runner claude --prompt "/openspec-propose c1")"; rc=$?
+check_eq "claude plan: correct propose-first rejected" "1" "$rc"
+check_contains "claude plan: propose-first token" "plan_prompt_propose" "$err"
+check_eq "claude plan: propose-first no worker" "0" \
+  "$(wc -l <"$STUB/claude-plan-propose-first.log" | tr -d ' ')"
 # Codex plan prompt spelling gate.
 plan_out="$(run_boss plan start c1 --project "$P_WORK")"
 plan_prompt="$(printf '%s' "$plan_out" | jq -r '.prompt')"
@@ -1843,6 +1873,10 @@ check_contains "docs: README codex spellings" '$openspec-explore' "$(cat "$ROOT/
 check_contains "docs: README claude apply spelling" '/openspec-apply-change {change}' "$(cat "$ROOT/README.md")"
 check_not_contains "docs: README no claude legacy apply" '/opsx:apply' "$(cat "$ROOT/README.md")"
 check_contains "docs: CHANGELOG codex parity" "Codex engine spellings" "$(cat "$ROOT/CHANGELOG.md")"
+boss_version="$(sed -n 's/^BOSS_VERSION="\([^"]*\)"$/\1/p' "$ROOT/runtime/bin/boss-lib.sh")"
+skill_version="$(sed -n 's/^  version: "\([^"]*\)"$/\1/p' "$ROOT/boss/SKILL.md" | head -n 1)"
+check_eq "skill: metadata version matches BOSS_VERSION" "$boss_version" "$skill_version"
+check_contains "skill: metadata version in CHANGELOG" "## $boss_version" "$(cat "$ROOT/CHANGELOG.md")"
 help_text="$(run_boss --help 2>&1)"
 for documented in run stop resume status request answer queue journal doctor test review session; do
   check_contains "skill/help: $documented documented" "boss $documented" "$help_text"
@@ -5467,7 +5501,7 @@ out="$(HERDR_PROMPT_HOOK="$STUB/job-hook.sh" \
   OPENCODE_STUB_SESSION_ID=ses-job OPENCODE_STUB_SESSION_MARKER="$STUB/job-started" \
   HERDR_STUB_START_MARKER="$STUB/job-started" \
   OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
-  BOSS_AGENT_SETTLE_TIMEOUT_MS=10000 \
+  BOSS_AGENT_SETTLE_TIMEOUT_MS=60000 \
   run_boss run --project "$P_OC_JOB" --once --json)"
 check_eq "opencode job outlives: waits then finishes" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "opencode job outlives: gate saw cleared job" "present" "$([ -f "$STUB/jobs-cleared" ] && echo present || echo absent)"

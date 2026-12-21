@@ -24,8 +24,9 @@ runner configured by the operator inherits the same mistake.
 - Update the plan-prompt spelling gate so Claude prompts reject `/opsx:`
   spellings and accept the installed `/openspec-*` names.
 - Add a read-only `boss doctor` warning when a Claude runner's `apply`
-  template does not invoke `openspec-apply-change` (or a valid custom
-  command), without modifying the operator-owned `boss.toml`.
+  template uses a legacy `/opsx:` spelling or does not mention
+  `openspec-apply-change`; custom templates warn unless they include the
+  skill name, without modifying the operator-owned `boss.toml`.
 - Update README, `boss/SKILL.md`, `CHANGELOG.md`, tests and the runtime
   manifest for the corrected spellings.
 

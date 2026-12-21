@@ -1283,14 +1283,20 @@ engine_command() {
   local kind="${1:-}" name="${2:-}"
   [ -n "$name" ] || die_json "engine_command_missing" "engine_command needs a command name"
   case "$kind" in
-    claude|codex|opencode)
+    claude|codex)
       case "$name" in
-        explore|propose)
+        explore|propose|apply)
           engine_openspec_spelling "$kind" "$name" || {
             die_json "unknown_engine_command" "engine '$kind' has no OpenSpec spelling for '$name'"
           }
           ;;
         *) die_json "unknown_engine_command" "engine '$kind' has no OpenSpec spelling for '$name'" ;;
+      esac
+      ;;
+    opencode)
+      case "$name" in
+        explore|propose|apply) engine_openspec_spelling opencode "$name" ;;
+        *) printf '/opsx-%s\n' "$name" ;;
       esac
       ;;
     *) die_json "unknown_engine" "runner engine '${kind:-none}' has no OpenSpec command spelling; use opencode, claude or codex" ;;

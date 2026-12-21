@@ -32,9 +32,16 @@
       `runtime/MANIFEST.sha256`; verify manifest, `bash -n`,
       `shellcheck -S warning`, `git diff --check` and
       `openspec validate --all --strict`
-- [ ] 2.4 Run the full suite synchronously through
+- [x] 2.4 Run the full suite synchronously through
       `boss run-locked --project /home/ps/work/vision-skill -- bash -lc './tests/run.sh'`
       with the tree frozen and report the executed test count and result
+
+## Verification
+
+- The worker deferred the direct `boss run-locked` run because the boss runtime
+  owns the acceptance test gate. The runtime gate executed the full suite after
+  the operator raised `tests.timeout_s` to 1800: **1742 passed, 0 failed**
+  (log `/home/ps/.local/state/openspec-boss/logs/boss-claude-openspec-spelling-test-7rwdd2Wk`).
 
 ## Workflow follow-up
 
