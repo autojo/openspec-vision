@@ -207,7 +207,21 @@ case "${1:-} ${2:-}" in
       prev="$a"
     done
     [ -n "$cwd" ] && printf '%s\n' "$cwd" >"$cwd_file"
+    [ "$label" != "Boss queue" ] || touch "$round_dir/queue-tab"
     printf '{"result":{"root_pane":{"pane_id":"pane-%s","tab_id":"tab-%s","workspace_id":"ws-1"},"tab":{"tab_id":"tab-%s","workspace_id":"ws-1"}}}\n' "$label" "$label" "$label"
+    ;;
+  "tab get")
+    if [ "${3:-}" = "tab-Boss queue" ] && [ ! -f "$round_dir/queue-tab" ]; then
+      exit 1
+    fi
+    printf '{"result":{"tab":{"tab_id":"tab-1","workspace_id":"ws-1"}}}\n'
+    ;;
+  "pane run")
+    if [ "${HERDR_STUB_PANE_RUN_FAIL:-0}" = "1" ]; then
+      printf '{"error":{"code":"pane_unavailable","message":"stub cannot run a status pane"}}\n'
+      exit 1
+    fi
+    exit 0
     ;;
   "agent start")
     if [ -n "${HERDR_AGENT_START_LOG:-}" ]; then
@@ -232,14 +246,11 @@ case "${1:-} ${2:-}" in
     fi
     printf '{"result":{}}\n'
     ;;
-  "agent send-keys"|"pane run")
+  "agent send-keys")
     printf '{"result":{}}\n'
     ;;
   "agent get")
     printf '{"result":{"agent":{"pane_id":"pane-1","agent_status":"idle","agent_session":{"value":"%s"}}}}\n' "${HERDR_STUB_SESSION_ID:-ses-stub}"
-    ;;
-  "tab get")
-    printf '{"result":{"tab":{"tab_id":"tab-1","workspace_id":"ws-1"}}}\n'
     ;;
   "tab close")
     printf '{"result":{}}\n'
@@ -392,8 +403,46 @@ case "${1:-}" in
     ;;
   api)
     if [ "${2:-}" = "get" ]; then
+      api_path="${3:-}"
+      case "$api_path" in
+        /api/session/active)
+          if [ -n "${OPENCODE_STUB_ACTIVE_JSON:-}" ]; then
+            printf '%s\n' "$OPENCODE_STUB_ACTIVE_JSON"
+          elif [ -n "${OPENCODE_STUB_ACTIVE_FILE:-}" ] && [ -f "$OPENCODE_STUB_ACTIVE_FILE" ]; then
+            cat "$OPENCODE_STUB_ACTIVE_FILE"
+          else
+            printf '{"data":{}}\n'
+          fi
+          exit 0
+          ;;
+        /api/experimental/job*)
+          if [ -n "${OPENCODE_STUB_JOBS_JSON:-}" ]; then
+            printf '%s\n' "$OPENCODE_STUB_JOBS_JSON"
+          elif [ -n "${OPENCODE_STUB_JOBS_FILE:-}" ] && [ -f "$OPENCODE_STUB_JOBS_FILE" ]; then
+            cat "$OPENCODE_STUB_JOBS_FILE"
+          else
+            printf '{"data":[]}\n'
+          fi
+          exit 0
+          ;;
+        */message)
+          if [ -n "${OPENCODE_STUB_MESSAGES_JSON:-}" ]; then
+            printf '%s\n' "$OPENCODE_STUB_MESSAGES_JSON"
+            exit 0
+          fi
+          if [ -n "${OPENCODE_STUB_MESSAGES_FILE:-}" ] && [ -f "$OPENCODE_STUB_MESSAGES_FILE" ]; then
+            cat "$OPENCODE_STUB_MESSAGES_FILE"
+            exit 0
+          fi
+          if [ "${OPENCODE_STUB_API_SCRIPT_PATHS:-0}" != "1" ]; then
+            now_ms="$(date +%s%3N)"
+            printf '[{"id":"msg-u","type":"user","time":{"created":%s},"text":"stub prompt"},{"id":"msg-i","type":"idle","time":{"created":%s},"outcome":"succeeded"}]\n' "$((now_ms - 5))" "$now_ms"
+            exit 0
+          fi
+          ;;
+      esac
       if [ -n "${OPENCODE_STUB_API_SCRIPT:-}" ] && [ -x "$OPENCODE_STUB_API_SCRIPT" ]; then
-        exec "$OPENCODE_STUB_API_SCRIPT" "${3:-}"
+        exec "$OPENCODE_STUB_API_SCRIPT" "$api_path"
       fi
       if [ -n "${OPENCODE_STUB_API_FILE:-}" ] && [ -f "$OPENCODE_STUB_API_FILE" ]; then
         cat "$OPENCODE_STUB_API_FILE"
@@ -1860,6 +1909,17 @@ check_eq "quota adapter: codex week window" "10080" "$(printf '%s' "$out" | jq -
 check_eq "quota adapter: codex remaining" "59" "$(printf '%s' "$out" | jq -r '.windows.five_hour.remaining_percent')"
 check_contains "quota adapter: codex source" "rollout-a.jsonl" "$(printf '%s' "$out" | jq -r '.source')"
 check_eq "quota adapter: codex observed" "$QOBS" "$(printf '%s' "$out" | jq -r '.observed_at')"
+# A newer-mtime session whose last rate_limits record is older must not hide
+# a newer snapshot from another session (early quota-resume regression).
+QMT="$QSTUB/adapters-mtime"
+write_codex_quota_file "$QMT/newer-file/2026/12/20/rollout-a.jsonl" 85 44 "$((QNOW + 5000))" "$((QNOW + 7200))" "2026-12-20T14:22:16Z"
+write_codex_quota_file "$QMT/older-file/2026/12/20/rollout-b.jsonl" 98 46 "$((QNOW + 5000))" "$((QNOW + 7200))" "2026-12-20T15:29:04Z"
+touch -d '2026-12-20 18:33:33' "$QMT/newer-file/2026/12/20/rollout-a.jsonl"
+touch -d '2026-12-20 16:29:04' "$QMT/older-file/2026/12/20/rollout-b.jsonl"
+out="$(quota_py "$QMT" "$QSTUB/no-claude" evaluate --kind codex --now "$QNOW" --config-json "$QCFG")"
+check_eq "quota adapter: newest record wins over mtime" "blocked" "$(printf '%s' "$out" | jq -r '.eligibility')"
+check_eq "quota adapter: newest record used percent" "98" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
+check_contains "quota adapter: newest record source" "rollout-b.jsonl" "$(printf '%s' "$out" | jq -r '.source')"
 out="$(quota_py "$QAD/codex" "$QAD_CLAUDE" evaluate --kind claude --now "$QNOW" --config-json "$QCFG")"
 check_eq "quota adapter: claude eligible" "eligible" "$(printf '%s' "$out" | jq -r '.eligibility')"
 check_eq "quota adapter: claude five hour used" "45" "$(printf '%s' "$out" | jq -r '.windows.five_hour.used_percent')"
@@ -2772,6 +2832,63 @@ check_eq "quota post-turn review: review ran" "1" "$(grep -c '^review$' "$HERDR_
 check_eq "quota post-turn review: not archived" "0" "$(ls -d "$P_POR"/openspec/changes/archive/*-q-post-review 2>/dev/null | wc -l | tr -d ' ')"
 quota_kill_bg "$porpid"
 
+# Verified settled reviews survive the quota gate and are tied to the commit
+# and configured reviewer. The findings case also restarts the loop mid-wait.
+for checkpoint_case in clean findings stale-commit stale-runner; do
+  new_stub_state "review-checkpoint-$checkpoint_case"
+  P_CHECKPOINT="$TMP/proj-review-checkpoint-$checkpoint_case"
+  make_project "$P_CHECKPOINT" $'[quota]\npoll_s = 1' $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "claude"\nboss = "opencode"'
+  sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_CHECKPOINT/boss.toml"
+  seed_change "$P_CHECKPOINT" checkpoint
+  git -C "$P_CHECKPOINT" add openspec
+  git -C "$P_CHECKPOINT" commit -qm "seed checkpoint"
+  seed_quota_active_state "$P_CHECKPOINT" checkpoint review
+  checkpoint_sha="$(git -C "$P_CHECKPOINT" rev-parse HEAD)"
+  mkdir -p "$STUB/projects"
+  printf '{"type":"assistant","message":{"model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":2}}}\n' >"$STUB/projects/ses-stub.jsonl"
+  checkpoint_quota="$STUB/quota.json"
+  checkpoint_now="$(date +%s)"
+  write_claude_quota_file "$checkpoint_quota" 10 10 "$((checkpoint_now + 3600))" "$((checkpoint_now + 7200))"
+  quota_hook_export "Independently review" "$checkpoint_quota" "$STUB/quota-blocked"
+  checkpoint_findings=0
+  [ "$checkpoint_case" != "findings" ] || checkpoint_findings=1
+  BOSS_CLAUDE_PROJECTS_DIR="$STUB/projects" HERDR_REVIEW_FINDINGS="$checkpoint_findings" \
+    quota_boss_bg "$STUB/no-codex" "$checkpoint_quota" "" run --project "$P_CHECKPOINT" --once --json >"$STUB/first" 2>"$STUB/first.err" &
+  checkpoint_pid=$!
+  quota_hook_unset
+  wait_for_bg "review checkpoint $checkpoint_case: quota wait reached" '[ "$(jq -r .status "$P_CHECKPOINT/.boss/state.json")" = waiting_quota ]' "$checkpoint_pid"
+  check_eq "review checkpoint $checkpoint_case: saved before waiting" "pending" "$(jq -r .review_checkpoint.state "$P_CHECKPOINT/.boss/state.json")"
+  if [ "$checkpoint_case" != "clean" ]; then
+    run_boss stop --project "$P_CHECKPOINT" >/dev/null
+    wait_bounded "$checkpoint_pid" 10
+    case "$checkpoint_case" in
+      stale-commit) git -C "$P_CHECKPOINT" commit --allow-empty -qm "replace reviewed commit" ;;
+      stale-runner) sed -i 's|"bypassPermissions"\]|"bypassPermissions", "--fresh-review-fixture"\]|' "$P_CHECKPOINT/boss.toml" ;;
+    esac
+  fi
+  write_claude_quota_file "$checkpoint_quota" 10 10 "$((checkpoint_now - 1))" "$((checkpoint_now + 7200))"
+  if [ "$checkpoint_case" = "clean" ]; then
+    wait_bounded "$checkpoint_pid" 15
+    checkpoint_out="$(cat "$STUB/first")"
+  else
+    checkpoint_out="$(BOSS_CLAUDE_PROJECTS_DIR="$STUB/projects" BOSS_CLAUDE_RATE_LIMITS_FILE="$checkpoint_quota" \
+      HERDR_REVIEW_FINDINGS="$checkpoint_findings" run_boss run --project "$P_CHECKPOINT" --once --json)"
+  fi
+  check_eq "review checkpoint $checkpoint_case: change archived" "checkpoint" "$(jq -r '.archived[0].change' <<<"$checkpoint_out")"
+  check_eq "review checkpoint $checkpoint_case: consumed state cleared" "null" "$(jq -r .review_checkpoint "$P_CHECKPOINT/.boss/state.json")"
+  case "$checkpoint_case" in
+    clean|findings)
+      check_eq "review checkpoint $checkpoint_case: accepted commit prompted once" "1" "$(grep -c "at $checkpoint_sha started" "$P_CHECKPOINT/.boss/journal.md" || true)"
+      check_eq "review checkpoint $checkpoint_case: saved evidence consumed once" "1" "$(grep -c 'using the saved verified review' "$P_CHECKPOINT/.boss/journal.md" || true)"
+      ;;
+    stale-*)
+      check_eq "review checkpoint $checkpoint_case: fresh review done" "2" "$(grep -c '^review$' "$HERDR_STUB_LOG" || true)"
+      check_eq "review checkpoint $checkpoint_case: stale review not consumed" "0" "$(grep -c 'using the saved verified review' "$P_CHECKPOINT/.boss/journal.md" || true)"
+      ;;
+  esac
+  check_eq "review checkpoint $checkpoint_case: expected fix prompt count" "$checkpoint_findings" "$(grep -c '^review-fix$' "$HERDR_STUB_LOG" || true)"
+done
+
 # Mismatch + quota exhaustion after the test-fix worker: the mismatch must be
 # enforced after the wait resumes instead of running tests or committing.
 new_stub_state quota-fix-test-mismatch
@@ -2872,7 +2989,7 @@ check_eq "quota manual preserve: no state file invented" "absent" "$([ -e "$P_QN
 # 16. Version, manifest, generated wrappers and installer in a temporary HOME.
 new_stub_state install
 version_out="$(run_boss --version)"
-check_contains "version: names 2.5.0" "2.5.0" "$version_out"
+check_contains "version: names 2.7.0" "2.7.0" "$version_out"
 manifest_out="$("$ROOT/scripts/runtime-manifest.sh" --verify 2>&1)"; rc=$?
 check_eq "manifest: verify passes" "0" "$rc"
 check_contains "manifest: verify output" "runtime matches the manifest" "$manifest_out"
@@ -2888,12 +3005,13 @@ inst_out="$(env PATH="$BIN:$PATH" HOME="$IHOME" "$REAL_SHELL" "$ROOT/install.sh"
 check_eq "installer: succeeds" "0" "$rc"
 check_contains "installer: installed boss skill" "installed $IHOME/.config/opencode/skills/boss" "$inst_out"
 check_eq "installer: boss skill installed" "present" "$([ -f "$IHOME/.config/opencode/skills/boss/SKILL.md" ] && echo present || echo absent)"
+check_eq "installer: Codex boss skill installed" "present" "$([ -f "$IHOME/.agents/skills/boss/SKILL.md" ] && echo present || echo absent)"
 check_eq "installer: no vision skill" "absent" "$([ -e "$IHOME/.config/opencode/skills/vision" ] && echo present || echo absent)"
 check_eq "installer: runtime installed" "present" "$([ -x "$IHOME/.local/bin/boss" ] && echo present || echo absent)"
 check_eq "installer: no global config created" "absent" "$([ -e "$IHOME/.config/openspec-boss/boss.toml" ] && echo present || echo absent)"
 check_eq "installer: no retired ACP binary" "absent" "$([ -e "$IHOME/.local/bin/boss-acp" ] && echo present || echo absent)"
 installed_version="$(env HOME="$IHOME" "$IHOME/.local/bin/boss" --version 2>&1)"
-check_contains "installer: installed version" "2.5.0" "$installed_version"
+check_contains "installer: installed version" "2.7.0" "$installed_version"
 check_eq "installer: request runtime installed" "present" "$([ -f "$IHOME/.local/bin/boss-request.sh" ] && echo present || echo absent)"
 uninst_out="$(env PATH="$BIN:$PATH" HOME="$IHOME" "$REAL_SHELL" "$ROOT/install.sh" --uninstall 2>&1)"; rc=$?
 check_eq "installer: uninstall succeeds" "0" "$rc"
@@ -2902,15 +3020,22 @@ check_eq "installer: skill removed" "absent" "$([ -e "$IHOME/.config/opencode/sk
 check_eq "installer: runtime removed" "absent" "$([ -e "$IHOME/.local/bin/boss" ] && echo present || echo absent)"
 
 # 17. Prompt delivery failure keeps worker-turn ownership consistent and
-# apply/fix prompts route tests through the shared suite lock.
+# apply/fix prompts leave the acceptance suite to the runtime.
 new_stub_state prompt-cleanup
 locked_apply="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; compose_apply_prompt "/p" "c" "{\"kind\":\"opencode\",\"apply\":\"/opsx-apply {change}\"}" "branch" "TMPDIR=/x npm test"' _ "$ROOT")"
-check_contains "prompt lock: apply uses run-locked" "boss run-locked --project '/p' -- bash -lc 'TMPDIR=/x npm test'" "$locked_apply"
-check_contains "prompt lock: apply waits for tests" "never in the background" "$locked_apply"
+check_contains "prompt suite: apply runtime owns acceptance" "boss runtime owns the acceptance test gate" "$locked_apply"
+check_contains "prompt suite: apply allows focused diagnostics" "focused diagnostics" "$locked_apply"
+check_not_contains "prompt suite: apply omits full suite command" "TMPDIR=/x npm test" "$locked_apply"
+check_not_contains "prompt suite: apply omits run-locked" "boss run-locked" "$locked_apply"
 locked_fix="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; compose_test_fix_prompt "/p" "c" "fail" "2" "tail" "npm test"' _ "$ROOT")"
-check_contains "prompt lock: test fix uses run-locked" "boss run-locked --project '/p' -- bash -lc 'npm test'" "$locked_fix"
+check_contains "prompt suite: test fix runtime owns acceptance" "boss runtime owns the acceptance test gate" "$locked_fix"
+check_contains "prompt suite: test fix allows focused diagnostics" "focused diagnostics" "$locked_fix"
+check_not_contains "prompt suite: test fix omits run-locked" "boss run-locked" "$locked_fix"
+check_not_contains "prompt suite: test fix omits configured suite" "Configured test command" "$locked_fix"
 locked_review="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; compose_review_fix_prompt "/p" "c" "finding" "npm test"' _ "$ROOT")"
-check_contains "prompt lock: review fix uses run-locked" "boss run-locked --project '/p' -- bash -lc 'npm test'" "$locked_review"
+check_contains "prompt suite: review fix runtime owns acceptance" "boss runtime owns the acceptance test gate" "$locked_review"
+check_contains "prompt suite: review fix allows focused diagnostics" "focused diagnostics" "$locked_review"
+check_not_contains "prompt suite: review fix omits run-locked" "boss run-locked" "$locked_review"
 P_PCF="$TMP/proj-prompt-cleanup"
 make_project "$P_PCF" "" $'[roles]\napply = "opencode"\nboss = "opencode"'
 sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_PCF/boss.toml"
@@ -3133,7 +3258,8 @@ out="$(BOSS_OPENCODE_SESSION_WAIT_MS=200 \
   OPENCODE_STUB_API_SCRIPT="$STUB/oc-api-block.sh" OPENCODE_STUB_API_COUNT="$STUB/blocks-api.count" \
   run_boss run --project "$P_OC_BLOCKS" --once --json)"
 check_eq "opencode settle: busy turn delays test gate" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
-check_eq "opencode settle: busy turn polled to idle" "3" "$(cat "$STUB/blocks-api.count" 2>/dev/null || printf 0)"
+blocks_count="$(cat "$STUB/blocks-api.count" 2>/dev/null || printf 0)"
+check_eq "opencode settle: busy turn polled to idle" "true" "$([ "${blocks_count:-0}" -ge 3 ] && echo true || echo false)"
 check_eq "opencode settle: gate saw settled marker" "present" "$([ -f "$STUB/settled-marker" ] && echo present || echo absent)"
 
 # 20. OpenCode prompt delivery grace: delivery tag, advancing session, lost prompt.
@@ -3229,6 +3355,10 @@ chmod +x "$STUB/late-hook.sh"
 cat >"$STUB/oc-api-late.sh" <<EOF
 #!/usr/bin/env bash
 now="\$(date +%s%3N)"
+if ! grep -q "OpenSpec apply workflow" "$STUB/late-prompt" 2>/dev/null; then
+  printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "\$OPENCODE_STUB_SESSION_ID" "\$now" "\$now"
+  exit 0
+fi
 if [ -f "\$OPENCODE_STUB_LATE_FILE" ]; then
   : >"$STUB/late-settled"
   printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "\$OPENCODE_STUB_SESSION_ID" "\$now" "\$now"
@@ -3239,6 +3369,7 @@ EOF
 chmod +x "$STUB/oc-api-late.sh"
 env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
   BOSS_OPENCODE_SESSION_WAIT_MS=200 HERDR_PROMPT_HOOK="$STUB/late-hook.sh" \
+  HERDR_STUB_LAST_PROMPT_FILE="$STUB/late-prompt" \
   HERDR_STUB_START_MARKER="$STUB/late-edit-started" \
   OPENCODE_STUB_SESSION_ID=ses-late-edit OPENCODE_STUB_SESSION_MARKER="$STUB/late-edit-started" \
   OPENCODE_STUB_API_SCRIPT="$STUB/oc-api-late.sh" OPENCODE_STUB_LATE_FILE="$P_LATE_EDIT/late.txt" \
@@ -3530,13 +3661,18 @@ P_OR_WT="$TMP/proj-or-settle-timeout"
 make_project "$P_OR_WT" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nboss = "opencode"'
 sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_OR_WT/boss.toml"
 printf -- '- [ ] or-wt — pending\n' >"$P_OR_WT/openspec/queue.md"
-cat >"$STUB/or-busy-api.sh" <<'EOF'
+cat >"$STUB/or-busy-api.sh" <<EOF
 #!/usr/bin/env bash
-now="$(date +%s%3N)"
-printf '{"data":{"id":"%s","time":{"busy":%s,"idle":0}}}\n' "$OPENCODE_STUB_SESSION_ID" "$now"
+now="\$(date +%s%3N)"
+if [ ! -f "$STUB/or-busy-prompt" ]; then
+  printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "\$OPENCODE_STUB_SESSION_ID" "\$now" "\$now"
+  exit 0
+fi
+printf '{"data":{"id":"%s","time":{"busy":%s,"idle":0}}}\n' "\$OPENCODE_STUB_SESSION_ID" "\$now"
 EOF
 chmod +x "$STUB/or-busy-api.sh"
 out="$(BOSS_OPENCODE_SESSION_WAIT_MS=200 BOSS_AGENT_SETTLE_TIMEOUT_MS=100 \
+  HERDR_STUB_LAST_PROMPT_FILE="$STUB/or-busy-prompt" \
   HERDR_STUB_START_MARKER="$STUB/or-busy-started" \
   OPENCODE_STUB_SESSION_ID=ses-or-busy OPENCODE_STUB_SESSION_MARKER="$STUB/or-busy-started" \
   OPENCODE_STUB_API_SCRIPT="$STUB/or-busy-api.sh" \
@@ -4407,7 +4543,7 @@ env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TM
   bash "$ROOT/runtime/bin/boss" supervise --project "$P_SUP" >"$STUB/sup2.out" 2>"$STUB/sup2.err" &
 sup_pid2=$!
 wait_for_bg "supervisor: stale recovery starts" '[ -f "$P_SUP/.boss/supervisor.json" ] && [ "$(jq -r ".pid // 0" "$P_SUP/.boss/supervisor.json")" = "'"$sup_pid2"'" ] && [ "$(jq -r ".status // empty" "$P_SUP/.boss/supervisor.json")" = "idle" ]' "$sup_pid2"
-check_eq "supervisor stale recovery: stop marker cleared" "absent" "$([ -f "$P_SUP/.boss/supervisor.stop" ] && echo present || echo absent)"
+check_eq "supervisor stale recovery: old stop token ignored" "$(cat "$P_SUP/.boss/supervisor.stop")" "$(jq -r '.stop_baseline' "$P_SUP/.boss/supervisor.json")"
 run_boss stop --project "$P_SUP" --json >/dev/null
 wait_bounded "$sup_pid2" 10 >/dev/null || true
 
@@ -4447,16 +4583,21 @@ make_project "$P_SUP_SC"
 sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_SUP_SC/boss.toml"
 printf -- '- [ ] sup-sc — pending\n' >"$P_SUP_SC/openspec/queue.md"
 env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
-  BOSS_SUPERVISOR_POLL_MS=50 HERDR_APPLY_SLEEP_S=1 \
+  BOSS_SUPERVISOR_POLL_MS=50 HERDR_APPLY_SLEEP_S=2 \
   bash "$ROOT/runtime/bin/boss" supervise --project "$P_SUP_SC" >"$STUB/sc.out" 2>"$STUB/sc.err" &
 sc_pid=$!
-wait_for_bg "supervisor stop-child: child running" '[ -f "$P_SUP_SC/.boss/supervisor.json" ] && [ "$(jq -r ".child_pid // empty" "$P_SUP_SC/.boss/supervisor.json")" != "" ] && [ -f "$P_SUP_SC/.boss/state.json" ] && [ "$(jq -r ".active_change // empty" "$P_SUP_SC/.boss/state.json")" = "sup-sc" ]' "$sc_pid"
-run_boss stop --project "$P_SUP_SC" --json >/dev/null
+wait_for_bg "supervisor stop-child: apply phase reached" '[ -f "$P_SUP_SC/.boss/state.json" ] && [ "$(jq -r ".phase // empty" "$P_SUP_SC/.boss/state.json")" = "apply" ]' "$sc_pid"
+kill -TERM "$sc_pid"
+wait_for_bg "supervisor stop-child: stop through signal" '[ -f "$P_SUP_SC/.boss/supervisor.stop" ]' "$sc_pid"
+check_eq "supervisor stop-child: status while waiting" "stopping" "$(run_boss status --project "$P_SUP_SC" --json | jq -r '.supervisor.status')"
+check_eq "supervisor stop-child: run lock still held" "true" "$(run_boss status --project "$P_SUP_SC" --json | jq -r '.lock.held')"
 wait_bounded "$sc_pid" 15; sc_rc=$?
 check_eq "supervisor stop-child: exits zero" "0" "$sc_rc"
 check_eq "supervisor stop-child: supervisor stopped" "stopped" "$(jq -r '.status' "$P_SUP_SC/.boss/supervisor.json")"
 check_eq "supervisor stop-child: no archive" "0" "$(git -C "$P_SUP_SC" log --oneline --grep='archive sup-sc' | wc -l | tr -d ' ')"
 check_eq "supervisor stop-child: paused" "true" "$(jq -r '.paused' "$P_SUP_SC/.boss/state.json")"
+check_eq "supervisor stop-child: one child only" "1" "$(grep -c 'child mode=' "$P_SUP_SC/.boss/supervisor.log" || true)"
+check_eq "supervisor stop-child: branch remains inspectable" "boss/sup-sc" "$(git -C "$P_SUP_SC" branch --show-current)"
 
 # 32. Supervisor waits without auto-answer, then auto-resumes after boss answer;
 # operator inspect exits cleanly.
@@ -4549,20 +4690,390 @@ make_project "$P_SUP_LOCK"
 sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_SUP_LOCK/boss.toml"
 printf -- '- [ ] sup-lock — pending\n' >"$P_SUP_LOCK/openspec/queue.md"
 mkdir -p "$P_SUP_LOCK/.boss"
-flock -x "$P_SUP_LOCK/.boss/run.lock" sleep 1 &
+(
+  flock -x 8
+  printf '%s\n' "$BASHPID" >"$P_SUP_LOCK/.boss/run.lock"
+  touch "$STUB/lock-ready"
+  wait_for '[ -f "$STUB/lock-release" ]'
+) 8<>"$P_SUP_LOCK/.boss/run.lock" &
 lock_pid=$!
-sleep 0.1
+wait_for_bg "supervisor run-locked: holder ready" '[ -f "$STUB/lock-ready" ]' "$lock_pid"
 env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TMP/boss.log" HERDR_ENV=1 \
   BOSS_SUPERVISOR_POLL_MS=50 BOSS_SUPERVISOR_RETRY_BASE_MS=10 BOSS_SUPERVISOR_MAX_RETRIES=2 \
   bash "$ROOT/runtime/bin/boss" supervise --project "$P_SUP_LOCK" >"$STUB/lock.out" 2>"$STUB/lock.err" &
 lock_sup_pid=$!
 wait_for_bg "supervisor run-locked: waits without retry cap" '[ -f "$P_SUP_LOCK/.boss/supervisor.json" ] && [ "$(jq -r ".last_error // empty" "$P_SUP_LOCK/.boss/supervisor.json")" = "run_locked" ] && [ "$(jq -r ".retry_attempt // 0" "$P_SUP_LOCK/.boss/supervisor.json")" = "0" ]' "$lock_sup_pid"
+sleep 0.3
+check_eq "supervisor run-locked: holder shown" "$lock_pid" "$(jq -r '.lock_owner_pid' "$P_SUP_LOCK/.boss/supervisor.json")"
+check_eq "supervisor run-locked: JSON holder shown" "$lock_pid" "$(run_boss status --project "$P_SUP_LOCK" --json | jq -r '.lock.owner_pid')"
+check_contains "supervisor run-locked: text holder shown" "owner_pid=$lock_pid" "$(run_boss status --project "$P_SUP_LOCK")"
+check_eq "supervisor run-locked: no child starts while held" "0" "$(grep -c 'child mode=' "$P_SUP_LOCK/.boss/supervisor.log" || true)"
+check_eq "supervisor run-locked: no active child while held" "null" "$(jq -r '.child_pid' "$P_SUP_LOCK/.boss/supervisor.json")"
+touch "$STUB/lock-release"
 wait "$lock_pid" 2>/dev/null || true
-wait_for_bg "supervisor run-locked: advances after lock release" 'ls -d "$P_SUP_LOCK"/openspec/changes/archive/*-sup-lock >/dev/null 2>&1' "$lock_sup_pid"
+wait_for_bg "supervisor run-locked: advances after lock release" 'ls -d "$P_SUP_LOCK"/openspec/changes/archive/*-sup-lock >/dev/null 2>&1 && grep -q "outcome=no_next_change" "$P_SUP_LOCK/.boss/supervisor.log"' "$lock_sup_pid"
+check_eq "supervisor run-locked: one child completed" "1" "$(grep -c 'child mode=' "$P_SUP_LOCK/.boss/supervisor.log" || true)"
 check_eq "supervisor run-locked: retry cap untouched" "0" "$(jq -r '.retry_attempt' "$P_SUP_LOCK/.boss/supervisor.json")"
 check_eq "supervisor run-locked: one wait journal line" "1" "$(grep -c 'waiting for the project run lock (run_locked)' "$P_SUP_LOCK/.boss/journal.md" || true)"
 run_boss stop --project "$P_SUP_LOCK" --json >/dev/null
 wait_bounded "$lock_sup_pid" 10 >/dev/null || true
+
+# A live suite owns both locks through its process group's shutdown.
+new_stub_state supervisor-live-suite
+P_LIVE="$TMP/proj-live-suite"
+make_project "$P_LIVE"
+seed_change "$P_LIVE" live-suite
+git -C "$P_LIVE" add openspec/changes/live-suite
+git -C "$P_LIVE" commit -qm "seed live suite"
+seed_quota_active_state "$P_LIVE" live-suite test
+cat >"$STUB/long-suite" <<'EOF'
+#!/usr/bin/env bash
+trap '' TERM
+sleep 30 &
+printf '%s\n' "$!" >"$PWD/.boss/test-descendant"
+wait
+EOF
+chmod +x "$STUB/long-suite"
+sed -i "s|^command = .*|command = \"$STUB/long-suite\"|; s|^timeout_s = .*|timeout_s = 30|" "$P_LIVE/boss.toml"
+env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" HERDR_ENV=1 \
+  BOSS_SUPERVISOR_POLL_MS=50 bash "$ROOT/runtime/bin/boss" supervise --project "$P_LIVE" >"$STUB/out" 2>"$STUB/err" &
+live_pid=$!
+wait_for_bg "live suite: descendant started" '[ -s "$P_LIVE/.boss/test-descendant" ]' "$live_pid"
+live_descendant="$(cat "$P_LIVE/.boss/test-descendant")"
+kill -TERM "$live_pid"
+wait_for_bg "live suite: still stopping" '[ -f "$P_LIVE/.boss/supervisor.stop" ] && [ "$(jq -r .status "$P_LIVE/.boss/test-operation.json")" = stopping ]' "$live_pid"
+check_eq "live suite: CLI reports stopping" "stopping" "$(run_boss stop --project "$P_LIVE" --json | jq -r .status)"
+check_contains "live suite: text reports stopping" "status: stopping" "$(run_boss status --project "$P_LIVE")"
+check_contains "live suite: overlapping start refused" "run_locked" "$(run_boss_fail run --project "$P_LIVE" --once)"
+wait_bounded "$live_pid" 15; live_rc=$?
+check_eq "live suite: supervisor clean stop" "0" "$live_rc"
+check_eq "live suite: cancelled operation" "interrupted" "$(jq -r .status "$P_LIVE/.boss/test-operation.json")"
+check_eq "live suite: descendant cannot execute" "0" "$(ps -o stat= -p "$live_descendant" | awk 'NF && $1 !~ /^Z/ { n++ } END {print n+0}')"
+check_eq "live suite: no previous interrupted pass" "null" "$(jq -r .last_test "$P_LIVE/.boss/state.json")"
+check_eq "live suite: locks released" "true" "$(if flock -n "$P_LIVE/.boss/run.lock" -c : && flock -n "$STATE/locks/suite.lock" -c :; then echo true; fi)"
+# Simulate stale recorded activity after the process group has exited.
+jq '.status = "running"' "$P_LIVE/.boss/test-operation.json" >"$STUB/stale.json"
+mv "$STUB/stale.json" "$P_LIVE/.boss/test-operation.json"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_LIVE/boss.toml"
+out="$(run_boss run --project "$P_LIVE" --once --json)"
+check_eq "live suite: restart runs a fresh gate" "pass" "$(jq -r '.last_result.status // "" | if . == "archived" then "pass" else . end' <<<"$out")"
+check_eq "live suite: restart archives change" "live-suite" "$(jq -r '.archived[0].change' <<<"$out")"
+
+# Stop while a separate project's suite has ownership.
+new_stub_state supervisor-foreign-suite-lock
+P_FOREIGN="$TMP/proj-foreign-suite-wait"
+make_project "$P_FOREIGN"
+seed_quota_active_state "$P_FOREIGN" foreign-suite test
+mkdir -p "$STATE/locks"
+(
+  flock -x 9
+  printf '{"project":"other-project","pid":%s}\n' "$BASHPID" >"$STATE/locks/suite.lock"
+  touch "$STUB/foreign-ready"
+  wait_for '[ -f "$STUB/foreign-release" ]'
+) 9<>"$STATE/locks/suite.lock" &
+foreign_pid=$!
+wait_for_bg "foreign suite: holder ready" '[ -f "$STUB/foreign-ready" ]' "$foreign_pid"
+run_boss_bg supervise --project "$P_FOREIGN" >"$STUB/out" 2>"$STUB/err" &
+foreign_sup=$!
+wait_for_bg "foreign suite: acceptance waits" '[ -f "$P_FOREIGN/.boss/test-operation.json" ] && [ "$(jq -r .status "$P_FOREIGN/.boss/test-operation.json")" = waiting_suite_lock ]' "$foreign_sup"
+check_eq "foreign suite: start time absent while waiting" "null" "$(jq -r .started_at "$P_FOREIGN/.boss/test-operation.json")"
+check_eq "foreign suite: live holder shown" "other-project" "$(run_boss status --project "$P_FOREIGN" --json | jq -r '.current_test.holder.project')"
+check_contains "foreign suite: text describes the wait" "test: waiting for suite lock" "$(run_boss status --project "$P_FOREIGN")"
+run_boss stop --project "$P_FOREIGN" --json >/dev/null
+wait_bounded "$foreign_sup" 5; foreign_rc=$?
+check_eq "foreign suite: supervisor exits before holder releases" "0" "$foreign_rc"
+check_eq "foreign suite: only wait cancelled" "interrupted" "$(jq -r .status "$P_FOREIGN/.boss/test-operation.json")"
+check_eq "foreign suite: unrelated lock still held" "true" "$(if ! flock -n "$STATE/locks/suite.lock" -c :; then echo true; fi)"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|; s|^timeout_s = .*|timeout_s = 1|' "$P_FOREIGN/boss.toml"
+run_boss_bg run --project "$P_FOREIGN" --once --json >"$STUB/wait-budget" 2>"$STUB/wait-budget.err" &
+test_budget_pid=$!
+wait_for_bg "foreign suite: second attempt waits again" '[ "$(jq -r .status "$P_FOREIGN/.boss/test-operation.json")" = waiting_suite_lock ]' "$test_budget_pid"
+sleep 1.2
+touch "$STUB/foreign-release"
+wait "$foreign_pid" 2>/dev/null || true
+wait_bounded "$test_budget_pid" 12
+check_eq "foreign suite: lock wait does not spend test timeout" "pass" "$(jq -r .last_test.result "$STUB/wait-budget")"
+
+# The queue mode keeps archive progress across replacement children.
+new_stub_state queue-drain
+P_DRAIN="$TMP/proj-queue-drain"
+make_project "$P_DRAIN"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_DRAIN/boss.toml"
+printf 'Keep improving the project.\n' >"$P_DRAIN/openspec/goal.md"
+printf -- '- [ ] drain-one — pending\n- [ ] drain-two — pending\n' >"$P_DRAIN/openspec/queue.md"
+seed_change "$P_DRAIN" drain-one
+git -C "$P_DRAIN" add openspec
+git -C "$P_DRAIN" commit -qm "seed queue"
+seed_quota_active_state "$P_DRAIN" drain-one test
+run_id="fixture-queue"
+jq --arg id "$run_id" '.queue_run = {id:$id, archived:[{change:"previous-child"}]}' \
+  "$P_DRAIN/.boss/state.json" >"$STUB/state"
+mv "$STUB/state" "$P_DRAIN/.boss/state.json"
+BOSS_QUEUE_LAUNCH_ID="$run_id" BOSS_SUPERVISOR_POLL_MS=50 run_boss_bg supervise --project "$P_DRAIN" >"$STUB/out" 2>"$STUB/err" &
+drain_pid=$!
+wait_bounded "$drain_pid" 25; drain_rc=$?
+check_eq "queue drain: supervisor exits" "0" "$drain_rc"
+check_eq "queue drain: terminal outcome" "queue_drained" "$(jq -r .status "$P_DRAIN/.boss/supervisor.json")"
+check_eq "queue drain: persisted progress and order" "previous-child,drain-one,drain-two" "$(jq -r '.queue_run.archived | map(.change) | join(",")' "$P_DRAIN/.boss/state.json")"
+check_eq "queue drain: no goal-derived change" "2" "$(grep -c ' — done$' "$P_DRAIN/openspec/queue.md")"
+check_eq "queue drain: archive count belongs to run" "3" "$(jq -r .archived_count "$P_DRAIN/.boss/supervisor.json")"
+BOSS_QUEUE_LAUNCH_ID="empty-queue" run_boss supervise --project "$P_DRAIN" >/dev/null
+check_eq "queue drain: empty queue completes" "0" "$(jq -r .archived_count "$P_DRAIN/.boss/supervisor.json")"
+
+new_stub_state queue-launch
+P_LAUNCH="$TMP/proj-queue-launch"
+make_project "$P_LAUNCH"
+seed_change "$P_LAUNCH" launch-one
+git -C "$P_LAUNCH" add openspec
+git -C "$P_LAUNCH" commit -qm "seed launch"
+seed_quota_active_state "$P_LAUNCH" launch-one test
+jq '.last_test = {result:"pass", log:"historical.log"}' "$P_LAUNCH/.boss/state.json" >"$STUB/historical"
+mv "$STUB/historical" "$P_LAUNCH/.boss/state.json"
+cat >"$STUB/wait-suite" <<'EOF'
+#!/usr/bin/env bash
+echo "fixture test progress"
+while [ ! -f .boss/allow-suite ]; do sleep 0.05; done
+echo "2 passed, 0 failed"
+EOF
+chmod +x "$STUB/wait-suite"
+sed -i "s|^command = .*|command = \"$STUB/wait-suite\"|; s|^timeout_s = .*|timeout_s = 30|" "$P_LAUNCH/boss.toml"
+run_boss_bg queue run --project "$P_LAUNCH" --json >"$STUB/start-one" &
+launch_one=$!
+run_boss_bg queue run --project "$P_LAUNCH" --json >"$STUB/start-two" &
+launch_two=$!
+wait_bounded "$launch_one" 12; one_rc=$?
+wait_bounded "$launch_two" 12; two_rc=$?
+check_eq "queue launch: both callers return" "0/0" "$one_rc/$two_rc"
+check_eq "queue launch: same owner" "$(jq -r .run_id "$STUB/start-one")" "$(jq -r .run_id "$STUB/start-two")"
+check_eq "queue launch: one supervised start" "1" "$(grep -c 'supervisor started' "$P_LAUNCH/.boss/supervisor.log" || true)"
+wait_for_bg "queue launch: test proceeds after both callers exit" '[ -f "$P_LAUNCH/.boss/test-operation.json" ] && [ "$(jq -r .status "$P_LAUNCH/.boss/test-operation.json")" = running ]'
+live_status="$(run_boss status --project "$P_LAUNCH" --json)"
+check_eq "live status: tests running" "tests_running" "$(jq -r .activity <<<"$live_status")"
+check_eq "live status: log is different from last test" "true" "$(jq -r '.current_test.log != .last_test.log' <<<"$live_status")"
+wait_for_bg "live status: elapsed time increases" '[ "$(run_boss status --project "$P_LAUNCH" --json | jq -r .current_test.elapsed_s)" -gt "$(jq -r .current_test.elapsed_s <<<"$live_status")" ]'
+view_run="$(jq -er .run_id "$STUB/start-one")"
+view_tab="$(jq -er .status_tab.tab_id "$STUB/start-one")"
+check_eq "queue view: both calls reuse tab" "$view_tab" "$(jq -r .status_tab.tab_id "$STUB/start-two")"
+check_eq "queue view: just one no-focus tab" "1" "$(grep -c -- '--label Boss queue --no-focus' "$HERDR_STUB_LOG" || true)"
+run_boss_bg __queue-view-watch "$P_LAUNCH" "$view_run" "$view_tab" >"$STUB/watch-text" &
+view_pid=$!
+wait_for_bg "queue view: active test output shown" 'grep -q "fixture test progress" "$STUB/watch-text"' "$view_pid"
+rm "$STUB/queue-tab"
+run_boss queue run --project "$P_LAUNCH" --json >"$STUB/reopen"
+check_eq "queue view: reopened for the same run" "$view_run" "$(jq -r '.status_tab.run_id' "$STUB/reopen")"
+check_eq "queue view: missing tab recreated once" "2" "$(grep -c -- '--label Boss queue --no-focus' "$HERDR_STUB_LOG" || true)"
+touch "$P_LAUNCH/.boss/allow-suite"
+wait_for_bg "queue launch: detached run drains" '[ "$(jq -r .status "$P_LAUNCH/.boss/supervisor.json")" = queue_drained ]'
+check_eq "live status: queue drained" "queue_drained" "$(run_boss status --project "$P_LAUNCH" --json | jq -r .activity)"
+wait_bounded "$view_pid" 10
+check_contains "queue view: terminal count shown" "Queue drained · 1 archived" "$(cat "$STUB/watch-text")"
+P_NO_VIEW="$TMP/proj-queue-no-view"
+make_project "$P_NO_VIEW"
+view_result="$(HERDR_STUB_PANE_RUN_FAIL=1 run_boss queue run --project "$P_NO_VIEW" --json)"
+check_eq "queue view: pane failure reported separately" "unavailable" "$(jq -r .status_tab.status <<<"$view_result")"
+wait_for_bg "queue view: CLI works without tab" '[ "$(run_boss status --project "$P_NO_VIEW" --json | jq -r .activity)" = queue_drained ]'
+
+new_stub_state queue-existing-owners
+P_OWNER="$TMP/proj-queue-owner"
+make_project "$P_OWNER"
+seed_quota_active_state "$P_OWNER" foreground-one test
+sed -i "s|^command = .*|command = \"$TMP/run-queue-launch/wait-suite\"|; s|^timeout_s = .*|timeout_s = 30|" "$P_OWNER/boss.toml"
+run_boss_bg run --project "$P_OWNER" --once --json >"$STUB/foreground" &
+owner_pid=$!
+wait_for_bg "queue launch: standalone gate runs" '[ -f "$P_OWNER/.boss/test-operation.json" ] && [ "$(jq -r .status "$P_OWNER/.boss/test-operation.json")" = running ]' "$owner_pid"
+check_eq "queue launch: keep existing foreground owner" "existing/foreground" "$(run_boss queue run --project "$P_OWNER" --json | jq -r '.action + "/" + .mode')"
+run_boss stop --project "$P_OWNER" >/dev/null
+wait_bounded "$owner_pid" 10
+P_WATCH="$TMP/proj-existing-watch"
+make_project "$P_WATCH"
+run_boss_bg supervise --project "$P_WATCH" >"$STUB/watch" 2>&1 &
+watch_pid=$!
+wait_for_bg "queue launch: continuous owner ready" '[ -f "$P_WATCH/.boss/supervisor.json" ] && [ "$(jq -r .status "$P_WATCH/.boss/supervisor.json")" = idle ]' "$watch_pid"
+check_eq "queue launch: keep existing continuous owner" "existing/continuous" "$(run_boss queue run --project "$P_WATCH" --json | jq -r '.action + "/" + .mode')"
+run_boss stop --project "$P_WATCH" >/dev/null
+wait_bounded "$watch_pid" 10
+
+new_stub_state queue-startup-race
+P_RACE="$TMP/proj-queue-startup-race"
+make_project "$P_RACE"
+printf -- '- [ ] race-one — pending\n' >"$P_RACE/openspec/queue.md"
+mkdir -p "$P_RACE/.boss"
+cat >"$STUB/delayed-supervisor" <<'EOF'
+#!/usr/bin/env bash
+touch .boss/launcher-entered
+while [ ! -f .boss/launcher-release ]; do sleep 0.05; done
+exec bash "$QUEUE_TEST_RUNTIME" "$@"
+EOF
+QUEUE_TEST_RUNTIME="$ROOT/runtime/bin/boss" PATH="$BIN:$PATH" HOME="$HOMEDIR" \
+  BOSS_STATE_DIR="$STATE" HERDR_ENV=1 python3 "$ROOT/runtime/lib/boss_process.py" start-queue "$P_RACE" "$STUB/delayed-supervisor" 8 >"$STUB/race" &
+race_pid=$!
+wait_for_bg "queue launch: start in flight before supervisor lock" '[ -f "$P_RACE/.boss/launcher-entered" ]' "$race_pid"
+run_boss stop --project "$P_RACE" >/dev/null
+touch "$P_RACE/.boss/launcher-release"
+wait_bounded "$race_pid" 10
+wait_for_bg "queue launch: newer stop honored" '[ -f "$P_RACE/.boss/supervisor.json" ] && [ "$(jq -r .status "$P_RACE/.boss/supervisor.json")" = stopped ]'
+check_eq "queue launch: newer stop prevents child" "0" "$(grep -c 'child mode=' "$P_RACE/.boss/supervisor.log" || true)"
+
+P_FAILED_START="$TMP/proj-queue-start-failure"
+make_project "$P_FAILED_START"
+printf 'exit 42\n' >"$STUB/fails"
+start_failure="$(python3 "$ROOT/runtime/lib/boss_process.py" start-queue "$P_FAILED_START" "$STUB/fails" 3)"
+check_eq "queue launch: failure has explicit status" "startup_failed" "$(jq -r .status <<<"$start_failure")"
+check_eq "queue launch: no fabricated supervisor state" "false" "$(if [ -f "$P_FAILED_START/.boss/supervisor.json" ]; then echo true; else echo false; fi)"
+
+mkdir -p "$P_FAILED_START/.boss"
+printf '{"pid":999999,"mode":"queue","status":"running","run_id":"stale-fixture"}\n' >"$P_FAILED_START/.boss/supervisor.json"
+check_eq "queue launch: recover stale run identity" "stale-fixture" "$(run_boss queue run --project "$P_FAILED_START" --json | jq -r .run_id)"
+wait_for_bg "queue launch: recovered empty queue drains" '[ "$(jq -r .status "$P_FAILED_START/.boss/supervisor.json")" = queue_drained ]'
+
+new_stub_state queue-request
+P_QUEUE_REQUEST="$TMP/proj-queue-request"
+make_project "$P_QUEUE_REQUEST" $'[limits]\nmax_apply_fix_rounds = 1'
+printf -- '- [ ] queue-request — pending\n' >"$P_QUEUE_REQUEST/openspec/queue.md"
+printf 'Keep improving the project.\n' >"$P_QUEUE_REQUEST/openspec/goal.md"
+git -C "$P_QUEUE_REQUEST" add openspec
+git -C "$P_QUEUE_REQUEST" commit -qm "seed queue and goal"
+HERDR_NEVER_FIX=1 run_boss run --project "$P_QUEUE_REQUEST" --once --json >/dev/null 2>"$STUB/pause"
+queue_request_id="$(jq -er .pending_request.id "$P_QUEUE_REQUEST/.boss/state.json")"
+request_start="$(HERDR_NEVER_FIX=0 BOSS_SUPERVISOR_POLL_MS=50 run_boss queue run --project "$P_QUEUE_REQUEST" --json)"
+wait_for_bg "queue request: existing request is visible" '[ "$(jq -r .status "$P_QUEUE_REQUEST/.boss/supervisor.json")" = waiting_request ]'
+request_repeat="$(run_boss queue run --project "$P_QUEUE_REQUEST" --json)"
+check_eq "queue request: still the same run" "$(jq -r .run_id <<<"$request_start")" "$(jq -r .run_id <<<"$request_repeat")"
+check_eq "queue request: still the same request" "$queue_request_id" "$(jq -r .waiting_request_id <<<"$request_repeat")"
+check_eq "queue request: no child while unanswered" "0" "$(grep -c 'child mode=' "$P_QUEUE_REQUEST/.boss/supervisor.log" || true)"
+run_boss answer "$queue_request_id" continue --project "$P_QUEUE_REQUEST" --json >/dev/null
+wait_for_bg "queue request: stays in queue mode after answer" '[ "$(jq -r .status "$P_QUEUE_REQUEST/.boss/supervisor.json")" = queue_drained ]'
+check_eq "queue request: one child resumes the answer" "1" "$(grep -c 'child mode=resume .*outcome=queue_drained' "$P_QUEUE_REQUEST/.boss/supervisor.log" || true)"
+check_eq "queue request: one change completed" "1" "$(jq -r .archived_count "$P_QUEUE_REQUEST/.boss/supervisor.json")"
+
+new_stub_state unattended-config
+P_UNATT_CFG="$TMP/proj-unattended-config"
+make_project "$P_UNATT_CFG"
+check_eq "unattended config: missing values default to zero" "0/0" "$(run_boss config-json --project "$P_UNATT_CFG" | jq -r '.unattended | "\(.extra_test_fix_windows)/\(.extra_review_windows)"')"
+write_config "$P_UNATT_CFG" $'[unattended]\nextra_test_fix_windows = 2'
+check_eq "unattended config: keys resolve independently" "2/0" "$(run_boss config-json --project "$P_UNATT_CFG" | jq -r '.unattended | "\(.extra_test_fix_windows)/\(.extra_review_windows)"')"
+for invalid_allowance in -1 0.5 1.0 true; do
+  write_config "$P_UNATT_CFG" "$(printf '[unattended]\nextra_review_windows = %s' "$invalid_allowance")"
+  err="$(run_boss_fail queue run --project "$P_UNATT_CFG")"; rc=$?
+  check_eq "unattended config: $invalid_allowance rejected at startup" "1" "$rc"
+  check_contains "unattended config: $invalid_allowance names the key" "unattended.extra_review_windows" "$err"
+done
+check_eq "unattended config: invalid startup creates no supervisor" "absent" "$([ -f "$P_UNATT_CFG/.boss/supervisor.json" ] && echo present || echo absent)"
+
+# Run budgets are pre-authorized per change and never recorded as user answers.
+new_stub_state unattended-windows
+P_UNATT="$TMP/proj-unattended-windows"
+make_project "$P_UNATT" $'[limits]\nmax_apply_fix_rounds = 1\nmax_review_rounds = 2\n[unattended]\nextra_test_fix_windows = 1' \
+  $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "opencode"'
+cat >"$STUB/budget-gate" <<'EOF'
+#!/usr/bin/env bash
+n="$(grep -c '^test-fix$' "$HERDR_STUB_LOG" || true)"
+if [ "$n" = "2" ] && ! grep -q '^review-fix$' "$HERDR_STUB_LOG"; then
+  echo "2 passed, 0 failed"
+  exit 0
+fi
+echo "1 passed, 1 failed"
+exit 1
+EOF
+chmod +x "$STUB/budget-gate"
+sed -i "s|^command = .*|command = \"$STUB/budget-gate\"|" "$P_UNATT/boss.toml"
+cp "$P_UNATT/boss.toml" "$STUB/config-before"
+printf -- '- [ ] policy-one — pending\n' >"$P_UNATT/openspec/queue.md"
+HERDR_NEVER_FIX=1 HERDR_REVIEW_FINDINGS=1 BOSS_QUEUE_RUN_ID="policy-test" \
+  run_boss run --project "$P_UNATT" --json >"$STUB/first" 2>"$STUB/first.err"
+check_eq "unattended test: single grant persists after green gate" "1" "$(jq -r '.unattended_budget.used.extra_test_fix_windows' "$P_UNATT/.boss/state.json")"
+check_eq "unattended test: budget exhaustion creates actionable pause" "tests_failed" "$(jq -r '.pending_request.kind' "$STUB/first")"
+check_eq "unattended test: grant dispatches stored test once" "3" "$(grep -c '^test-fix$' "$HERDR_STUB_LOG" || true)"
+check_eq "unattended test: no fabricated operator answer" "null" "$(jq -r '.last_request' "$STUB/first")"
+check_eq "unattended test: one request after the bounded grant" "1" "$(grep -c 'operator request .* created:' "$P_UNATT/.boss/journal.md" || true)"
+check_eq "unattended test: config remains identical" "yes" "$(cmp -s "$P_UNATT/boss.toml" "$STUB/config-before" && echo yes)"
+before_restart_grants="$(grep -c 'unattended policy granted' "$P_UNATT/.boss/journal.md" || true)"
+run_boss stop --project "$P_UNATT" >/dev/null
+HERDR_NEVER_FIX=1 BOSS_QUEUE_RUN_ID="policy-restarted" run_boss run --project "$P_UNATT" --json >"$STUB/restarted" 2>"$STUB/restarted.err"
+check_eq "unattended test: restart does not grant again" "$before_restart_grants" "$(grep -c 'unattended policy granted' "$P_UNATT/.boss/journal.md" || true)"
+check_eq "unattended test: restart still exhausted" "tests_failed" "$(jq -r .outcome "$STUB/restarted")"
+
+new_stub_state unattended-review-window
+P_UNATT_REV="$TMP/proj-unattended-review"
+make_project "$P_UNATT_REV" $'[limits]\nmax_review_rounds = 1\n[unattended]\nextra_review_windows = 1' \
+  $'[roles]\nplan = "opencode"\napply = "opencode"\nreview = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_UNATT_REV/boss.toml"
+printf -- '- [ ] review-policy — pending\n' >"$P_UNATT_REV/openspec/queue.md"
+HERDR_REVIEW_FINDINGS=1 HERDR_REVIEW_FINDINGS_ALWAYS=1 BOSS_QUEUE_RUN_ID="policy-review" \
+  run_boss run --project "$P_UNATT_REV" --json >"$STUB/result" 2>"$STUB/err"
+check_eq "unattended review: grant starts a fix without re-review" "review,review-fix,review" "$(grep -E '^(review|review-fix)$' "$HERDR_STUB_LOG" | paste -sd ',' -)"
+check_eq "unattended review: hard limit blocks after one grant" "review_findings" "$(jq -r '.pending_request.kind' "$STUB/result")"
+check_eq "unattended review: recorded project allowance, no answer" "project_policy/null" "$(jq -r '"\(.unattended_budget.last_grant.source)/\(.last_request)"' "$P_UNATT_REV/.boss/state.json")"
+
+new_stub_state unattended-per-change
+P_PER_CHANGE="$TMP/proj-unattended-per-change"
+make_project "$P_PER_CHANGE" $'[limits]\nmax_apply_fix_rounds = 1\n[unattended]\nextra_test_fix_windows = 1'
+cat >"$STUB/per-change-gate" <<'EOF'
+#!/usr/bin/env bash
+branch="$(git branch --show-current)"
+key=".boss/attempt-${branch#boss/}"
+n=0
+if [ -f "$key" ]; then read -r n <"$key"; fi
+printf '%s\n' "$((n + 1))" >"$key"
+if [ "$n" -eq 2 ]; then echo "2 passed, 0 failed"; exit 0; fi
+echo "1 passed, 1 failed"
+exit 1
+EOF
+chmod +x "$STUB/per-change-gate"
+sed -i "s|^command = .*|command = \"$STUB/per-change-gate\"|" "$P_PER_CHANGE/boss.toml"
+printf -- '- [ ] allowance-one — pending\n- [ ] allowance-two — pending\n' >"$P_PER_CHANGE/openspec/queue.md"
+HERDR_NEVER_FIX=1 BOSS_QUEUE_RUN_ID="policy-per-change" run_boss run --project "$P_PER_CHANGE" --json >"$STUB/result" 2>"$STUB/err"
+check_eq "unattended per-change: both archive with independent allowances" "allowance-one,allowance-two" "$(jq -r '.archived | map(.change) | join(",")' "$STUB/result")"
+check_eq "unattended per-change: each grants exactly once" "2" "$(grep -c 'unattended policy granted' "$P_PER_CHANGE/.boss/journal.md" || true)"
+
+# Run the cross-project stop/restart scenario through the public queue CLI.
+new_stub_state queue-cross-project
+P_CROSS="$TMP/proj-cross-queue"
+P_OTHER="$TMP/proj-other-suite"
+make_project "$P_CROSS"
+make_project "$P_OTHER"
+seed_change "$P_CROSS" cross-one
+git -C "$P_CROSS" add openspec
+git -C "$P_CROSS" commit -qm "seed cross-project queue"
+seed_quota_active_state "$P_CROSS" cross-one test
+mkdir -p "$P_OTHER/.boss"
+cat >"$STUB/cross-suite" <<'EOF'
+#!/usr/bin/env bash
+printf 'started\n' >>.boss/test-attempts
+while [ ! -f .boss/finish-suite ]; do sleep 0.05; done
+echo "2 passed, 0 failed"
+EOF
+chmod +x "$STUB/cross-suite"
+sed -i "s|^command = .*|command = \"$STUB/cross-suite\"|; s|^timeout_s = .*|timeout_s = 30|" "$P_CROSS/boss.toml"
+run_boss_bg run-locked --project "$P_OTHER" --json -- bash -c '
+  touch .boss/holder-ready
+  for ((i=0;i<500;i++)); do
+    [ ! -f .boss/release ] || exit 0
+    sleep 0.05
+  done
+  exit 1' >"$STUB/other" &
+cross_holder=$!
+wait_for_bg "cross project: other project takes suite lock" '[ -f "$P_OTHER/.boss/holder-ready" ]' "$cross_holder"
+first_cross="$(run_boss queue run --project "$P_CROSS" --json)"
+wait_for_bg "cross project: queue waiting on another suite" '[ "$(jq -r .status "$P_CROSS/.boss/test-operation.json")" = waiting_suite_lock ]'
+check_eq "cross project: visible holder has the real project path" "$P_OTHER" "$(run_boss status --project "$P_CROSS" --json | jq -r '.current_test.holder.project')"
+run_boss stop --project "$P_CROSS" >/dev/null
+wait_for_bg "cross project: waiting queue stops" '[ "$(jq -r .status "$P_CROSS/.boss/supervisor.json")" = stopped ]'
+check_eq "cross project: no test starts behind the foreign lock" "absent" "$([ -f "$P_CROSS/.boss/test-attempts" ] && echo present || echo absent)"
+second_cross="$(run_boss queue run --project "$P_CROSS" --json)"
+check_eq "cross project: explicit restart uses a new run" "true" "$(jq -nr --arg a "$(jq -r .run_id <<<"$first_cross")" --arg b "$(jq -r .run_id <<<"$second_cross")" '$a != $b')"
+wait_for_bg "cross project: resumed queue still waits" '[ "$(jq -r .status "$P_CROSS/.boss/test-operation.json")" = waiting_suite_lock ]'
+touch "$P_OTHER/.boss/release"
+wait_bounded "$cross_holder" 10
+wait_for_bg "cross project: suite starts once after release" '[ -s "$P_CROSS/.boss/test-attempts" ]'
+check_eq "cross project: CLI shows the running test" "tests_running" "$(run_boss status --project "$P_CROSS" --json | jq -r .activity)"
+repeat_cross="$(run_boss queue run --project "$P_CROSS" --json)"
+check_eq "cross project: repeat during test uses same run" "$(jq -r .run_id <<<"$second_cross")" "$(jq -r .run_id <<<"$repeat_cross")"
+touch "$P_CROSS/.boss/finish-suite"
+wait_for_bg "cross project: one accepted gate drains queue" '[ "$(jq -r .status "$P_CROSS/.boss/supervisor.json")" = queue_drained ]'
+check_eq "cross project: only one suite launched" "1" "$(wc -l <"$P_CROSS/.boss/test-attempts" | tr -d ' ')"
+check_eq "cross project: no failed child hot loop" "0" "$(grep -c 'exited=1' "$P_CROSS/.boss/supervisor.log" || true)"
+check_eq "cross project: accepted gate has a positive test count" "2" "$(jq -r .last_test.count "$P_CROSS/.boss/state.json")"
 
 # 34. Runner configuration fingerprint restart and bounded worker-start retry.
 new_stub_state worker-resilience
@@ -4701,6 +5212,10 @@ check_contains "dispatch manual: hint names supervise" "boss supervise" "$(print
 
 # 35. Supervisor skill/docs/wrapper/installer contracts.
 skill_sup="$(cat "$ROOT/boss/SKILL.md")"
+check_contains "queue skill: natural-language entry" "Nutze den Boss-Skill und arbeite die Queue ab" "$skill_sup"
+check_contains "queue skill: direct queue command" 'boss queue run --json' "$skill_sup"
+check_contains "queue skill: reports status tab" "Herdr status tab" "$skill_sup"
+check_contains "queue wrapper: reports existing run or tab error" "actual run state" "$(cat "$ROOT/commands/opencode/boss-queue.md")"
 check_contains "sup skill: foreground command" "boss supervise --project <path>" "$skill_sup"
 check_contains "sup skill: persistent Herdr tab" "persistent Herdr tab" "$skill_sup"
 check_contains "sup skill: automatic answer continuation" "automatically" "$skill_sup"
@@ -4719,6 +5234,313 @@ check_contains "sup changelog: version" "\`BOSS_VERSION\` is \`2.4.0\`" "$change
 check_eq "sup wrapper: opencode supervise" "present" "$([ -f "$ROOT/commands/opencode/boss-supervise.md" ] && echo present || echo absent)"
 check_eq "sup wrapper: claude supervise" "present" "$([ -f "$ROOT/commands/claude/boss/supervise.md" ] && echo present || echo absent)"
 check_contains "sup installer: includes supervisor module" "boss-supervisor.sh" "$(cat "$ROOT/install.sh")"
+
+# 36. OpenCode turn-based settlement evidence, background jobs, steered
+# prompts and settle diagnostics.
+new_stub_state opencode-evidence
+cat >"$STUB/oc-api-idle.sh" <<'EOF'
+#!/usr/bin/env bash
+now="$(date +%s%3N)"
+printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "$OPENCODE_STUB_SESSION_ID" "$now" "$now"
+EOF
+chmod +x "$STUB/oc-api-idle.sh"
+IDLE_API="$STUB/oc-api-idle.sh"
+printf '{"data":{"ses-a":{"type":"running"}}}' >"$STUB/active-running.json"
+printf '{"data":{}}' >"$STUB/active-empty.json"
+printf 'not-json' >"$STUB/active-bad.json"
+printf '[{"id":"m1","type":"user","time":{"created":1},"text":"x"}]' >"$STUB/messages-good.json"
+printf '{"data":[]}' >"$STUB/jobs-empty.json"
+printf '{"data":[{"id":"job-1","status":"running"}]}' >"$STUB/jobs-running.json"
+printf 'not-json' >"$STUB/jobs-bad.json"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_ACTIVE_FILE="$STUB/active-running.json" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_is_active ses-a; printf "%s" "$?"' _ "$ROOT")"
+check_eq "opencode evidence: active present" "0" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_ACTIVE_FILE="$STUB/active-empty.json" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_is_active ses-a; printf "%s" "$?"' _ "$ROOT")"
+check_eq "opencode evidence: active missing" "1" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_ACTIVE_FILE="$STUB/active-bad.json" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_is_active ses-a; printf "%s" "$?"' _ "$ROOT")"
+check_eq "opencode evidence: active malformed" "2" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_MESSAGES_JSON='[{"id":"m1","type":"idle","time":{"created":1}}]' \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_messages_json ses-a >/dev/null; printf "%s" "$?"' _ "$ROOT")"
+check_eq "opencode evidence: messages present" "0" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_MESSAGES_JSON='{"bad":"shape"}' \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_messages_json ses-a >/dev/null; printf "%s" "$?"' _ "$ROOT")"
+check_eq "opencode evidence: messages malformed" "1" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_JOBS_FILE="$STUB/jobs-running.json" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_running_job_count ses-a' _ "$ROOT")"
+check_eq "opencode evidence: running job count" "1" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_JOBS_FILE="$STUB/jobs-bad.json" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_running_job_count ses-a >/dev/null; printf "%s" "$?"' _ "$ROOT")"
+check_eq "opencode evidence: jobs malformed fails" "1" "$ev_rc"
+ev_rc="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_JOBS_FILE="$STUB/missing-jobs.json" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_running_job_count ses-a' _ "$ROOT")"
+check_eq "opencode evidence: jobs missing uses empty stub" "0" "$ev_rc"
+
+# Clean turn: delivered prompt plus post-delivery idle marker settles.
+new_stub_state opencode-turn-clean
+P_OC_CLEAN="$TMP/proj-opencode-turn-clean"
+make_project "$P_OC_CLEAN" "" $'[roles]\napply = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_OC_CLEAN/boss.toml"
+printf -- '- [ ] oc-clean — pending\n' >"$P_OC_CLEAN/openspec/queue.md"
+cat >"$STUB/clean-hook.sh" <<EOF
+#!/usr/bin/env bash
+text="\${1:-}"
+now="\$(date +%s%3N)"
+nonce="\$(printf '%s' "\$text" | sed -n 's/.*Delivery tag (ignore): //p' | head -n 1)"
+jq -nc --argjson now "\$now" --arg nonce "\$nonce" '[{id:"u1",type:"user",time:{created:\$now},text:("prompt " + \$nonce)},{id:"i1",type:"idle",time:{created:\$now},outcome:"succeeded"}]' >"$STUB/messages.json"
+EOF
+chmod +x "$STUB/clean-hook.sh"
+out="$(HERDR_PROMPT_HOOK="$STUB/clean-hook.sh" \
+  OPENCODE_STUB_MESSAGES_FILE="$STUB/messages.json" \
+  OPENCODE_STUB_SESSION_ID=ses-clean OPENCODE_STUB_SESSION_MARKER="$STUB/clean-started" \
+  HERDR_STUB_START_MARKER="$STUB/clean-started" \
+  OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
+  run_boss run --project "$P_OC_CLEAN" --once --json)"
+check_eq "opencode turn clean: finishes" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode turn clean: no stale diagnostic" "null" "$(jq -r '.settle_diagnostic // "null"' "$P_OC_CLEAN/.boss/state.json")"
+
+# Steered prompt: detail busy is older than prompt start, post-delivery idle settles.
+new_stub_state opencode-turn-steered
+P_OC_STEER="$TMP/proj-opencode-turn-steered"
+make_project "$P_OC_STEER" "" $'[roles]\napply = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_OC_STEER/boss.toml"
+printf -- '- [ ] oc-steer — pending\n' >"$P_OC_STEER/openspec/queue.md"
+cat >"$STUB/oc-api-steered.sh" <<'EOF'
+#!/usr/bin/env bash
+now="$(date +%s%3N)"
+printf '{"data":{"id":"%s","time":{"busy":%s,"idle":%s}}}\n' "$OPENCODE_STUB_SESSION_ID" "$((now - 3600000))" "$now"
+EOF
+chmod +x "$STUB/oc-api-steered.sh"
+cat >"$STUB/steer-hook.sh" <<EOF
+#!/usr/bin/env bash
+text="\${1:-}"
+now="\$(date +%s%3N)"
+nonce="\$(printf '%s' "\$text" | sed -n 's/.*Delivery tag (ignore): //p' | head -n 1)"
+jq -nc --argjson now "\$now" --arg nonce "\$nonce" '[{id:"u1",type:"user",time:{created:\$now},text:("prompt " + \$nonce)},{id:"i1",type:"idle",time:{created:\$now},outcome:"succeeded"}]' >"$STUB/messages.json"
+EOF
+chmod +x "$STUB/steer-hook.sh"
+out="$(HERDR_PROMPT_HOOK="$STUB/steer-hook.sh" \
+  OPENCODE_STUB_MESSAGES_FILE="$STUB/messages.json" \
+  OPENCODE_STUB_SESSION_ID=ses-steer OPENCODE_STUB_SESSION_MARKER="$STUB/steer-started" \
+  HERDR_STUB_START_MARKER="$STUB/steer-started" \
+  OPENCODE_STUB_API_SCRIPT="$STUB/oc-api-steered.sh" \
+  BOSS_AGENT_SETTLE_TIMEOUT_MS=10000 \
+  run_boss run --project "$P_OC_STEER" --once --json)"
+check_eq "opencode turn steered: settles on post-delivery idle" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode turn steered: test gate ran" "true" "$(grep -q 'test gate for oc-steer' "$P_OC_STEER/.boss/journal.md" && echo true || echo false)"
+
+# Stale idle marker: old timestamps satisfy the old criterion, but no idle
+# marker exists after prompt delivery, so the turn times out.
+new_stub_state opencode-turn-stale
+P_OC_STALE="$TMP/proj-opencode-turn-stale"
+make_project "$P_OC_STALE" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_OC_STALE/boss.toml"
+printf -- '- [ ] oc-stale — pending\n' >"$P_OC_STALE/openspec/queue.md"
+cat >"$STUB/stale-hook.sh" <<EOF
+#!/usr/bin/env bash
+text="\${1:-}"
+now="\$(date +%s%3N)"
+nonce="\$(printf '%s' "\$text" | sed -n 's/.*Delivery tag (ignore): //p' | head -n 1)"
+jq -nc --argjson now "\$now" --arg nonce "\$nonce" '[{id:"old",type:"idle",time:{created:(\$now - 10000)},outcome:"succeeded"},{id:"u1",type:"user",time:{created:\$now},text:("prompt " + \$nonce)}]' >"$STUB/messages.json"
+EOF
+chmod +x "$STUB/stale-hook.sh"
+out="$(HERDR_PROMPT_HOOK="$STUB/stale-hook.sh" \
+  OPENCODE_STUB_MESSAGES_FILE="$STUB/messages.json" \
+  OPENCODE_STUB_SESSION_ID=ses-stale OPENCODE_STUB_SESSION_MARKER="$STUB/stale-started" \
+  HERDR_STUB_START_MARKER="$STUB/stale-started" \
+  OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
+  BOSS_AGENT_SETTLE_TIMEOUT_MS=3500 \
+  run_boss run --project "$P_OC_STALE" --once --json)"
+check_eq "opencode turn stale idle: times out" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode turn stale idle: no test result" "null" "$(jq -r '.last_test // "null"' "$P_OC_STALE/.boss/state.json")"
+check_eq "opencode turn stale idle: no test gate journal" "0" "$(grep -c 'test gate for oc-stale' "$P_OC_STALE/.boss/journal.md" || true)"
+
+# Background job outliving execution idle: timestamps look settled but the
+# running job blocks settlement until it clears and a new idle marker arrives.
+new_stub_state opencode-job-outlives
+P_OC_JOB="$TMP/proj-opencode-job-outlives"
+make_project "$P_OC_JOB" $'[limits]\nmax_apply_fix_rounds = 1' $'[roles]\napply = "opencode"\nboss = "opencode"'
+cat >"$STUB/job-gate.sh" <<EOF
+#!/usr/bin/env bash
+if [ -f "$STUB/jobs-cleared" ]; then echo "2 passed, 0 failed"; exit 0; fi
+echo "1 passed, 1 failed"
+exit 1
+EOF
+chmod +x "$STUB/job-gate.sh"
+sed -i "s|^command = .*|command = \"$STUB/job-gate.sh\"|" "$P_OC_JOB/boss.toml"
+printf -- '- [ ] oc-job — pending\n' >"$P_OC_JOB/openspec/queue.md"
+printf '{"data":[]}' >"$STUB/jobs.json"
+cat >"$STUB/job-hook.sh" <<EOF
+#!/usr/bin/env bash
+text="\${1:-}"
+now="\$(date +%s%3N)"
+nonce="\$(printf '%s' "\$text" | sed -n 's/.*Delivery tag (ignore): //p' | head -n 1)"
+jq -nc --argjson now "\$now" --arg nonce "\$nonce" '[{id:"u1",type:"user",time:{created:\$now},text:("prompt " + \$nonce)},{id:"i1",type:"idle",time:{created:\$now},outcome:"succeeded"}]' >"$STUB/messages.json"
+printf '{"data":[{"id":"job-1","status":"running"}]}' >"$STUB/jobs.json"
+( sleep 0.4
+  printf '{"data":[]}' >"$STUB/jobs.json"
+  now2="\$(date +%s%3N)"
+  jq -nc --argjson now "\$now" --argjson now2 "\$now2" --arg nonce "\$nonce" '[{id:"u1",type:"user",time:{created:\$now},text:("prompt " + \$nonce)},{id:"i1",type:"idle",time:{created:\$now},outcome:"succeeded"},{id:"i2",type:"idle",time:{created:\$now2},outcome:"succeeded"}]' >"$STUB/messages.json"
+  : >"$STUB/jobs-cleared"
+) >/dev/null 2>&1 &
+EOF
+chmod +x "$STUB/job-hook.sh"
+out="$(HERDR_PROMPT_HOOK="$STUB/job-hook.sh" \
+  OPENCODE_STUB_MESSAGES_FILE="$STUB/messages.json" \
+  OPENCODE_STUB_JOBS_FILE="$STUB/jobs.json" \
+  OPENCODE_STUB_SESSION_ID=ses-job OPENCODE_STUB_SESSION_MARKER="$STUB/job-started" \
+  HERDR_STUB_START_MARKER="$STUB/job-started" \
+  OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
+  BOSS_AGENT_SETTLE_TIMEOUT_MS=10000 \
+  run_boss run --project "$P_OC_JOB" --once --json)"
+check_eq "opencode job outlives: waits then finishes" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode job outlives: gate saw cleared job" "present" "$([ -f "$STUB/jobs-cleared" ] && echo present || echo absent)"
+check_eq "opencode job outlives: first gate passed after job" "1" "$(grep -c 'test gate for oc-job: pass' "$P_OC_JOB/.boss/journal.md" || true)"
+check_eq "opencode job outlives: no failed gate before job cleared" "0" "$(grep -c 'test gate for oc-job: fail' "$P_OC_JOB/.boss/journal.md" || true)"
+
+# Preflight active session and running job keep the prompt undelivered.
+new_stub_state opencode-preflight-busy
+P_OC_PRE="$TMP/proj-opencode-preflight-busy"
+make_project "$P_OC_PRE" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nboss = "opencode"'
+printf -- '- [ ] oc-pre — pending\n' >"$P_OC_PRE/openspec/queue.md"
+printf '{"data":{"ses-pre":{"type":"running"}}}' >"$STUB/active.json"
+out="$(OPENCODE_STUB_ACTIVE_FILE="$STUB/active.json" \
+  OPENCODE_STUB_SESSION_ID=ses-pre OPENCODE_STUB_SESSION_MARKER="$STUB/pre-started" \
+  HERDR_STUB_START_MARKER="$STUB/pre-started" \
+  OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
+  BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS=1000 \
+  run_boss run --project "$P_OC_PRE" --once --json)"
+check_eq "opencode preflight active: timeout outcome" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode preflight active: prompt not sent" "0" "$(grep -c '^agent prompt ' "$HERDR_STUB_LOG" || true)"
+check_eq "opencode preflight active: diagnostic reason" "preprompt_timeout" "$(jq -r '.settle_diagnostic.reason // empty' "$P_OC_PRE/.boss/state.json")"
+new_stub_state opencode-preflight-job
+P_OC_PREJ="$TMP/proj-opencode-preflight-job"
+make_project "$P_OC_PREJ" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nboss = "opencode"'
+printf -- '- [ ] oc-prej — pending\n' >"$P_OC_PREJ/openspec/queue.md"
+printf '{"data":[{"id":"job-pre","status":"running"}]}' >"$STUB/jobs-run.json"
+out="$(OPENCODE_STUB_JOBS_FILE="$STUB/jobs-run.json" \
+  OPENCODE_STUB_SESSION_ID=ses-prej OPENCODE_STUB_SESSION_MARKER="$STUB/prej-started" \
+  HERDR_STUB_START_MARKER="$STUB/prej-started" \
+  OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
+  BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS=1000 \
+  run_boss run --project "$P_OC_PREJ" --once --json)"
+check_eq "opencode preflight job: timeout outcome" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode preflight job: prompt not sent" "0" "$(grep -c '^agent prompt ' "$HERDR_STUB_LOG" || true)"
+check_eq "opencode preflight job: diagnostic jobs" "1" "$(jq -r '.settle_diagnostic.running_jobs // empty' "$P_OC_PREJ/.boss/state.json")"
+
+# Unreadable settlement evidence fails closed and surfaces in request/status.
+new_stub_state opencode-settle-unreadable
+P_OC_UNREAD="$TMP/proj-opencode-settle-unreadable"
+make_project "$P_OC_UNREAD" "" $'[roles]\nplan = "opencode"\napply = "opencode"\nboss = "opencode"'
+printf -- '- [ ] oc-unread — pending\n' >"$P_OC_UNREAD/openspec/queue.md"
+printf '{"bad":"messages"}' >"$STUB/bad-messages.json"
+out="$(OPENCODE_STUB_MESSAGES_FILE="$STUB/bad-messages.json" \
+  OPENCODE_STUB_SESSION_ID=ses-unread OPENCODE_STUB_SESSION_MARKER="$STUB/unread-started" \
+  HERDR_STUB_START_MARKER="$STUB/unread-started" \
+  OPENCODE_STUB_API_SCRIPT="$IDLE_API" \
+  run_boss run --project "$P_OC_UNREAD" --once --json)"
+unread_req="$(jq -c '.pending_request // null' "$P_OC_UNREAD/.boss/state.json")"
+check_eq "opencode unreadable: pauses unavailable" "worker_settle_unavailable" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode unreadable: state diagnostic reason" "unreadable_messages" "$(jq -r '.settle_diagnostic.reason // empty' "$P_OC_UNREAD/.boss/state.json")"
+check_eq "opencode unreadable: last result diagnostic" "unreadable_messages" "$(jq -r '.last_result.settle_diagnostic.reason // empty' "$P_OC_UNREAD/.boss/state.json")"
+check_eq "opencode unreadable: request context diagnostic" "unreadable_messages" "$(printf '%s' "$unread_req" | jq -r '.context.settle_diagnostic.reason // empty')"
+check_contains "opencode unreadable: journal carries evidence" "evidence: reason=unreadable_messages" "$(cat "$P_OC_UNREAD/.boss/journal.md")"
+unread_status="$(run_boss status --project "$P_OC_UNREAD" --json)"
+check_eq "opencode unreadable: status json diagnostic" "unreadable_messages" "$(printf '%s' "$unread_status" | jq -r '.settle_diagnostic.reason // empty')"
+check_contains "opencode unreadable: status text diagnostic" "worker settle evidence: reason=unreadable_messages" "$(run_boss status --project "$P_OC_UNREAD")"
+unread_status2="$(run_boss status --project "$P_OC_UNREAD" --json)"
+check_eq "opencode unreadable: no duplicate request id" "$(printf '%s' "$unread_req" | jq -r '.id // empty')" "$(printf '%s' "$unread_status2" | jq -r '.pending_request.id // empty')"
+check_eq "opencode unreadable: one request created" "1" "$(grep -c 'operator request .* created' "$P_OC_UNREAD/.boss/journal.md" || true)"
+
+# 36. Complete prewritten change artifacts skip the exploration planner.
+new_stub_state skip-explore
+P_SKIP="$TMP/proj-skip-explore"
+make_project "$P_SKIP"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_SKIP/boss.toml"
+seed_change "$P_SKIP" "prewritten"
+printf -- '- [ ] prewritten — pending\n' >"$P_SKIP/openspec/queue.md"
+out="$(run_boss run --project "$P_SKIP" --once --json)"
+check_eq "skip explore: complete change finishes" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "skip explore: complete change archived" "prewritten" "$(printf '%s' "$out" | jq -r '.archived[0].change')"
+check_contains "skip explore: journal skip line" "exploration skipped for prewritten: change artifacts already present" "$(cat "$P_SKIP/.boss/journal.md")"
+check_not_contains "skip explore: no exploration started" "exploration started for prewritten" "$(cat "$P_SKIP/.boss/journal.md")"
+check_eq "skip explore: no plan worker prompt" "0" "$(grep -c '^agent prompt .*plan-prewritten' "$HERDR_STUB_LOG" || true)"
+check_eq "skip explore: apply worker prompted" "1" "$(grep -c '^apply$' "$HERDR_STUB_LOG" || true)"
+check_eq "skip explore: no plan tab started" "0" "$(grep -c 'agent start plan-prewritten' "$HERDR_AGENT_START_LOG" || true)"
+check_eq "skip explore: final result archived" "archived" "$(jq -r '.last_result.status // empty' "$P_SKIP/.boss/state.json")"
+check_eq "skip explore: queue marks done" "done" "$(run_boss queue --project "$P_SKIP" --json | jq -r '.queue[] | select(.change=="prewritten") | .status')"
+
+new_stub_state skip-explore-incomplete
+P_SKIP_INC="$TMP/proj-skip-explore-incomplete"
+make_project "$P_SKIP_INC"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_SKIP_INC/boss.toml"
+mkdir -p "$P_SKIP_INC/openspec/changes/partial/specs/core"
+printf '# Proposal partial\n' >"$P_SKIP_INC/openspec/changes/partial/proposal.md"
+printf '# Spec\n' >"$P_SKIP_INC/openspec/changes/partial/specs/core/spec.md"
+printf -- '- [ ] 1.1 Do it\n' >"$P_SKIP_INC/openspec/changes/partial/tasks.md"
+printf -- '- [ ] partial — pending\n' >"$P_SKIP_INC/openspec/queue.md"
+out="$(HERDR_NO_DESIGN=1 run_boss run --project "$P_SKIP_INC" --once --json)"
+check_eq "skip explore: incomplete change still pauses" "artifacts_missing" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_contains "skip explore: incomplete runs planner" "exploration started for partial" "$(cat "$P_SKIP_INC/.boss/journal.md")"
+check_not_contains "skip explore: incomplete no skip journal" "exploration skipped for partial" "$(cat "$P_SKIP_INC/.boss/journal.md")"
+check_eq "skip explore: incomplete plan prompt sent" "1" "$(grep -c '^agent prompt .*plan-partial' "$HERDR_STUB_LOG" || true)"
+check_eq "skip explore: incomplete phase stays explore" "explore" "$(printf '%s' "$out" | jq -r '.phase')"
+
+# Resumed artifacts_missing request skips exploration once artifacts are present.
+new_stub_state skip-explore-resume
+P_SKIP_RESUME="$TMP/proj-skip-explore-resume"
+make_project "$P_SKIP_RESUME"
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_SKIP_RESUME/boss.toml"
+printf -- '- [ ] resumed-pre — pending\n' >"$P_SKIP_RESUME/openspec/queue.md"
+out="$(HERDR_NO_DESIGN=1 run_boss run --project "$P_SKIP_RESUME" --once --json)"
+resume_req_id="$(jq -r '.pending_request.id // empty' "$P_SKIP_RESUME/.boss/state.json")"
+check_eq "skip explore resume: initial artifacts_missing" "artifacts_missing" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "skip explore resume: initial planner ran" "1" "$(grep -c '^agent prompt .*plan-resumed-pre' "$HERDR_STUB_LOG" || true)"
+printf '# Design late\n' >"$P_SKIP_RESUME/openspec/changes/resumed-pre/design.md"
+run_boss answer "$resume_req_id" retry --project "$P_SKIP_RESUME" --json >/dev/null
+out="$(run_boss resume --project "$P_SKIP_RESUME" --once --json)"
+check_eq "skip explore resume: finishes after retry" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_contains "skip explore resume: journal skip line" "exploration skipped for resumed-pre: change artifacts already present" "$(cat "$P_SKIP_RESUME/.boss/journal.md")"
+check_eq "skip explore resume: planner still prompted once" "1" "$(grep -c '^agent prompt .*plan-resumed-pre' "$HERDR_STUB_LOG" || true)"
+check_contains "skip explore resume: planner start recorded once" "exploration started for resumed-pre" "$(cat "$P_SKIP_RESUME/.boss/journal.md")"
+check_eq "skip explore resume: request cleared" "null" "$(jq -r '.pending_request // "null"' "$P_SKIP_RESUME/.boss/state.json")"
+check_eq "skip explore resume: apply ran" "1" "$(grep -c '^apply$' "$HERDR_STUB_LOG" || true)"
+
+# Complete artifacts skip a blocked plan-runner quota; incomplete changes still wait.
+new_stub_state skip-explore-quota
+P_QSKIP="$TMP/proj-skip-explore-quota"
+make_project "$P_QSKIP" $'[quota]\npoll_s = 1' $'[roles]\nplan = "codex"\napply = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QSKIP/boss.toml"
+seed_change "$P_QSKIP" "qskip-pre"
+printf -- '- [ ] qskip-pre — pending\n' >"$P_QSKIP/openspec/queue.md"
+write_codex_quota_file "$STUB/qskip-codex/2026/12/21/rollout.jsonl" 95 20 "$((QNOW + 5000))" "$((QNOW + 7200))" "$QOBS"
+out="$(BOSS_CODEX_SESSIONS_DIR="$STUB/qskip-codex" BOSS_QUOTA_NOW="$QNOW" run_boss run --project "$P_QSKIP" --once --json)"
+check_eq "skip explore quota: complete change finishes" "finished" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_contains "skip explore quota: journal skip line" "exploration skipped for qskip-pre: change artifacts already present" "$(cat "$P_QSKIP/.boss/journal.md")"
+check_not_contains "skip explore quota: no planner run" "exploration started for qskip-pre" "$(cat "$P_QSKIP/.boss/journal.md")"
+check_not_contains "skip explore quota: no quota pause" "quota pause waiting_quota" "$(cat "$P_QSKIP/.boss/journal.md")"
+check_eq "skip explore quota: no plan worker prompt" "0" "$(grep -c '^agent prompt .*plan-qskip-pre' "$HERDR_STUB_LOG" || true)"
+check_eq "skip explore quota: apply worker prompted" "1" "$(grep -c '^apply$' "$HERDR_STUB_LOG" || true)"
+
+new_stub_state skip-explore-quota-incomplete
+P_QBLOCK="$TMP/proj-skip-explore-quota-incomplete"
+make_project "$P_QBLOCK" $'[quota]\npoll_s = 1' $'[roles]\nplan = "codex"\napply = "opencode"\nboss = "opencode"'
+sed -i 's|^command = .*|command = "echo 2 passed, 0 failed"|' "$P_QBLOCK/boss.toml"
+printf -- '- [ ] qblock-pre — pending\n' >"$P_QBLOCK/openspec/queue.md"
+write_codex_quota_file "$STUB/qblock-codex/2026/12/21/rollout.jsonl" 95 20 "$((QNOW + 5000))" "$((QNOW + 7200))" "$QOBS"
+BOSS_CODEX_SESSIONS_DIR="$STUB/qblock-codex" BOSS_QUOTA_NOW="$QNOW" \
+  run_boss run --project "$P_QBLOCK" --once --json >"$STUB/qblock.out" 2>"$STUB/qblock.err" &
+qblock_pid=$!
+wait_for_bg "skip explore quota: incomplete waits on plan quota" '[ -f "$P_QBLOCK/.boss/state.json" ] && [ "$(jq -r ".status // empty" "$P_QBLOCK/.boss/state.json")" = "waiting_quota" ]' "$qblock_pid"
+qblock_state="$(cat "$P_QBLOCK/.boss/state.json" 2>/dev/null || printf '{}')"
+check_eq "skip explore quota incomplete: provider codex" "codex" "$(printf '%s' "$qblock_state" | jq -r '.quota_wait.provider // empty')"
+check_eq "skip explore quota incomplete: wait phase explore" "explore" "$(printf '%s' "$qblock_state" | jq -r '.quota_wait.phase // empty')"
+check_contains "skip explore quota incomplete: quota pause journal" "quota pause waiting_quota (pre_start)" "$(cat "$P_QBLOCK/.boss/journal.md")"
+check_not_contains "skip explore quota incomplete: no planner run" "exploration started for qblock-pre" "$(cat "$P_QBLOCK/.boss/journal.md")"
+check_eq "skip explore quota incomplete: no plan prompt" "0" "$(grep -c '^agent prompt .*plan-qblock-pre' "$HERDR_STUB_LOG" || true)"
+run_boss stop --project "$P_QBLOCK" --json >/dev/null
+wait_bounded "$qblock_pid" 10 >/dev/null || true
 
 # --------------------------------------------------------------- result ---
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

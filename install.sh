@@ -16,6 +16,7 @@ bin_dir="$HOME/.local/bin"
 boss_skill_dirs=(
   "$opencode_dir/skills/boss"
   "$claude_dir/skills/boss"
+  "$HOME/.agents/skills/boss"
 )
 old_vision_skill_dirs=(
   "$opencode_dir/skills/vision"
@@ -25,7 +26,7 @@ boss_skill_marker=".boss-managed"
 runtime_files=(boss boss-lib.sh
   boss-apply.sh boss-status.sh boss-review.sh boss-run.sh boss-doctor.sh
   boss-model.sh boss-test.sh boss-request.sh boss-supervisor.sh)
-runtime_lib_files=(boss_model.py boss_state.py boss_quota.py)
+runtime_lib_files=(boss_model.py boss_state.py boss_quota.py boss_process.py)
 opencode_commands_dir="$opencode_dir/commands"
 opencode_agents_dir="$opencode_dir/agents"
 claude_commands_dir="$claude_dir/commands/boss"
@@ -194,7 +195,7 @@ install_runtime() {
     copy_file "$runtime_lib_src/$name" "$bin_dir/$name" 0644
   done
   # Remove runtime files from earlier installations that no longer exist.
-  for name in boss-acp boss-mission.sh boss-jobs.sh boss-waiter boss_acp.py boss_process.py; do
+  for name in boss-acp boss-mission.sh boss-jobs.sh boss-waiter boss_acp.py; do
     rm -f -- "$bin_dir/$name"
   done
   commit="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || true)"

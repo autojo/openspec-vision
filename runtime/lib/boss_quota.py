@@ -567,6 +567,10 @@ def observe_codex(config: dict, now: float, stale_s: int) -> dict:
             warnings or [f"codex quota source is missing: {root}"],
         )
 
+    # A newly touched session file may not have written a fresh rate_limits
+    # snapshot yet. Select the newest rate_limits record by its own timestamp
+    # across all candidate files, not the first file by mtime.
+    best_global = None  # (observed_epoch, mtime, path, rl, observed_at)
     for mtime, path in files:
         source = str(path)
         best = None  # (line_record, timestamp)
@@ -602,6 +606,11 @@ def observe_codex(config: dict, now: float, stale_s: int) -> dict:
         if observed_epoch is None:
             observed_epoch = mtime
         observed_at = timestamp if timestamp else iso_utc(observed_epoch)
+        candidate = (observed_epoch, mtime, str(path), rl, observed_at)
+        if best_global is None or candidate[:3] > best_global[:3]:
+            best_global = candidate
+    if best_global is not None:
+        observed_epoch, _mtime, source, rl, observed_at = best_global
         raw_windows, reached, reached_type = codex_windows_from_rate_limits(rl)
         return build_provider(
             "codex",

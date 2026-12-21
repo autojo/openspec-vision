@@ -1,3 +1,27 @@
+## 2.7.0
+
+- The explore phase now checks for complete prewritten change artifacts
+  (`proposal.md`, `specs`, `design.md`, `tasks.md`) before the plan-runner
+  quota preflight and plan worker start. Complete artifacts skip exploration,
+  log `exploration skipped`, advance directly to apply and also work when an
+  `artifacts_missing` request is retried after the operator supplies the
+  files; incomplete artifacts still run the planner and keep the
+  `artifacts_missing` pause behavior.
+- `BOSS_VERSION` is `2.7.0`.
+
+## 2.6.0
+
+- `boss queue run` starts or reconnects to a project supervisor and drains
+  the ordered queue. The Boss skill uses this entry point and is installed for
+  OpenCode, Claude Code and Codex.
+- The Herdr status tab and CLI show suite-lock waits, live test output, elapsed
+  time, quota and operator waits, and the final archived count.
+- Stop and restart track test process settlement and both locks. Waiting for
+  the project lock no longer launches competing children.
+- A verified review can continue from its saved verdict after a quota reset.
+  Projects can pre-authorize separate per-change allowances for fresh test-fix
+  and review windows.
+
 ## 2.5.0
 
 ### Added

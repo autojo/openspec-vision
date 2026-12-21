@@ -1,13 +1,29 @@
 ---
 name: boss
-description: Runs the autonomous OpenSpec change loop for a project from a short goal and visible queue. Use when the operator wants the boss to explore, apply, test, optionally review, commit and archive one small change at a time until stopped.
+description: Starts or reconnects to an autonomous OpenSpec queue run for the current project. Use when the operator asks to use Boss and work through the queue, or to inspect, stop or resume a Boss run.
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.4.0"
+  version: "2.6.0"
 ---
 
 # Boss – autonomous OpenSpec change loop
+
+## Work through the queue
+
+For “Nutze den Boss-Skill und arbeite die Queue ab” or an equivalent queue
+request, run `boss queue run --json` in the current project. Use `--project`
+when the operator names another project. Report the returned state, run ID and
+Herdr status tab. Use `boss status --json` for the active change, phase, live
+test or wait reason, and pending operator request. When Herdr is unavailable,
+report the status and the tab error from the runtime.
+
+The command starts supervision or reconnects to the existing owner. The run
+continues after the initiating chat closes, processes changes serially and
+reports `queue_drained` with the completed count. Routine transitions proceed
+without asking for approval. Report a real blocker with its specific reason
+and next action. Use `boss stop` if asked to stop and distinguish `stopping`
+from a completed stop.
 
 The boss owns one project at a time. Its inputs are the project's gitignored
 `boss.toml`, the optional short `openspec/goal.md` and the visible ordered
@@ -32,6 +48,12 @@ only. `boss status`, `boss run --json` and the journal report base and
 effective limits and window counters; a budget pause names the reached limit
 and counter and records an operator request. Per-occurrence extra rounds never
 change `[limits]` in `boss.toml`.
+
+The operator can pre-authorize fresh base-sized budget windows per change
+with `[unattended].extra_test_fix_windows` and
+`[unattended].extra_review_windows`. Both default to zero. A supervised queue
+run applies the configured allowance and shows the remaining budget. Report
+the blocker and available action when the allowance runs out.
 
 The optional `[quota]` table configures subscription quota monitoring for
 Claude Code and Codex runners: `enabled` (default true), thresholds
@@ -76,9 +98,9 @@ ever writing `~/.codex/config.toml`.
 
 - `openspec/goal.md` is an optional short stable goal. It is not a master plan.
 - `openspec/queue.md` is the visible ordered list of changes with status.
-- Operator queue items have priority. When the queue is empty and a goal
-  exists, derive one small concrete gap from the goal, record it visibly in
-  the queue, and start it without an approval gate.
+- Queue-only runs finish when the visible queue is empty. When the operator
+  requests goal-driven work, queued items still have priority and the runtime
+  can derive the next concrete change from the goal.
 - Maintain `.boss/state.json` and `.boss/journal.md` through the runtime; keep
   `boss status`, the queue and the journal truthful after every change.
 
@@ -88,42 +110,36 @@ For the active change the runtime runs:
 
 1. **Explore** — a plan worker inspects the project context and writes or
    updates the change's `proposal.md`, `design.md`, `specs/` and `tasks.md`
-   before apply starts. Do not require a master plan, milestone phases or a
+   before apply starts. When the active change already has complete proposal,
+   specs, design and tasks artifacts, the runtime skips exploration and the
+   plan quota check and advances directly to apply; incomplete artifacts still
+   require exploration. Do not require a master plan, milestone phases or a
    separate planning document.
 2. **Apply** — the apply worker in the project checkout on `boss/<change>`
    follows the OpenSpec apply workflow.
-3. **Tests** — run the configured project test command. The gate is hard: it
-   must pass with a positive executed test count. A failing, timed-out or
+3. **Tests** — the runtime owns the acceptance suite and runs the configured
+   project test command. Worker prompts do not require the full configured
+   suite; workers may run focused diagnostics. The gate is hard: it must pass
+   with a positive executed test count. A failing, timed-out or
    zero-test/unnamed-count result goes back to the applying worker with the log
-   or failure summary and is never archived.
+   or failure summary and is never archived. `suite_lock` stays operator-owned;
+   never edit `boss.toml` to change it.
 4. **Commit and optional review** — commit the tested work. If `boss.toml`
    configures a review runner, run it on the committed change; send findings
    back to the same applying worker and repeat tests, commit and review until
    clean. With no review runner configured, green tests are sufficient.
 5. **Archive and continue** — archive the change, fast-forward/merge it into
    the base branch, delete the change branch, update queue and journal, and
-   start the next change without asking for approval. Stop when the operator
-   requests it or no next concrete change can be derived.
+   start the next eligible change without asking for approval. The runtime
+   reports queue completion, a stop or a blocker through the status view.
 
 ## Supervised foreground operation
 
-Start `boss supervise --project <path>` once in a persistent Herdr tab when a
-project should keep working without repeated manual triggers. The long-lived
-foreground supervisor stays alive across child `boss run`/`boss resume`
-processes: it waits for quota resets, watches the visible queue and goal while
-idle, retries transient child crashes with bounded backoff, and automatically
-continues after an operator answer is recorded with `boss answer`. While a
-healthy supervisor is running, do not repeatedly rerun `boss run` or
-`boss resume`; the supervisor detects the recorded answer and consumes it
-itself without a manual `boss resume`. A pending unanswered request still waits
-for the operator's own decision; the supervisor never answers it.
-
-`boss stop` stops both the child loop and the supervisor and prevents restart;
-use it when the operator wants the project to stop. `boss run` remains a
-foreground one-shot loop, and `boss dispatch` is a one-shot manual apply start
-that does not supervise later phases. Use `boss supervise` for unattended
-progress and report its status, waiting request, retries or clean stop from the
-journal and `boss status`.
+For an explicit request to keep watching future queue or goal work, use
+`boss supervise --project <path>` in a persistent Herdr tab. `boss run` is a
+foreground loop, and `boss dispatch` is a one-shot manual apply start.
+Supervisors retry transient failures within the runtime's retry budget and
+automatically continue after quota reset or a recorded operator answer.
 
 ## Stop, resume, recovery and quota waiting
 
@@ -134,19 +150,25 @@ restart reads `.boss/state.json`, checks the recorded branch, and resumes the
 same active change at its recorded phase instead of creating a duplicate. A
 project-scoped run lock prevents two boss processes from driving one project.
 
-For OpenCode workers the runtime records and backfills the OpenCode session id
-and waits on that session's timing record before advancing; Herdr's `idle`
-status alone is not a settlement signal for a real OpenCode runtime. If the
-worker cannot be bound to a readable session, pause with
-`worker_settle_unavailable` instead of starting the test gate concurrently.
-Stub environments without an OpenCode session API keep the Herdr fallback.
+For OpenCode workers the runtime records and backfills the OpenCode session
+id, waits for an idle session with no running background job before prompting,
+and settles a turn only after the prompt was delivered, an idle marker
+occurred after delivery, the session is inactive and no session-owned
+background job is running. Herdr's `idle` status and raw busy/idle timestamps
+alone are not settlement signals for a real OpenCode runtime. A background job
+outliving execution keeps the turn open until the job clears and a later idle
+marker arrives. Unreadable evidence pauses with `worker_settle_unavailable`
+and timeout with `worker_settle_timeout`; status, journal and operator requests
+show the last evidence. Stub environments without an OpenCode session API keep
+the Herdr fallback.
 
 ## Operator requests
 
-When `boss run`, `boss status` or `boss request` reports a pending operator request,
-present the request id, stop kind, reason and all tailored choices to the
-operator together with the exact `boss answer <id> <choice>
-[--extra-rounds <n>]` and `boss resume` commands. Wait for the operator's own decision.
+When the runtime reports a pending operator request, show the ID, stop kind,
+reason and all tailored choices with the exact `boss answer <id> <choice>`
+command and any required `--extra-rounds <n>` argument. A healthy supervisor
+consumes the recorded answer. For an unsupervised run, give the explicit
+`boss resume` command as well. Wait for the operator's own decision.
 
 - Never answer a request on the operator's behalf, and never choose or record
   a default without the operator's own decision.
@@ -160,7 +182,7 @@ operator together with the exact `boss answer <id> <choice>
 - Other actionable stops (`prompt_failed`, `worker_settle_unavailable`,
   `worker_settle_timeout`, `model_mismatch`, `dirty_workspace`,
   `snapshot_error`, `archive_failed`, `artifacts_missing`,
-  `review_unverifiable`) offer `retry` and `inspect`.
+  `review_unverifiable`, `test_recovery_required`) offer `retry` and `inspect`.
 - `boss answer` validates and records the decision atomically without starting
   work or changing `boss.toml`. An explicit `boss resume` consumes the recorded
   answer: `continue` and `continue-extra` dispatch the stored failure or

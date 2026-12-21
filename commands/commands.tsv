@@ -1,10 +1,10 @@
 init	Create a project-local gitignored boss.toml template	Run `boss init $ARGUMENTS` and summarize the generated project configuration for the user. On error, report the error message from stderr.
 run	Start or resume the autonomous OpenSpec change loop	Run `boss run $ARGUMENTS` and summarize the loop result JSON for the user (status, active change, phase, archived changes). On error, report the error message from stderr.
-stop	Stop the autonomous loop at the next safe boundary	Run `boss stop $ARGUMENTS` and summarize the stop result for the user. On error, report the error message from stderr.
+stop	Stop the autonomous loop at the next safe boundary	Run `boss stop $ARGUMENTS` and report whether it is still stopping or the project is already paused. Use `boss status` to confirm shutdown. On error, report the error message from stderr.
 resume	Resume a paused or stopped autonomous loop	Run `boss resume $ARGUMENTS` and summarize the loop result JSON for the user. On error, report the error message from stderr.
 status	Show the active change, phase, branch, worker, tests, review, queue and journal	Run `boss status $ARGUMENTS` and summarize the project state for the user. On error, report the error message from stderr.
 supervise	Run the long-lived foreground supervisor for a project	Run `boss supervise $ARGUMENTS` in a persistent foreground tab and summarize the supervisor lifecycle; this command stays alive until stopped. On error, report the error message from stderr.
-queue	View or edit the project change queue	Run `boss queue $ARGUMENTS` and summarize the queue for the user. On error, report the error message from stderr.
+queue	View, edit or run the project change queue	Run `boss queue $ARGUMENTS`. For `run`, report the actual run state and Herdr status tab or tab error. For other subcommands, summarize the queue. On error, report the runtime error.
 goal	Show or set the optional short project goal	Run `boss goal $ARGUMENTS` and summarize the goal for the user. On error, report the error message from stderr.
 journal	Append to or view the project loop journal	Run `boss journal $ARGUMENTS` and summarize the journal for the user. On error, report the error message from stderr.
 dispatch	Start the apply of one OpenSpec change in the project checkout	Run `boss dispatch $ARGUMENTS` and summarize the result JSON for the user (change, runner, agent, model, pane/tab). On error, report the error message from stderr.

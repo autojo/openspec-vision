@@ -4,7 +4,7 @@
 
 status_build_json() {
   local project="$1" cfg state queue goal journal_file journal_text journal_tail active_change next_change derived quota_json limits_json
-  local effective_limits_json budget_overrides_json supervisor_json
+  local effective_limits_json budget_overrides_json supervisor_json test_json="null" state_dir supervisor_mode view="null"
   cfg="$(config_json "$project")" || return 1
   limits_json="$(config_limits_json "$project" "$cfg")" || return 1
   state="$(state_read_json "$project")"
@@ -12,6 +12,16 @@ status_build_json() {
   budget_overrides_json="$(printf '%s' "$state" | jq -c '.budget_overrides // {}')"
   supervisor_json="$(supervisor_overview_json "$project" 2>/dev/null || printf '{}')"
   [ -n "$supervisor_json" ] || supervisor_json='{}'
+  supervisor_mode="$(jq -r '.mode // ""' <<<"$supervisor_json")"
+  state_dir="$(state_dir_for "$project")"
+  if [ -f "$state_dir/test-operation.json" ]; then
+    test_json="$(jq -c 'objects' "$state_dir/test-operation.json" 2>/dev/null)" || test_json=null
+    [ -n "$test_json" ] || test_json=null
+  fi
+  if [ -f "$state_dir/queue-view.json" ]; then
+    view="$(jq -c 'objects' "$state_dir/queue-view.json" 2>/dev/null)" || view=null
+    [ -n "$view" ] || view=null
+  fi
   queue="$(queue_list_json "$project")"
   goal="$(goal_text_of "$project")"
   journal_file="$(journal_file_for "$project")"
@@ -25,23 +35,27 @@ status_build_json() {
   active_change="$(printf '%s' "$state" | jq -r '.active_change // .active.change // .change // empty')"
   next_change="$(printf '%s' "$queue" | jq -r --arg a "$active_change" '
     [ .[] | select(.change != $a) | select(.status == "pending" or .status == "active") | .change ] | .[0] // empty')"
-  if [ -z "$next_change" ] && [ -z "$active_change" ] && [ -n "$goal" ]; then
+  if [ "$supervisor_mode" != "queue" ] && [ -z "$next_change" ] && [ -z "$active_change" ] && [ -n "$goal" ]; then
     derived="$(goal_derived_change "$project")"
     next_change="$derived"
   fi
-  if [ -z "$next_change" ]; then
+  if [ "$supervisor_mode" != "queue" ] && [ -z "$next_change" ]; then
     next_change="$(printf '%s' "$state" | jq -r --arg a "$active_change" '
       if (.next_change // "") != "" and (.next_change // "") != $a then .next_change else empty end')"
   fi
-  local lock_held=false
-  run_lock_held "$project" && lock_held=true
+  local lock_held=false lock_owner=null stopping=false
+  if run_lock_held "$project"; then
+    lock_held=true
+    lock_owner="$(run_lock_owner "$project")" || lock_owner=null
+    [ ! -f "$(stop_file_for "$project")" ] || stopping=true
+  fi
   jq -nc --arg project "$project" --argjson cfg "$cfg" --argjson s "$state" \
     --argjson queue "$queue" --arg goal "$goal" --arg journal_text "$journal_text" \
     --arg journal_tail "$journal_tail" --arg next_change "$next_change" \
-    --argjson lock_held "$lock_held" --argjson quota "$quota_json" \
+    --argjson lock_held "$lock_held" --argjson lock_owner "$lock_owner" --argjson stopping "$stopping" --argjson quota "$quota_json" \
     --argjson limits "$limits_json" --argjson effective_limits "$effective_limits_json" \
     --argjson budget_overrides "$budget_overrides_json" \
-    --argjson supervisor "$supervisor_json" '
+    --argjson supervisor "$supervisor_json" --argjson view "$view" --argjson test "$test_json" --argjson now "$(date +%s)" '
     ($s.active_change // $s.active.change // $s.change // null) as $active
     | ($s.phase // $s.active.phase // null) as $phase
     | ($s.branch // $s.active.branch // null) as $branch
@@ -49,22 +63,48 @@ status_build_json() {
     | ($s.last_test // $s.active.last_test // null) as $last_test
     | ($s.last_review // $s.active.last_review // null) as $last_review
     | ($s.status // (if $active == null then "idle" else "active" end)) as $status
+    | (if $lock_held and $test.change == $active and $phase == "test" and
+          ($test.status == "running" or $test.status == "waiting_suite_lock" or $test.status == "stopping")
+       then $test + {elapsed_s: (if $test.started_epoch then [$now - $test.started_epoch, 0] | max else null end)}
+       else null end) as $test_now
+    | (if $stopping or $supervisor.status == "stopping" then "stopping"
+       elif $supervisor.status == "waiting_run_lock" then "waiting_run_lock"
+       elif $test_now != null then
+         if $test_now.status == "running" then "tests_running" else $test_now.status end
+       elif $s.pending_request != null then "waiting_request"
+       elif ($quota.waiting_quota // false) then "waiting_quota"
+       elif $supervisor.status == "backoff" then "backoff"
+       elif ($lock_held or $supervisor.live) and $phase != null then $phase
+       elif $supervisor.mode == "queue" and
+         (["queue_drained", "stopped", "failed", "stale"] | index($supervisor.status)) != null then $supervisor.status
+       else $status end) as $activity
     | {
         project: $project,
-        status: $status,
+        status: (if $stopping or $supervisor.status == "stopping" then "stopping" else $status end),
         paused: ($s.paused // false),
         stop_requested: ($s.stop_requested // false),
         active_change: $active,
         phase: $phase,
         branch: $branch,
+        activity: $activity,
+        current_test: $test_now,
+        queue_run: (if $supervisor.mode == "queue" then
+          {id: $supervisor.run_id, archived_count:
+           (if $s.queue_run.id == $supervisor.run_id then ($s.queue_run.archived | length)
+            else ($supervisor.archived_count // 0) end)}
+          else null end),
+        status_tab: (if $view.run_id == $supervisor.run_id then $view else null end),
         base_branch: ($s.base_branch // $s.active.base_branch // null),
         worker: $worker,
         last_test: $last_test,
         last_review: $last_review,
         last_result: ($s.last_result // null),
+        settle_diagnostic: ($s.settle_diagnostic // null),
         model: ($s.model // $worker.model // null),
         limits: $limits,
         effective_limits: $effective_limits,
+        unattended: $cfg.unattended,
+        unattended_budget: ($s.unattended_budget // null),
         budget_overrides: $budget_overrides,
         budgets: {
           apply_fix_rounds: ($s.apply_fix_rounds // 0),
@@ -96,7 +136,7 @@ status_build_json() {
           boss: (($cfg.roles // {}).boss // null)
         },
         runners: ($cfg.runners // {}),
-        lock: {path: ($project + "/.boss/run.lock"), held: $lock_held},
+        lock: {path: ($project + "/.boss/run.lock"), held: $lock_held, owner_pid: $lock_owner},
         started_at: ($s.started_at // null),
         updated_at: ($s.updated_at // null)
       }'
@@ -122,11 +162,19 @@ cmd_status() {
   fi
   printf 'project: %s\n' "$project"
   printf '%s\n' "$out" | jq -r '
+    def sval: if . == null then "?" else tostring end;
     "status: \(.status)" +
     (if .paused then " (paused)" else "" end),
     "active change: \(.active_change // "-")",
     "phase: \(.phase // "-")",
     "branch: \(.branch // "-")",
+    (if .current_test.status == "waiting_suite_lock" then
+       "test: waiting for suite lock (owner \(.current_test.holder.project // "unknown"), pid \(.current_test.holder.pid // "unknown"))"
+     elif .current_test != null then
+       "test: \(.current_test.status) (\(.current_test.elapsed_s // 0)s elapsed, timeout \(.current_test.timeout_s)s)",
+       "test log: \(.current_test.log)"
+     else empty end),
+    (if .activity == "queue_drained" then "queue drained: \(.queue_run.archived_count) archived" else empty end),
     (if .worker != null then
       if (.worker | type) == "string" then "worker: \(.worker)"
       else "worker: \(.worker.role // "?") \(.worker.runner // "?") [\(.worker.kind // "?")] agent=\(.worker.agent // "-") state=\(.worker.state // "-") model=\(.worker.model_status // .worker.model.status // "unknown")" end
@@ -141,11 +189,18 @@ cmd_status() {
         (if .last_review.model then " by \(.last_review.model)" else "" end) +
         (if (.last_review.model_status // "") != "" then " (\(.last_review.model_status))" else "" end) end
      else "last review: -" end),
+    (if .settle_diagnostic != null then
+       (.settle_diagnostic) as $sd
+       | "worker settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) delivered_at=\($sd.delivered_at | sval) idle_at=\($sd.idle_at | sval) busy=\($sd.busy | sval) idle=\($sd.idle | sval)"
+     else empty end),
     "limits: max_apply_fix_rounds=\(.limits.max_apply_fix_rounds // 3) max_review_rounds=\(.limits.max_review_rounds // 5)",
     "effective limits: max_apply_fix_rounds=\(.effective_limits.max_apply_fix_rounds // 3) max_review_rounds=\(.effective_limits.max_review_rounds // 5)",
     (.budget_overrides // {} | to_entries[] |
       "budget override \(.key): base=\(.value.base_limit // "?") extra=\(.value.extra_rounds // 0) effective=\(.value.effective_limit // "?") source=\(.value.source // "continue-extra") request=\(.value.request_id // "-")"),
     "budget window: test-fix \(.budgets.apply_fix_rounds // 0)/\(.budgets.max_apply_fix_rounds // 3), review \(.budgets.review_window_rounds // 0)/\(.budgets.max_review_rounds // 5)",
+    (if .unattended_budget then .unattended_budget |
+      "extra windows used: test-fix \(.used.extra_test_fix_windows // 0)/\(.allowance.extra_test_fix_windows), review \(.used.extra_review_windows // 0)/\(.allowance.extra_review_windows)"
+     else empty end),
     (if (.supervisor // {}) != {} then
        (.supervisor // {}) as $sup
        | "supervisor: \($sup.status // "stopped")" +
@@ -157,6 +212,7 @@ cmd_status() {
           else "" end) +
          (if ($sup.child_outcome // null) != null then " child_outcome=\($sup.child_outcome)" else "" end) +
          (if ($sup.waiting_request_id // null) != null then " waiting_request=\($sup.waiting_request_id)" else "" end) +
+         (if $sup.status == "waiting_run_lock" then " owner_pid=\(.lock.owner_pid // "unknown")" else "" end) +
          (if ($sup.retry_attempt // 0) > 0 then " retry=\($sup.retry_attempt)" else "" end) +
          (if ($sup.next_retry_at // null) != null then " next_retry=\($sup.next_retry_at)" else "" end) +
          (if ($sup.last_error // null) != null then " error=\($sup.last_error)" else "" end) +
@@ -212,11 +268,110 @@ cmd_status() {
      else "journal: (empty)" end)'
 }
 
+queue_view_open() {
+  local project="$1" run_id="$2" state_dir view tab pane created workspace command tmp
+  command -v herdr >/dev/null 2>&1 || { printf 'Herdr is unavailable\n' >&2; return 1; }
+  state_dir="$(state_dir_for "$project")"
+  if [ -f "$state_dir/queue-view.json" ]; then
+    view="$(jq -c --arg id "$run_id" 'select(.run_id == $id)' "$state_dir/queue-view.json" 2>/dev/null)" || view=""
+    tab="$(jq -r '.tab_id // empty' <<<"$view")"
+    if [ -n "$tab" ] && herdr_raw tab get "$tab" >/dev/null; then
+      printf '%s\n' "$view"
+      return 0
+    fi
+  fi
+  workspace="$(ensure_workspace "$project" "${project##*/}")" || return 1
+  created="$(herdr_json tab create --workspace "$workspace" --cwd "$project" --label "Boss queue" --no-focus)" || return 1
+  tab="$(jq -r '.tab.tab_id // empty' <<<"$created")"
+  pane="$(jq -r '.root_pane.pane_id // empty' <<<"$created")"
+  [ -n "$tab" ] && [ -n "$pane" ] || die_json "queue_view_failed" "Herdr did not return a tab and pane for $project"
+  printf -v command '%q ' bash "$BOSS_RUNTIME_BIN" __queue-view-watch "$project" "$run_id" "$tab"
+  if ! view="$(herdr_raw pane run "$pane" "$command")"; then
+    printf '%s\n' "$view" >&2
+    herdr_raw tab close "$tab" >/dev/null || true
+    return 1
+  fi
+  view="$(jq -nc --arg id "$run_id" --arg tab "$tab" --arg pane "$pane" --arg workspace "$workspace" '
+    {status:"available", run_id:$id, tab_id:$tab, pane_id:$pane, workspace_id:$workspace, label:"Boss queue"}')"
+  tmp="$(mktemp "$state_dir/queue-view.XXXXXX")" || return 1
+  printf '%s\n' "$view" >"$tmp" && mv "$tmp" "$state_dir/queue-view.json" || return 1
+  printf '%s\n' "$view"
+}
+
+queue_watch_render() {
+  jq -r '
+    def sval: if . == null then "?" else tostring end;
+    "Boss queue · \(.project)",
+    (if .activity == "queue_drained" then "Queue drained · \(.queue_run.archived_count) archived"
+     else "\(.activity) · \(.queue_run.archived_count // 0) archived" end),
+    (if .active_change then "  \(.active_change) · \(.phase)" else empty end),
+    (if .next_change then "Next: \(.next_change)" else empty end),
+    (if .activity == "waiting_run_lock" then "Project lock owner: \(.lock.owner_pid // "unknown")" else empty end),
+    (if .activity == "waiting_quota" then "Quota resumes at \(.resume_at_iso // .resume_at // "unknown")" else empty end),
+    (if .pending_request then "Request \(.pending_request.id): \(.pending_request.reason)" else empty end),
+    (if .settle_diagnostic then
+       (.settle_diagnostic) as $sd
+       | "Settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) idle_at=\($sd.idle_at | sval)"
+     else empty end),
+    (if .supervisor.last_error then "Detail: \(.supervisor.last_error)" else empty end),
+    (if .current_test.status == "waiting_suite_lock" then
+      "Suite owner: \(.current_test.holder.project // "unknown") (pid \(.current_test.holder.pid // "unknown"))"
+     elif .current_test then
+      "Test · \(.current_test.elapsed_s // 0)s elapsed · timeout \(.current_test.timeout_s)s", "Log: \(.current_test.log)"
+     else empty end)' <<<"$1"
+}
+
+queue_view_watch() {
+  local project="$1" run_id="$2" tab="$3" status activity previous="" log
+  trap 'exit 0' INT TERM HUP
+  while :; do
+    status="$(status_build_json "$project")" || return 1
+    [ "$(jq -r '.queue_run.id // ""' <<<"$status")" = "$run_id" ] || return 0
+    activity="$(jq -r '.activity' <<<"$status")"
+    if [ "$activity" != "$previous" ]; then
+      herdr_raw tab rename "$tab" "Boss · ${activity//_/ }" >/dev/null || true
+      previous="$activity"
+    fi
+    [ ! -t 1 ] || printf '\033[H\033[2J'
+    queue_watch_render "$status"
+    log="$(jq -r '.current_test.log // ""' <<<"$status")"
+    if [ -f "$log" ]; then printf '\n'; tail -n 10 -- "$log"; fi
+    case "$activity" in queue_drained|stopped|failed|stale) return 0 ;; esac
+    sleep 1
+  done
+}
+
+queue_start() {
+  local project="$1" json_only="$2" result run_id view
+  git_repo_check "$project"
+  resolve_role_runner "$project" apply "" >/dev/null || return 1
+  config_limits_json "$project" >/dev/null || return 1
+  result="$(python3 "$(boss_process_py)" start-queue "$project" "$BOSS_RUNTIME_BIN" 8)" ||
+    die_json "queue_start_failed" "cannot launch the queue supervisor for $project"
+  run_id="$(jq -r '.run_id // empty' <<<"$result")"
+  if [ -n "$run_id" ]; then
+    view="$(python3 "$(boss_process_py)" queue-view "$project" "$BOSS_RUNTIME_BIN" "$run_id")" ||
+      view='{"status":"unavailable","reason":"could not open the Herdr status tab"}'
+    result="$(jq -c --argjson view "$view" '. + {status_tab:$view}' <<<"$result")" || return 1
+  fi
+  if [ "$json_only" -eq 1 ]; then
+    printf '%s\n' "$result"
+  else
+    jq -r '"queue: \(.status) (\(.action), mode=\(.mode // "-"))" +
+      (if .run_id then " run=\(.run_id)" else "" end) +
+      (if .waiting_request_id then " request=\(.waiting_request_id)" else "" end) +
+      (if .status_tab.tab_id then " tab=\(.status_tab.tab_id)"
+       elif .status_tab then " tab unavailable: \(.status_tab.reason)" else "" end) +
+      (if .log then " log=\(.log)" else "" end)' <<<"$result"
+  fi
+  jq -e '.action != "failed" and .status != "failed"' <<<"$result" >/dev/null
+}
+
 cmd_queue() {
   local sub="" project_name="" json_only=0 arg project
   if [ $# -gt 0 ]; then
     case "$1" in
-      list|next|add|remove|set) sub="$1"; shift ;;
+      list|next|add|remove|set|run) sub="$1"; shift ;;
     esac
   fi
   [ -n "$sub" ] || sub="list"
@@ -234,6 +389,11 @@ cmd_queue() {
   done
   project="$(resolve_project "$project_name")"
   case "$sub" in
+    run)
+      [ -z "$add_change" ] || usage_error "usage: boss queue run [--project <path>] [--json]"
+      queue_start "$project" "$json_only"
+      return
+      ;;
     add)
       [ -n "$add_change" ] || usage_error "usage: boss queue add <change> [--status pending|done|active]"
       queue_add_change "$project" "$add_change" "$add_status" >/dev/null

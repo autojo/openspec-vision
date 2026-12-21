@@ -60,7 +60,7 @@ Usage:
   boss supervise [--project <path>]
   boss request [--project <path>] [--json]
   boss answer <id> <choice> [--extra-rounds <n>] [--project <path>] [--json]
-  boss queue [list|next|add <change>|remove <change>] [--project <path>] [--json]
+  boss queue [list|next|add <change>|remove <change>|run] [--project <path>] [--json]
   boss goal [show|set <text>] [--project <path>] [--json]
   boss journal [--project <path>] [--json] [--tail <n>] [<text>]
   boss dispatch <change> [--project <path>] [--runner <name>] [--note <text>] [--no-wait]
@@ -180,6 +180,10 @@ cmd_init() {
     printf '# [limits]\n'
     printf '# max_apply_fix_rounds = 3\n'
     printf '# max_review_rounds = 5\n\n'
+    printf '# Optional extra budget windows per change in a supervised queue run:\n'
+    printf '# [unattended]\n'
+    printf '# extra_test_fix_windows = 0\n'
+    printf '# extra_review_windows = 0\n\n'
     detect_test_cmd_init "$project"
   } >"$config" || die_json "config_write" "cannot write $config"
   ensure_project_ignores "$project"
@@ -251,6 +255,8 @@ main() {
     request) shift; cmd_request "$@" ;;
     answer) shift; cmd_answer "$@" ;;
     queue) shift; cmd_queue "$@" ;;
+    __queue-view-open) shift; queue_view_open "$@" ;;
+    __queue-view-watch) shift; queue_view_watch "$@" ;;
     goal) shift; cmd_goal "$@" ;;
     journal) shift; cmd_journal "$@" ;;
     dispatch) shift; cmd_dispatch "$@" ;;

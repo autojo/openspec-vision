@@ -1,9 +1,9 @@
 ---
 name: "Boss: Queue"
-description: "View or edit the project change queue"
+description: "View, edit or run the project change queue"
 allowed-tools: Bash(boss:*)
 category: "Boss"
 tags: ["boss", "workflow"]
 ---
 
-Run `boss queue $ARGUMENTS` and summarize the queue for the user. On error, report the error message from stderr.
+Run `boss queue $ARGUMENTS`. For `run`, report the actual run state and Herdr status tab or tab error. For other subcommands, summarize the queue. On error, report the runtime error.

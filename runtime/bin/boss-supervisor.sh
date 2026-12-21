@@ -5,7 +5,6 @@
 SUPERVISOR_LOCK_HELD=0
 BOSS_SUPERVISOR_LOCK_PROJECT=""
 BOSS_SUPERVISOR_TRAP_PROJECT=""
-BOSS_SUPERVISOR_CHILD_PID=""
 
 supervisor_lock_path_for() { printf '%s/.boss/supervisor.lock\n' "$1"; }
 supervisor_state_file_for() { printf '%s/.boss/supervisor.json\n' "$1"; }
@@ -17,7 +16,7 @@ supervisor_lock_acquire() {
   lock="$(supervisor_lock_path_for "$project")"
   mkdir -p "$(dirname "$lock")" 2>/dev/null || true
   if command -v flock >/dev/null 2>&1; then
-    exec 7>"$lock" || die_json "supervisor_lock_unavailable" "cannot open supervisor lock $lock"
+    exec 7<>"$lock" || die_json "supervisor_lock_unavailable" "cannot open supervisor lock $lock"
     if ! flock -n 7 2>/dev/null; then
       exec 7>&- || true
       die_json "supervisor_locked" "another boss supervisor holds the lock for $project"
@@ -144,7 +143,8 @@ supervisor_overview_json() {
   recorded="$(printf '%s' "$raw" | jq -r '.status // "stopped"' 2>/dev/null || printf stopped)"
   if [ "$live" = "true" ]; then
     status="$recorded"
-  elif [ "$recorded" = "stopped" ] || [ "$recorded" = "failed" ]; then
+    if supervisor_stop_requested "$project" "$(jq -r '.stop_baseline // ""' <<<"$raw")"; then status="stopping"; fi
+  elif [ "$recorded" = "stopped" ] || [ "$recorded" = "failed" ] || [ "$recorded" = "queue_drained" ]; then
     status="$recorded"
   else
     status="stale"
@@ -164,8 +164,20 @@ supervisor_overview_json() {
 }
 
 supervisor_stop_requested() {
-  local project="$1"
-  [ -f "$(supervisor_stop_file_for "$project")" ]
+  local project="$1" baseline="${2-${BOSS_SUPERVISOR_STOP_BASELINE:-}}" token
+  token="$(supervisor_stop_token "$project")"
+  [ -n "$token" ] && [ "$token" != "$baseline" ]
+}
+
+supervisor_stop_token() {
+  cat "$(supervisor_stop_file_for "$1")" 2>/dev/null || true
+}
+
+supervisor_record_stop() {
+  local file tmp
+  file="$(supervisor_stop_file_for "$1")"
+  tmp="$(mktemp "${file}.XXXXXX")" || return 1
+  printf '%s-%s-%s\n' "$(now_ms)" "$$" "$RANDOM" >"$tmp" && mv "$tmp" "$file"
 }
 
 supervisor_sleep_ms() {
@@ -219,14 +231,34 @@ supervisor_extract_result_json() {
   printf '%s\n' "$json"
 }
 
+supervisor_report_lock_wait() {
+  local project="$1" already_logged="$2" pid
+  pid="$(run_lock_owner "$project")" || pid=null
+  supervisor_state_update "$project" '
+    .status = "waiting_run_lock" | .child_pid = null | .child_mode = null
+    | .waiting_request_id = null | .next_retry_at = null
+    | .lock_owner_pid = $pid | .last_error = "run_locked" | .updated_at = $at
+  ' --argjson pid "$pid" --arg at "$(now_iso)" || true
+  [ "$already_logged" -eq 0 ] || return 0
+  journal_append "$project" "supervisor waiting for the project run lock (run_locked)"
+  supervisor_log_append "$project" "waiting for run lock (owner pid ${pid/null/unknown})"
+}
+
 supervisor_signal_stop() {
-  local project="${BOSS_SUPERVISOR_TRAP_PROJECT:-}"
-  if [ -n "$project" ]; then
-    printf '%s\n' "$(now_iso)" >"$(supervisor_stop_file_for "$project")" 2>/dev/null || true
-  fi
-  if [ -n "${BOSS_SUPERVISOR_CHILD_PID:-}" ] && kill -0 "$BOSS_SUPERVISOR_CHILD_PID" 2>/dev/null; then
-    kill -TERM "$BOSS_SUPERVISOR_CHILD_PID" 2>/dev/null || true
-  fi
+  cmd_stop --project "$BOSS_SUPERVISOR_TRAP_PROJECT" >/dev/null
+}
+
+supervisor_finish_stop() {
+  local project="$1"
+  # A child can exit before a test descendant releases the inherited run
+  # lock. Keep reporting stopping until the project owner has settled.
+  while run_lock_held "$project"; do sleep 0.1; done
+  supervisor_state_update "$project" '
+    .status = "stopped" | .child_pid = null | .waiting_request_id = null
+    | .child_mode = null | .next_retry_at = null | .stop_reason = "operator_stop" | .updated_at = $at
+  ' --arg at "$(now_iso)" || return 1
+  journal_append "$project" "supervisor stopped (operator_stop)"
+  supervisor_log_append "$project" "supervisor stopped operator_stop"
 }
 
 supervisor_child_failure_retry() {
@@ -265,7 +297,9 @@ cmd_supervise() {
   local mode out_file err_file child_pid child_rc result_json result_outcome
   local err_tail err_text retry_attempt=0 wait_logged_id="" idle_logged=0 lock_wait_logged=0
   local poll_ms retry_base_ms retry_max_ms max_retries delay next_override at
-  local child_outcome child_mode child_started_ms
+  local child_outcome child_mode child_started_ms supervision_mode="continuous"
+  local queue_run_id="${BOSS_QUEUE_LAUNCH_ID:-}"
+  [ -z "$queue_run_id" ] || supervision_mode="queue"
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
@@ -276,6 +310,7 @@ cmd_supervise() {
     esac
   done
   project="$(resolve_project "$project_name")"
+  export BOSS_SUPERVISOR_STOP_BASELINE="${BOSS_SUPERVISOR_STOP_BASELINE-$(supervisor_stop_token "$project")}"
   local raw_poll="${BOSS_SUPERVISOR_POLL_MS:-1000}"
   local raw_base="${BOSS_SUPERVISOR_RETRY_BASE_MS:-1000}"
   local raw_max="${BOSS_SUPERVISOR_RETRY_MAX_MS:-60000}"
@@ -290,27 +325,24 @@ cmd_supervise() {
   BOSS_SUPERVISOR_TRAP_PROJECT="$project"
   BOSS_RUNTIME_BIN="${BOSS_RUNTIME_BIN:-}"
   [ -n "$BOSS_RUNTIME_BIN" ] || BOSS_RUNTIME_BIN="boss"
-  rm -f "$(supervisor_stop_file_for "$project")" 2>/dev/null || true
   at="$(now_iso)"
   supervisor_state_update "$project" '
-    . = {status: "running", pid: $pid, started_at: $at, updated_at: $at,
+    . = {status: "running", mode: $mode, run_id: (if $id == "" then null else $id end),
+         launch_id: (if $launch == "" then null else $launch end), stop_baseline: $stop,
+         pid: $pid, started_at: $at, updated_at: $at,
          child_pid: null, child_mode: null, child_outcome: null, child_exit_code: null,
          waiting_request_id: null, retry_attempt: 0, next_retry_at: null,
          last_error: null, stop_reason: null}
-  ' --argjson pid "$$" --arg at "$at" || { supervisor_lock_release "$project"; exit 1; }
+  ' --argjson pid "$$" --arg at "$at" --arg mode "$supervision_mode" --arg id "$queue_run_id" \
+    --arg launch "${BOSS_QUEUE_START_ID:-}" --arg stop "$BOSS_SUPERVISOR_STOP_BASELINE" ||
+    { supervisor_lock_release "$project"; exit 1; }
   journal_append "$project" "supervisor started (pid $$)"
   supervisor_log_append "$project" "supervisor started pid=$$ project=$project"
   trap 'supervisor_signal_stop' INT TERM HUP
   while :; do
     if supervisor_stop_requested "$project"; then
-      at="$(now_iso)"
-      supervisor_state_update "$project" '
-        .status = "stopped" | .child_pid = null | .waiting_request_id = null
-        | .child_mode = null | .next_retry_at = null | .stop_reason = "operator_stop" | .updated_at = $at
-      ' --arg at "$at" 2>/dev/null || true
-      journal_append "$project" "supervisor stopped (operator_stop)"
-      supervisor_log_append "$project" "supervisor stopped operator_stop"
-      return 0
+      supervisor_finish_stop "$project"
+      return $?
     fi
     state="$(state_read_json "$project")"
     pending="$(printf '%s' "$state" | jq -c '.pending_request // null' 2>/dev/null || printf 'null')"
@@ -319,13 +351,6 @@ cmd_supervise() {
       pending_id="$(printf '%s' "$pending" | jq -r '.id // empty' 2>/dev/null || true)"
       answer_present="$(printf '%s' "$pending" | jq -r '(.answer // null) != null' 2>/dev/null || printf false)"
       if [ "$pending_status" = "answered" ] || [ "$answer_present" = "true" ]; then
-        at="$(now_iso)"
-        supervisor_state_update "$project" '
-          .status = "running" | .child_mode = "resume" | .waiting_request_id = $id
-          | .child_pid = null | .next_retry_at = null | .last_error = null | .updated_at = $at
-        ' --arg id "$pending_id" --arg at "$at" 2>/dev/null || true
-        journal_append "$project" "supervisor detected answer for operator request $pending_id; starting boss resume automatically"
-        supervisor_log_append "$project" "answer detected for request $pending_id; launching boss resume"
         mode="resume"
         wait_logged_id=""
         idle_logged=0
@@ -346,13 +371,7 @@ cmd_supervise() {
       fi
     else
       wait_logged_id=""
-      if supervisor_has_work "$project" "$state"; then
-        at="$(now_iso)"
-        supervisor_state_update "$project" '
-          .status = "running" | .child_mode = "run" | .waiting_request_id = null
-          | .child_pid = null | .next_retry_at = null
-          | .last_error = (if $keep_lock then .last_error else null end) | .updated_at = $at
-        ' --argjson keep_lock "$([ "$lock_wait_logged" -eq 1 ] && printf true || printf false)" --arg at "$at" 2>/dev/null || true
+      if [ "$supervision_mode" = "queue" ] || supervisor_has_work "$project" "$state"; then
         idle_logged=0
         mode="run"
       else
@@ -371,29 +390,52 @@ cmd_supervise() {
       fi
     fi
 
+    if run_lock_held "$project"; then
+      if [ "$lock_wait_logged" -eq 0 ]; then
+        supervisor_report_lock_wait "$project" 0
+        lock_wait_logged=1
+      fi
+      supervisor_sleep_ms "$project" "$poll_ms"
+      continue
+    fi
+    supervisor_stop_requested "$project" && continue
+    if [ "$mode" = "resume" ]; then
+      journal_append "$project" "supervisor detected answer for operator request $pending_id; starting boss resume automatically"
+      supervisor_log_append "$project" "answer detected for request $pending_id; launching boss resume"
+    fi
     out_file="$(mktemp "${TMPDIR:-/tmp}/boss-supervisor-out.XXXXXX" 2>/dev/null || mktemp)" || out_file="/dev/null"
     err_file="$(mktemp "${TMPDIR:-/tmp}/boss-supervisor-err.XXXXXX" 2>/dev/null || mktemp)" || err_file="/dev/null"
     child_started_ms="$(now_ms)"
-    if [ "$mode" = "resume" ]; then
-      bash "$BOSS_RUNTIME_BIN" resume --project "$project" --json >"$out_file" 2>"$err_file" 7>&- 8>&- 9>&- &
-    else
-      bash "$BOSS_RUNTIME_BIN" run --project "$project" --json >"$out_file" 2>"$err_file" 7>&- 8>&- 9>&- &
-    fi
+    BOSS_SUPERVISED=1 BOSS_QUEUE_RUN_ID="$queue_run_id" \
+      python3 "$(boss_process_py)" supervisor-child "$BOSS_RUNTIME_BIN" "$mode" --project "$project" --json \
+      >"$out_file" 2>"$err_file" 7>&- 8>&- 9>&- &
     child_pid=$!
-    BOSS_SUPERVISOR_CHILD_PID="$child_pid"
     at="$(now_iso)"
     supervisor_state_update "$project" '
-      .child_pid = $pid | .updated_at = $at
-    ' --argjson pid "$child_pid" --arg at "$at" 2>/dev/null || true
-    wait "$child_pid"
-    child_rc=$?
-    BOSS_SUPERVISOR_CHILD_PID=""
+      .status = "running" | .child_pid = $pid | .child_mode = $mode
+      | .waiting_request_id = (if $mode == "resume" then $id else null end)
+      | .next_retry_at = null | .last_error = null | .lock_owner_pid = null | .updated_at = $at
+    ' --argjson pid "$child_pid" --arg mode "$mode" --arg id "${pending_id:-}" --arg at "$at" 2>/dev/null || true
+    # A trapped signal interrupts Bash's wait before the child has exited.
+    while :; do
+      wait "$child_pid"
+      child_rc=$?
+      [ "$child_rc" -gt 128 ] && kill -0 "$child_pid" 2>/dev/null || break
+    done
     result_json="$(supervisor_extract_result_json "$out_file")"
     result_outcome="$(printf '%s' "$result_json" | jq -r '.outcome // empty' 2>/dev/null || true)"
     err_text="$(cat "$err_file" 2>/dev/null || true)"
+    rm -f "$out_file" "$err_file" 2>/dev/null || true
+    if [ "$child_rc" -ne 0 ] &&
+       printf '%s\n' "$err_text" | jq -Rs -e 'split("\n") | any(try (fromjson | .error == "run_locked") catch false)' >/dev/null 2>&1; then
+      supervisor_report_lock_wait "$project" "$lock_wait_logged"
+      lock_wait_logged=1
+      supervisor_sleep_ms "$project" "$poll_ms"
+      continue
+    fi
+    lock_wait_logged=0
     err_tail="$(printf '%s\n' "$err_text" | tail -n 20 | tr '\r\n\t' '   ' | sed -e 's/[[:space:]]\{2,\}/ /g' -e 's/^ //' -e 's/ $//')"
     [ -n "$err_tail" ] && supervisor_log_append "$project" "child stderr: ${err_tail:0:1200}"
-    rm -f "$out_file" "$err_file" 2>/dev/null || true
     at="$(now_iso)"
     supervisor_state_update "$project" '
       .child_pid = null | .child_outcome = (if $o == "" then null else $o end)
@@ -402,30 +444,10 @@ cmd_supervise() {
     journal_append "$project" "supervisor child ($mode) exited code $child_rc outcome ${result_outcome:-none}"
     supervisor_log_append "$project" "child mode=$mode exited=$child_rc outcome=${result_outcome:-none} duration_ms=$(( $(now_ms) - child_started_ms ))"
     if supervisor_stop_requested "$project"; then
-      at="$(now_iso)"
-      supervisor_state_update "$project" '
-        .status = "stopped" | .child_pid = null | .waiting_request_id = null
-        | .child_mode = null | .next_retry_at = null | .stop_reason = "operator_stop" | .updated_at = $at
-      ' --arg at "$at" 2>/dev/null || true
-      journal_append "$project" "supervisor stopped (operator_stop)"
-      supervisor_log_append "$project" "supervisor stopped operator_stop"
-      return 0
+      supervisor_finish_stop "$project"
+      return $?
     fi
     if [ "$child_rc" -ne 0 ] || [ -z "$result_json" ]; then
-      if printf '%s' "$err_text" | grep -q 'run_locked'; then
-        if [ "$lock_wait_logged" -ne 1 ]; then
-          at="$(now_iso)"
-          supervisor_state_update "$project" '
-            .status = "backoff" | .child_pid = null | .next_retry_at = $next
-            | .last_error = "run_locked" | .updated_at = $at
-          ' --arg next "$(supervisor_iso_after_ms "$poll_ms")" --arg at "$at" 2>/dev/null || true
-          journal_append "$project" "supervisor waiting for the project run lock (run_locked)"
-          supervisor_log_append "$project" "waiting for run lock"
-          lock_wait_logged=1
-        fi
-        supervisor_sleep_ms "$project" "$poll_ms"
-        continue
-      fi
       local child_error
       if [ "$result_outcome" != "" ]; then
         child_error="$result_outcome"
@@ -444,8 +466,14 @@ cmd_supervise() {
       continue
     fi
     retry_attempt=0
-    lock_wait_logged=0
     case "$result_outcome" in
+      queue_drained)
+        supervisor_state_update "$project" '
+          .status = "queue_drained" | .child_mode = null | .retry_attempt = 0
+          | .archived_count = $count | .updated_at = $at
+        ' --argjson count "$(jq '.archived | length' <<<"$result_json")" --arg at "$(now_iso)"
+        return $?
+        ;;
       stopped)
         at="$(now_iso)"
         supervisor_state_update "$project" '

@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.5.0"
+BOSS_VERSION="2.7.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -31,6 +31,9 @@ BOSS_TEST_TIMEOUT_S="${BOSS_TEST_TIMEOUT_S:-}"
 BOSS_MAX_APPLY_FIX_ROUNDS="${BOSS_MAX_APPLY_FIX_ROUNDS:-}"
 BOSS_MAX_REVIEW_ROUNDS="${BOSS_MAX_REVIEW_ROUNDS:-}"
 BOSS_OPENCODE_SESSION_WAIT_MS="${BOSS_OPENCODE_SESSION_WAIT_MS:-3000}"
+BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS="${BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS:-300000}"
+BOSS_LAST_PROMPT_NONCE=""
+BOSS_OPENCODE_SETTLE_DIAGNOSTIC=""
 BOSS_OPENCODE_ENV_DEFAULT='OPENCODE_CONFIG_CONTENT={"permission":"allow"}'
 BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 BOSS_OPENCODE_MAJOR="${BOSS_OPENCODE_MAJOR:-}"
@@ -225,6 +228,7 @@ boss_py_file() {
 boss_state_py() { boss_py_file boss_state.py; }
 boss_model_py() { boss_py_file boss_model.py; }
 boss_quota_py() { boss_py_file boss_quota.py; }
+boss_process_py() { boss_py_file boss_process.py; }
 
 # --- project and configuration ------------------------------------------
 
@@ -329,6 +333,12 @@ if isinstance(data, dict):
         limits.setdefault("max_review_rounds", 5)
     elif "limits" not in data:
         data["limits"] = {"max_apply_fix_rounds": 3, "max_review_rounds": 5}
+    unattended = data.setdefault("unattended", {})
+    if isinstance(unattended, dict):
+        for key in ("extra_test_fix_windows", "extra_review_windows"):
+            unattended.setdefault(key, 0)
+            if isinstance(unattended[key], float):
+                sys.exit("unattended.%s must be a non-negative integer" % key)
 json.dump(data, sys.stdout, separators=(",", ":"))
 PY
 )"
@@ -370,7 +380,7 @@ validate_config_json() {
         bad("invalid_project_config"; "boss.toml must be a TOML table")
       else empty end )
     , ( $c | keys[] as $k
-      | select($k | IN("roles", "runners", "models", "tests", "review", "quota", "limits") | not)
+      | select($k | IN("roles", "runners", "models", "tests", "review", "quota", "limits", "unattended") | not)
       | if ($k | IN("projects", "profiles", "agents", "missions", "default",
                     "model_providers", "lessons", "journal")) then
           bad("legacy_config"; "old global setting \($k) is not accepted in project boss.toml; use project-local roles, runners, models and tests")
@@ -503,6 +513,17 @@ validate_config_json() {
                else empty end)
           end
         else empty end )
+    , ( if ($c.unattended | type) != "object" then
+          bad("invalid_unattended_config"; "unattended must be a table")
+        else
+          ($c.unattended | to_entries[]
+           | .key as $k | .value as $v
+           | if ($k | IN("extra_test_fix_windows", "extra_review_windows") | not) then
+               bad("invalid_unattended_config"; "unknown unattended setting \($k)")
+             elif ($v | type) != "number" or $v < 0 or ($v | floor) != $v then
+               bad("invalid_unattended_config"; "unattended.\($k) must be a non-negative integer")
+             else empty end)
+        end )
     , ( (($c.models // {}) | to_entries[]
         | .key as $k | .value as $v
         | if ($v | type) != "object" then
@@ -1321,15 +1342,12 @@ explore_prompt_for() {
   printf 'Do not implement code in this turn; only the change artifacts belong to the exploration.\n'
 }
 
-test_lock_instruction() {
-  local project="$1" test_cmd="$2" proj_q test_q
+acceptance_suite_instruction() {
+  local test_cmd="${2:-}"
   [ -n "$test_cmd" ] || return 0
-  proj_q="$(printf '%s' "$project" | sed "s/'/'\\\\''/g")"
-  test_q="$(printf '%s' "$test_cmd" | sed "s/'/'\\\\''/g")"
-  printf 'Run the project tests through the shared suite lock, never directly and never in the background:\n'
-  printf "  boss run-locked --project '%s' -- bash -lc '%s'\n" "$proj_q" "$test_q"
-  printf 'Wait for that command to finish and report the executed test count and result before ending your turn.\n'
-  printf 'Keep it in the foreground; if your harness backgrounds it, wait for completion and continue your turn before replying.\n'
+  printf 'The boss runtime owns the acceptance test gate and runs the full configured suite after your turn.\n'
+  printf 'Do not run the full project suite yourself; you may run focused diagnostics for the changed area (for example a single test file or type check).\n'
+  printf 'Keep any diagnostics in the foreground and report what you ran; end your turn when the change is ready or blocked.\n'
 }
 
 compose_apply_prompt() {
@@ -1344,8 +1362,7 @@ compose_apply_prompt() {
   printf 'Run '\''openspec instructions apply --change "%s" --json'\'' in the project and follow the returned instruction and task list.\n' "$change"
   printf 'Context files: openspec/changes/%s/proposal.md, openspec/changes/%s/design.md, openspec/changes/%s/specs, openspec/changes/%s/tasks.md.\n' "$change" "$change" "$change" "$change"
   if [ -n "$test_cmd" ]; then
-    printf 'The project test command is: %s\n' "$test_cmd"
-    test_lock_instruction "$project" "$test_cmd"
+    acceptance_suite_instruction "$project" "$test_cmd"
   fi
   printf 'Commit policy: do not commit; the boss commits tested work.\n'
   printf 'End your turn when the change is applied or you are blocked, and report what remains.\n'
@@ -1359,9 +1376,8 @@ compose_explore_prompt() {
 compose_test_fix_prompt() {
   local project="$1" change="$2" result="$3" count="$4" log_tail="$5" test_cmd="$6"
   printf 'The test gate for change "%s" did not pass (result: %s, executed tests: %s).\n' "$change" "$result" "${count:-unknown}"
-  printf 'Configured test command: %s\n' "$test_cmd"
-  test_lock_instruction "$project" "$test_cmd"
-  printf 'Fix the implementation so the tests pass with a positive executed test count, then report the count and result.\n'
+  acceptance_suite_instruction "$project" "$test_cmd"
+  printf 'Fix the implementation; the boss runtime reruns the acceptance gate after your turn.\n'
   printf 'Test output tail:\n%s\n' "$log_tail"
   printf 'End your turn when done or blocked.\n'
 }
@@ -1369,10 +1385,9 @@ compose_test_fix_prompt() {
 compose_review_fix_prompt() {
   local project="$1" change="$2" findings="$3" test_cmd="${4:-}"
   printf 'The independent review of change "%s" reported findings.\n' "$change"
-  printf 'Fix every finding, keep the test gate green, and report what changed.\n'
+  printf 'Fix every finding and report what changed; the boss runtime reruns the acceptance gate after your turn.\n'
   if [ -n "$test_cmd" ]; then
-    printf 'Configured test command: %s\n' "$test_cmd"
-    test_lock_instruction "$project" "$test_cmd"
+    acceptance_suite_instruction "$project" "$test_cmd"
   fi
   printf 'Findings:\n%s\n' "$findings"
   printf 'End your turn when done or blocked.\n'
@@ -1575,12 +1590,204 @@ opencode_resolve_session_id() {
   done
 }
 
+# opencode_api_get_json <path> -- read one unwrapped JSON document from the
+# local OpenCode API, failing on transport or JSON errors.
+opencode_api_get_json() {
+  local path="$1" raw parsed
+  raw="$(exec 8>&-; run_with_deadline 10 opencode api get "$path" 2>/dev/null)" || return 1
+  [ -n "$raw" ] || return 1
+  parsed="$(printf '%s' "$raw" | jq -ce '
+    if type == "object" and has("data") and .data != null then .data
+    elif type == "object" and has("result") and .result != null then .result
+    else . end' 2>/dev/null)" || return 1
+  printf '%s' "$parsed"
+}
+
 # opencode_session_detail_json <session-id> -- read one session's timing
 # record from the local OpenCode API.
 opencode_session_detail_json() {
   local sid="$1"
-  ( exec 8>&-; run_with_deadline 10 opencode api get "/api/session/$sid" 2>/dev/null ) \
-    | jq -c 'if (.data // null) != null then .data elif (.result // null) != null then .result else . end' 2>/dev/null || true
+  opencode_api_get_json "/api/session/$sid" 2>/dev/null || true
+}
+
+# opencode_session_active_json -- the active-session mapping from the local
+# OpenCode API, or failure when the endpoint is unavailable.
+opencode_session_active_json() {
+  local out
+  out="$(opencode_api_get_json "/api/session/active")" || return 1
+  printf '%s' "$out" | jq -ce '
+    if type == "object" or type == "array" then .
+    else error("invalid active session list") end' 2>/dev/null
+}
+
+# opencode_session_is_active <session-id> -- 0 active, 1 inactive,
+# 2 unreadable evidence.
+opencode_session_is_active() {
+  local sid="$1" active res
+  active="$(opencode_session_active_json)" || return 2
+  res="$(printf '%s' "$active" | jq -r --arg sid "$sid" '
+    if type == "object" then (has($sid) and (.[$sid] != null))
+    elif type == "array" then any(.[];
+      (type == "string" and . == $sid)
+      or (type == "object" and ((.id // .sessionID // .sessionId // "") == $sid)))
+    else false end' 2>/dev/null)" || return 2
+  case "$res" in
+    true) return 0 ;;
+    false) return 1 ;;
+    *) return 2 ;;
+  esac
+}
+
+# opencode_session_messages_json <session-id> -- the session event/message
+# transcript from the local OpenCode API, including idle markers.
+opencode_session_messages_json() {
+  local sid="$1" out
+  out="$(opencode_api_get_json "/api/session/$sid/message")" || return 1
+  printf '%s' "$out" | jq -ce 'if type == "array" then . else error("invalid message list") end' 2>/dev/null || return 1
+}
+
+# opencode_session_running_jobs_json <session-id> -- running background jobs
+# owned by the session, or failure when the job list is unreadable.
+opencode_session_running_jobs_json() {
+  local sid="$1" out
+  out="$(opencode_api_get_json "/api/experimental/job?sessionID=$sid&status=running")" || return 1
+  printf '%s' "$out" | jq -ce '
+    if type == "array" then .
+    elif type == "object" and ((.jobs // null) | type) == "array" then .jobs
+    else error("invalid job list") end
+    | map(select(type == "object"))
+    | map(select((.status // "running") == "running"))' 2>/dev/null
+}
+
+# opencode_session_running_job_count <session-id> -- print the running job
+# count or fail when the job list is unreadable.
+opencode_session_running_job_count() {
+  local jobs count
+  jobs="$(opencode_session_running_jobs_json "$1")" || return 1
+  count="$(printf '%s' "$jobs" | jq -r 'length' 2>/dev/null)" || return 1
+  case "$count" in ''|*[!0-9]*) return 1 ;; esac
+  printf '%s\n' "$count"
+}
+
+# opencode_session_turn_evidence_json <session-id> <prompt-start-ms> [nonce] --
+# infer prompt delivery and the first/next idle marker from the session log.
+opencode_session_turn_evidence_json() {
+  local sid="$1" prompt_start="${2:-0}" nonce="${3:-}" msgs
+  case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
+  msgs="$(opencode_session_messages_json "$sid")" || return 1
+  printf '%s' "$msgs" | jq -ce --argjson start "$prompt_start" --arg nonce "$nonce" '
+    def ms: ((.time.created // .time.updated // .created // 0) | tonumber? // 0);
+    def txt: (((.text // "") | tostring) + " " + ([.content[]? | select(type == "object" and .type == "text") | (.text // "")] | join(" ")));
+    map(select(type == "object")) as $m
+    | ([ $m[] | select(.type == "user")
+         | {id: (.id // null), t: (ms), tag: (($nonce != "") and ((txt) | contains($nonce)))}
+         | select(.tag or (.t >= $start))
+       ] | sort_by(.t) | last) as $delivery
+    | if $delivery == null then
+        {delivered: false, delivered_at: null, delivered_id: null, delivered_by: null,
+         idle_at: null, idle_id: null, idle_outcome: null}
+      else
+        ([ $m[] | select(.type == "idle")
+           | {id: (.id // null), t: (ms), outcome: (.outcome // null)}
+           | select(.t >= $delivery.t)
+         ] | sort_by(.t) | last) as $idle
+        | {delivered: true, delivered_at: $delivery.t, delivered_id: $delivery.id,
+           delivered_by: (if $delivery.tag then "tag" else "time" end),
+           idle_at: ($idle.t // null), idle_id: ($idle.id // null),
+           idle_outcome: ($idle.outcome // null)}
+      end' 2>/dev/null
+}
+
+opencode_settle_diagnostic_make() {
+  local reason="$1" sid="$2" active="${3:-}" jobs="${4:-}" delivered="${5:-}" delivered_at="${6:-}" idle_at="${7:-}" busy="${8:-}" idle="${9:-}" detail="${10:-}"
+  jq -nc --arg reason "$reason" --arg sid "$sid" --arg active "$active" --arg jobs "$jobs" \
+    --arg delivered "$delivered" --arg delivered_at "$delivered_at" --arg idle_at "$idle_at" \
+    --arg busy "$busy" --arg idle "$idle" --arg detail "$detail" '
+    def val:
+      if . == "" or . == "null" then null
+      elif . == "true" then true
+      elif . == "false" then false
+      else (tonumber? // .) end;
+    {reason: $reason, session_id: (if $sid == "" then null else $sid end),
+     active: ($active | val), running_jobs: ($jobs | val),
+     delivered: ($delivered | val), delivered_at: ($delivered_at | val),
+     idle_at: ($idle_at | val), busy: ($busy | val), idle: ($idle | val)}
+    + (if $detail != "" then {detail: $detail} else {} end)' 2>/dev/null ||
+    printf '{"reason":"%s","session_id":"%s"}\n' "$reason" "$sid"
+}
+
+opencode_settle_diagnostic_record() {
+  local project="$1" diag="${2:-${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}}" state_file
+  [ -n "$project" ] || return 0
+  state_file="$(state_file_for "$project")"
+  [ -f "$state_file" ] || return 0
+  printf '%s' "$diag" | jq -e 'type == "object"' >/dev/null 2>&1 || return 0
+  state_update "$project" '.settle_diagnostic = $d | .updated_at = $at' \
+    --argjson d "$diag" --arg at "$(now_iso)" 2>/dev/null || true
+}
+
+opencode_settle_diagnostic_clear() {
+  local project="$1" state_file current
+  [ -n "$project" ] || return 0
+  state_file="$(state_file_for "$project")"
+  [ -f "$state_file" ] || return 0
+  current="$(state_read_json "$project" | jq -r 'if .settle_diagnostic == null then "null" else "present" end' 2>/dev/null || printf null)"
+  [ "$current" = "present" ] || return 0
+  state_update "$project" '.settle_diagnostic = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+}
+
+# wait_opencode_idle_boundary <session-id> [<timeout-ms>] -- wait until an
+# OpenCode session is idle and owns no running background job before a new
+# Boss prompt is delivered. Returns 0 idle, 1 timeout, 2 unreadable evidence.
+wait_opencode_idle_boundary() {
+  local sid="$1" timeout="${2:-$BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS}"
+  local deadline first_deadline detail busy=null idle=null active_rc=2 job_count=null seen=0 diag
+  case "$timeout" in ''|*[!0-9]*) timeout=300000 ;; esac
+  deadline=$(( $(now_ms) + timeout ))
+  first_deadline=$(( $(now_ms) + 2000 ))
+  while :; do
+    detail="$(opencode_session_detail_json "$sid")"
+    if printf '%s' "$detail" | jq -e --arg sid "$sid" '.id == $sid' >/dev/null 2>&1; then
+      seen=1
+      busy="$(printf '%s' "$detail" | jq -r '.time.busy // 0' 2>/dev/null || printf 0)"
+      idle="$(printf '%s' "$detail" | jq -r '.time.idle // 0' 2>/dev/null || printf 0)"
+      case "$busy" in ''|*[!0-9]*) busy=0 ;; esac
+      case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
+      opencode_session_is_active "$sid"; active_rc=$?
+      if [ "$active_rc" -eq 2 ]; then
+        diag="$(opencode_settle_diagnostic_make "unreadable_active" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+        return 2
+      fi
+      if ! job_count="$(opencode_session_running_job_count "$sid")"; then
+        diag="$(opencode_settle_diagnostic_make "unreadable_jobs" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+        return 2
+      fi
+      if [ "$active_rc" -eq 1 ] && [ "$job_count" -eq 0 ] && { [ "$busy" -eq 0 ] || [ "$idle" -ge "$busy" ]; }; then
+        return 0
+      fi
+      diag="$(opencode_settle_diagnostic_make "preprompt_busy" "$sid" "$([ "$active_rc" -eq 0 ] && printf true || printf false)" "$job_count" "null" "null" "null" "$busy" "$idle")"
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+    elif [ "$(now_ms)" -ge "$first_deadline" ]; then
+      diag="$(opencode_settle_diagnostic_make "session_unreadable" "$sid")"
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+      return 2
+    fi
+    if [ "$(now_ms)" -ge "$deadline" ]; then
+      if [ "$seen" -eq 0 ]; then
+        diag="$(opencode_settle_diagnostic_make "session_unreadable" "$sid")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+        return 2
+      fi
+      diag="$(opencode_settle_diagnostic_make "preprompt_timeout" "$sid" \
+        "$([ "$active_rc" -eq 0 ] && printf true || printf false)" "$job_count" "null" "null" "null" "$busy" "$idle")"
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+      log "warning: OpenCode session $sid did not become idle before prompting within ${timeout}ms"
+      return 1
+    fi
+    sleep 0.5 2>/dev/null || sleep 1
+  done
 }
 
 # opencode_session_advanced_since <dir> <session-id-or-empty> <since-ms> --
@@ -1622,13 +1829,15 @@ opencode_session_advanced_since() {
       )) ' >/dev/null 2>&1
 }
 
-# wait_opencode_settle <session-id> [<timeout-ms>] [<prompt-start-ms>] --
-# OpenCode mini keeps Herdr's agent status at idle while a turn runs, so wait
-# on the OpenCode session timing record: the busy timestamp marks a new turn
-# (at/after prompt-start-ms) and idle>=busy marks its completion.
+# wait_opencode_settle <session-id> [<timeout-ms>] [<prompt-start-ms>] [nonce]
+# -- wait for a delivered prompt to reach a post-delivery idle boundary with
+# no active execution and no running session-owned background job. Returns 0
+# settled, 1 timeout, 2 unreadable/unbound evidence.
 wait_opencode_settle() {
-  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" prompt_start="${3:-}"
+  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" prompt_start="${3:-}" nonce="${4:-${BOSS_LAST_PROMPT_NONCE:-}}"
   local deadline start_ms first_deadline detail busy idle seen=0
+  local active_rc job_count job_floor=0 evidence delivered delivered_at delivered_id idle_at idle_id idle_outcome
+  local confirmed_sig="" sig diag
   case "$prompt_start" in
     ''|*[!0-9]*) start_ms=$(( $(now_ms) - 5000 )) ;;
     *) start_ms="$prompt_start" ;;
@@ -1643,17 +1852,54 @@ wait_opencode_settle() {
       idle="$(printf '%s' "$detail" | jq -r '.time.idle // 0' 2>/dev/null || printf 0)"
       case "$busy" in ''|*[!0-9]*) busy=0 ;; esac
       case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
-      if [ "$busy" -ge "$start_ms" ] && [ "$idle" -ge "$busy" ]; then
-        return 0
+      opencode_session_is_active "$sid"; active_rc=$?
+      if [ "$active_rc" -eq 2 ]; then
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_active" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        return 2
       fi
+      if ! job_count="$(opencode_session_running_job_count "$sid")"; then
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_jobs" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        return 2
+      fi
+      if ! evidence="$(opencode_session_turn_evidence_json "$sid" "$start_ms" "$nonce")"; then
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_messages" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        return 2
+      fi
+      delivered="$(printf '%s' "$evidence" | jq -r '.delivered // false')"
+      delivered_at="$(printf '%s' "$evidence" | jq -r '.delivered_at // empty')"
+      delivered_id="$(printf '%s' "$evidence" | jq -r '.delivered_id // empty')"
+      idle_at="$(printf '%s' "$evidence" | jq -r '.idle_at // empty')"
+      idle_id="$(printf '%s' "$evidence" | jq -r '.idle_id // empty')"
+      idle_outcome="$(printf '%s' "$evidence" | jq -r '.idle_outcome // empty')"
+      if [ "$job_count" -gt 0 ]; then
+        job_floor="$(now_ms)"
+      fi
+      if [ "$active_rc" -eq 1 ] && [ "$job_count" -eq 0 ] && [ "$delivered" = "true" ] &&
+         [ -n "$idle_at" ] && [ "$idle" -ge "$busy" ] &&
+         { [ "$job_floor" -eq 0 ] || [ "$idle_at" -ge "$job_floor" ]; }; then
+        sig="${delivered_id:-$delivered_at}:${idle_id:-$idle_at}:${idle_outcome}"
+        if [ "$sig" = "$confirmed_sig" ]; then
+          return 0
+        fi
+        confirmed_sig="$sig"
+      else
+        confirmed_sig=""
+      fi
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unsettled" "$sid" \
+        "$([ "$active_rc" -eq 0 ] && printf true || printf false)" "$job_count" "$delivered" "$delivered_at" "$idle_at" "$busy" "$idle")"
     elif [ "$seen" -eq 0 ] && [ "$(now_ms)" -ge "$first_deadline" ]; then
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "session_unreadable" "$sid")"
       return 2
     fi
     sleep 0.5 2>/dev/null || sleep 1
   done
   if [ "$seen" -eq 0 ]; then
+    BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "session_unreadable" "$sid")"
     return 2
   fi
+  diag="$(opencode_settle_diagnostic_make "timeout" "$sid" \
+    "$([ "${active_rc:-2}" -eq 0 ] && printf true || printf false)" "${job_count:-null}" "${delivered:-}" "${delivered_at:-}" "${idle_at:-}" "${busy:-null}" "${idle:-null}")"
+  BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
   log "warning: OpenCode session $sid did not settle within ${timeout}ms"
   return 1
 }
@@ -1894,17 +2140,35 @@ send_prompt() {
   local codex_runner="${7:-}" codex_project="${8:-}" codex_role="${9:-}"
   local codex_session_id="${10:-}" codex_started_at="${11:-}"
   local out rc code deadline wait_s now remaining rpc_timeout state
-  local nonce send_text grace_deadline extra drift_json
+  local nonce send_text grace_deadline extra drift_json pre_rc=0 diag
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
+  BOSS_LAST_PROMPT_NONCE="$nonce"
   send_text="$text
 
 Delivery tag (ignore): $nonce"
   deadline=$(( $(now_ms) + BOSS_AGENT_PROMPT_TIMEOUT_MS ))
   case "$BOSS_AGENT_PROMPT_RETRY_S" in ''|*[!0-9]*) wait_s=2 ;; *) wait_s="$BOSS_AGENT_PROMPT_RETRY_S" ;; esac
   # OpenCode mini accepts the prompt immediately but keeps Herdr's agent
-  # status at idle while the turn runs. Submit without --wait and let
-  # wait_worker_settle follow the OpenCode session timing record instead.
+  # status at idle while the turn runs. Confirm the session is idle before
+  # prompting, then submit without --wait and let wait_worker_settle follow
+  # the delivered prompt, idle marker and background-job evidence.
   if [ "$kind" = "opencode" ]; then
+    if [ -n "$sid" ] && [ -n "$cwd" ] && opencode_session_list_json "$cwd" >/dev/null 2>&1; then
+      wait_opencode_idle_boundary "$sid" "$BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS" || pre_rc=$?
+      if [ "$pre_rc" -ne 0 ]; then
+        diag="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}"
+        opencode_settle_diagnostic_record "$cwd" "$diag"
+        if [ "$pre_rc" -eq 1 ]; then
+          log "OpenCode session $sid did not become idle before prompting"
+          prompt_error_json "worker_settle_timeout" "OpenCode session $sid did not become idle before sending prompt to $agent" "$diag"
+          return 3
+        fi
+        log "OpenCode session $sid settle evidence unreadable before prompting"
+        prompt_error_json "worker_settle_unavailable" "OpenCode session $sid could not be read before sending prompt to $agent" "$diag"
+        return 2
+      fi
+      opencode_settle_diagnostic_clear "$cwd"
+    fi
     out="$(exec 8>&-; herdr agent prompt "$agent" "$send_text" 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -2036,14 +2300,20 @@ Delivery tag (ignore): $nonce"
 # stub environments where the OpenCode session list is unavailable.
 wait_worker_settle() {
   local target="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" kind="${3:-}" sid="${4:-}"
-  local prompt_start="${5:-}" cwd="${6:-}"
+  local prompt_start="${5:-}" cwd="${6:-}" nonce="${BOSS_LAST_PROMPT_NONCE:-}"
   local out rc state deadline
   if [ "$kind" = "opencode" ]; then
-    local oc_rc=0 available=0 resolved=""
+    local oc_rc=0 available=0 resolved="" diag
     if [ -n "$sid" ]; then
-      wait_opencode_settle "$sid" "$timeout" "$prompt_start" || oc_rc=$?
-      [ "$oc_rc" -eq 0 ] && return 0
-      [ "$oc_rc" -eq 1 ] && return 1
+      wait_opencode_settle "$sid" "$timeout" "$prompt_start" "$nonce" || oc_rc=$?
+      if [ "$oc_rc" -eq 0 ]; then
+        opencode_settle_diagnostic_clear "$cwd"
+        return 0
+      fi
+      if [ "$oc_rc" -eq 1 ]; then
+        opencode_settle_diagnostic_record "$cwd"
+        return 1
+      fi
       # rc 2: the API did not know this id; check whether a real runtime is
       # present before deciding between resolution and the stub fallback.
     fi
@@ -2060,9 +2330,20 @@ wait_worker_settle() {
       fi
       if [ -n "$sid" ]; then
         oc_rc=0
-        wait_opencode_settle "$sid" "$timeout" "$prompt_start" || oc_rc=$?
-        [ "$oc_rc" -eq 0 ] && return 0
-        [ "$oc_rc" -eq 1 ] && return 1
+        wait_opencode_settle "$sid" "$timeout" "$prompt_start" "$nonce" || oc_rc=$?
+        if [ "$oc_rc" -eq 0 ]; then
+          opencode_settle_diagnostic_clear "$cwd"
+          return 0
+        fi
+        if [ "$oc_rc" -eq 1 ]; then
+          opencode_settle_diagnostic_record "$cwd"
+          return 1
+        fi
+      fi
+      diag="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}"
+      opencode_settle_diagnostic_record "$cwd" "$diag"
+      if [ -n "$diag" ]; then
+        journal_append "$cwd" "OpenCode worker settle evidence: $(printf '%s' "$diag" | jq -cr '"\\(.reason // "unknown") active=\\(.active // "?") jobs=\\(.running_jobs // "?") delivered=\\(.delivered // "?") idle_at=\\(.idle_at // "?")"' 2>/dev/null || printf 'unreadable')"
       fi
       log "error: cannot settle OpenCode worker $target: no readable session timing record"
       return 2
@@ -2264,7 +2545,7 @@ operator_request_actionable() {
   case "${1:-}" in
     tests_failed|review_findings|prompt_failed|worker_settle_unavailable|\
     worker_settle_timeout|model_mismatch|dirty_workspace|snapshot_error|\
-    archive_failed|artifacts_missing|review_unverifiable) return 0 ;;
+    archive_failed|artifacts_missing|review_unverifiable|test_recovery_required) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -2376,6 +2657,7 @@ operator_request_choices_json() {
     archive_failed) retry_desc="After fixing the archive error, record retry and run boss resume to retry the archive phase." ;;
     artifacts_missing) retry_desc="After creating or updating the missing change artifacts, record retry and run boss resume to retry the paused phase." ;;
     review_unverifiable) retry_desc="After fixing the reviewer or review verdict output, record retry and run boss resume to retry the review phase." ;;
+    test_recovery_required) retry_desc="After confirming the previous test and its descendants have exited, record retry and resume the test phase." ;;
     *) retry_desc="After fixing the cause, record retry and run boss resume to retry the paused phase." ;;
   esac
   jq -nc --arg id "$id" --arg desc "$retry_desc" '
@@ -2758,7 +3040,7 @@ next_change_for() {
   return 0
 }
 
-# next_change_for_excluding <project> <active-change> -- next queued change
+# next_change_for_excluding <project> <active-change> [queue] -- next queued change
 # other than the active one; never reports the active change as next.
 next_change_for_excluding() {
   local project="$1" active="${2:-}" q next
@@ -2768,6 +3050,10 @@ next_change_for_excluding() {
       [ .[] | select(.change != $a) | select(.status == "pending" or .status == "active") | .change ] | .[0] // empty')"
     printf '%s\n' "$next"
     return 0
+  fi
+  if [ "${3:-}" = "queue" ]; then
+    queue_next_change "$project"
+    return
   fi
   next_change_for "$project"
 }
@@ -2781,7 +3067,7 @@ run_lock_acquire() {
   lock="$(run_lock_path_for "$project")"
   mkdir -p "$(dirname "$lock")" 2>/dev/null || true
   if command -v flock >/dev/null 2>&1; then
-    exec 8>"$lock" || die_json "run_lock_unavailable" "cannot open project run lock $lock"
+    exec 8<>"$lock" || die_json "run_lock_unavailable" "cannot open project run lock $lock"
     if ! flock -n 8 2>/dev/null; then
       exec 8>&- || true
       die_json "run_locked" "another boss process holds the project run lock for $project"
@@ -2842,6 +3128,15 @@ run_lock_held() {
   pid="$(cat "$d/pid" 2>/dev/null || true)"
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   kill -0 "$pid" 2>/dev/null
+}
+
+run_lock_owner() {
+  local lock pid
+  lock="$(run_lock_path_for "$1")"
+  if [ -d "$lock.d" ]; then lock="$lock.d/pid"; fi
+  IFS= read -r pid 2>/dev/null <"$lock" || return 1
+  case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pid" -gt 0 ] && kill -0 "$pid" 2>/dev/null && printf '%s\n' "$pid"
 }
 
 # --- shared suite lock ---------------------------------------------------
@@ -3041,12 +3336,12 @@ test_command_available() {
   return 1
 }
 
-# test_gate_execute <project> [<change>] [<label>] -- run the configured test
+# test_gate_execute <project> [<change>] [<label>] [managed] -- run the configured test
 # command in the project checkout under the suite lock and print one compact
 # JSON result. Returns 0 only for a green gate with a positive test count.
 test_gate_execute() {
   local project="$1" change="${2:-}" label="${3:-test}" test_cmd timeout log rc result count failed passed
-  local lock_enabled=false root
+  local lock_enabled=false root managed="${4:-}" lock_path="" lock_wait controller_result controller_status
   root="$project"
   test_cmd="$(config_test_command "$project")" || return 1
   if [ -z "$test_cmd" ]; then
@@ -3059,12 +3354,32 @@ test_gate_execute() {
   fi
   timeout="$(config_test_timeout "$project")" || return 1
   if suite_lock_enabled_for "$project"; then lock_enabled=true; fi
-  suite_lock_acquire "$project" "$change" "$test_cmd" "${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}" "" || return 1
   log="$(test_log_file "${change:-project}" "$label")"
   [ -n "$log" ] || log="/dev/null"
-  ( cd "$root" && exec 8>&- 9>&-; run_with_deadline "$timeout" bash -c "$test_cmd" ) >"$log" 2>&1
-  rc=$?
-  suite_lock_release
+  lock_wait="${BOSS_SUITE_LOCK_TIMEOUT_S:-3600}"
+  if [ "$managed" = "managed" ]; then
+    if [ "$lock_enabled" = "true" ]; then
+      command -v flock >/dev/null 2>&1 ||
+        die_json "suite_lock_unavailable" "the suite lock is enabled but 'flock' is not on PATH; install flock or set BOSS_SUITE_LOCK=off"
+      case "$lock_wait" in ''|*[!0-9]*) die_json "invalid_suite_lock_timeout" "suite lock timeout must be a non-negative integer" ;; esac
+      lock_path="$(suite_lock_path)"
+    else
+      lock_wait=0
+    fi
+    controller_result="$(python3 "$(boss_process_py)" test "$project" "$change" "$test_cmd" "$timeout" "$log" "$lock_path" "$lock_wait" "$$")" || return 1
+    controller_status="$(jq -er '.status' <<<"$controller_result")" || return 1
+    rc="$(jq -er '.exit_code' <<<"$controller_result")" || return 1
+    case "$controller_status" in
+      interrupted) return 130 ;;
+      recovery_required) return 125 ;;
+      suite_busy) die_json "suite_busy" "suite lock wait timed out after ${lock_wait}s" ;;
+    esac
+  else
+    suite_lock_acquire "$project" "$change" "$test_cmd" "$lock_wait" "" || return 1
+    ( cd "$root" && exec 8>&- 9>&-; run_with_deadline "$timeout" bash -c "$test_cmd" ) >"$log" 2>&1
+    rc=$?
+    suite_lock_release
+  fi
   case "$rc" in
     0) result="pass" ;;
     124) result="timeout" ;;

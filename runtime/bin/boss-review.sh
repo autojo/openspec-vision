@@ -70,15 +70,56 @@ review_write_findings() {
   } >"$file" 2>/dev/null || true
 }
 
-# review_worker_turn <project> <change> <runner-json> -- prompt the configured
+review_checkpoint_matches_verdict() {
+  local result="$1" file sha
+  file="$(jq -er '.file' <<<"$result")" || return 1
+  sha="$(jq -er '.reviewed_sha' <<<"$result")" || return 1
+  [ -f "$file" ] && jq -e --arg sha "$sha" --argjson result "$result" '
+    .reviewed_sha == $sha and .verdict == $result.verdict and
+    (.findings // []) == $result.findings
+  ' "$file" >/dev/null 2>&1
+}
+
+review_checkpoint_save() {
+  local project="$1" change="$2" runner="$3" result="$4" session
+  jq -e '.model_status == "confirmed" and (.verdict == "clean" or .verdict == "findings")' <<<"$result" >/dev/null ||
+    return 0
+  review_checkpoint_matches_verdict "$result" || return 0
+  session="$(state_read_json "$project" | jq -r '.workers.review.session_id // empty')"
+  [ -n "$session" ] || return 0
+  state_update "$project" '
+    .review_checkpoint = {state: "pending", change: $change, runner: $runner, session: $session, result: $result}
+  ' --arg change "$change" --arg runner "$(jq -r '.name' <<<"$runner"):$(runner_config_fingerprint "$runner")" \
+    --arg session "$session" --argjson result "$result"
+}
+
+review_checkpoint_read() {
+  local project="$1" change="$2" runner="$3" sha result
+  sha="$(git -C "$project" rev-parse HEAD)" || return 1
+  result="$(state_read_json "$project" | jq -ce --arg c "$change" --arg sha "$sha" \
+    --arg runner "$(jq -r '.name' <<<"$runner"):$(runner_config_fingerprint "$runner")" '
+    .workers.review.session_id as $session | .review_checkpoint |
+    select(.state == "pending" and .change == $c and .runner == $runner and
+           .session == $session and .result.reviewed_sha == $sha) | .result
+  ')" || return 1
+  review_checkpoint_matches_verdict "$result" || return 1
+  printf '%s\n' "$result"
+}
+
+review_evidence_stamp() {
+  python3 -c 'from pathlib import Path; import sys; f=Path(sys.argv[1]).stat(); print(f.st_ino, f.st_mtime_ns, f.st_ctime_ns, f.st_size)' "$1" 2>/dev/null
+}
+
+# review_worker_turn <project> <change> <runner-json> [stale-file] -- prompt the configured
 # reviewer for the committed HEAD, wait, verify its model and read the verdict.
 review_worker_turn() {
   local project="$1" change="$2" runner="$3"
   local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round window_round findings_json result file md prompt resume_note
-  local prompt_start_ms wait_rc=0 session_source prev_shas prompt_rc=0
+  local prompt_start_ms wait_rc=0 session_source prev_shas prompt_rc=0 stale_file="${4:-}" stale_stamp=""
   sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$sha" ] || sha="unknown"
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
+  if [ -n "$stale_file" ]; then stale_stamp="$(review_evidence_stamp "$stale_file")" || stale_stamp=""; fi
   IFS=$'\t' read -r file md <<<"$(review_files_for "$project" "$sha")"
   mkdir -p "$project/reviews" 2>/dev/null || true
   prompt="$(review_prompt_for "$change" "$project" "$sha" "${file#"$project"/}" "${md#"$project"/}")"
@@ -115,6 +156,10 @@ review_worker_turn() {
   fi
   model_result="$(verify_worker_model "$project" review "$runner" "$worker_started" "$session_id")" || model_result="null"
   verdict="$(review_read_verdict "$project" "$change" "$sha")"
+  if [ -n "$stale_stamp" ] && [ "$(jq -r '.file' <<<"$verdict")" = "$stale_file" ] &&
+     [ "$(review_evidence_stamp "$stale_file")" = "$stale_stamp" ]; then
+    verdict="$(jq -c '.verdict = "missing" | .findings = []' <<<"$verdict")"
+  fi
   result="$(printf '%s' "$verdict" | jq -r '.verdict')"
   findings_json="$(printf '%s' "$verdict" | jq -c '.findings // []')"
   round="$(state_read_json "$project" | jq -r '(.last_review.round // 0) + 1' 2>/dev/null || printf 1)"

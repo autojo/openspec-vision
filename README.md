@@ -23,12 +23,13 @@ The installer needs `bash`, `jq`, `python3` 3.11 or newer (`tomllib`),
 `openspec` and `herdr` on `PATH`. It installs, as regular files and never as
 symlinks:
 
-- the `boss` skill into `~/.config/opencode/skills/boss/` and
-  `~/.claude/skills/boss/`;
+- the `boss` skill into `~/.config/opencode/skills/boss/`,
+  `~/.claude/skills/boss/` and `~/.agents/skills/boss/` for Codex;
 - the runtime from `runtime/bin/` and `runtime/lib/` into `~/.local/bin`:
   `boss`, `boss-lib.sh`, `boss-apply.sh`, `boss-status.sh`, `boss-review.sh`,
   `boss-run.sh`, `boss-doctor.sh`, `boss-model.sh`, `boss-test.sh`,
-  `boss-request.sh`, `boss_model.py`, `boss_state.py` and `boss_quota.py`;
+  `boss-request.sh`, `boss-supervisor.sh`, `boss_model.py`,
+  `boss_state.py`, `boss_quota.py` and `boss_process.py`;
 - the generated OpenCode/Claude command wrappers from `commands/`;
 - the OpenCode `boss-*` agent profiles;
 - the Herdr integrations for `opencode`, `claude` and `codex`.
@@ -200,6 +201,17 @@ unknown warning.
 
 ### Round limits and resumable budget windows
 
+Supervised queue runs can use a project-owned allowance for extra budget
+windows. Each key defaults to zero. An allowed continuation opens a fresh
+window at the base limit for that kind of work. The allowance applies
+independently to each change and persists across retries.
+
+```toml
+[unattended]
+extra_test_fix_windows = 0
+extra_review_windows = 0
+```
+
 The optional project `[limits]` table sets positive integer round budgets:
 
 | Key | Default | Meaning |
@@ -275,11 +287,27 @@ change, branch and stored pending fix inspectable, and suppress request
 creation when stop wins a boundary race.
 
 OpenCode workers resolve and persist their OpenCode session id on start, reuse
-and after prompt acceptance. The boss waits on the OpenCode session timing
-record before advancing to tests, treats Herdr `idle` as insufficient for a
-real OpenCode runtime, and pauses with `worker_settle_unavailable` when no
-readable session can be bound. Stub environments without an OpenCode session
+and after prompt acceptance. Before prompting, the boss waits until the
+session is idle and owns no running background job. After prompting, it treats
+a turn as settled only when the prompt was delivered, an idle marker occurred
+after delivery, the session is not active and no session-owned background job
+is still running. Herdr `idle` and raw busy/idle timestamps alone are not
+settlement signals for a real OpenCode runtime. If a background job outlives
+the execution, the turn stays open until the job clears and a later idle
+marker arrives; unreadable evidence pauses with `worker_settle_unavailable`
+and timeout with `worker_settle_timeout`. The last evidence is shown in status,
+journal and operator requests. Stub environments without an OpenCode session
 API keep the Herdr fallback.
+
+### Supervised queue runs
+
+`boss queue run --project <path>` starts a project supervisor or reports the
+existing owner. It returns after startup and continues after the invoking
+chat closes. Boss opens a status tab in the project's Herdr workspace without
+taking focus. The tab shows the current phase, waiting reason, live test
+output and the completed count at `queue_drained`. Run the same command to
+reopen a closed status tab. `boss status` and `boss status --json` also show
+the current activity and test log while the suite runs.
 
 ### Foreground supervisor
 
@@ -292,10 +320,13 @@ when `boss answer` records the decision the supervisor consumes it and
 continues automatically without a manual `boss resume`. It also keeps watching
 the queue/goal while idle so newly queued work starts without a new trigger,
 retries child crashes/nonzero exits with bounded exponential backoff and marks
-the supervisor failed after the retry cap, and treats `run_locked` as a
-temporary lock wait. `boss stop` stops both the child loop and the supervisor
-and prevents restart. Status text/JSON expose the supervisor, PID, child,
-waiting request id, retry count and last error; journal and
+the supervisor failed after the retry cap. A held project lock is reported as
+`waiting_run_lock` with its owner's PID when available. The supervisor checks
+the lock without starting children or spending retry attempts. `boss stop`
+returns `stopping` when shutdown is in progress. Inspect `boss status` for the
+final supervisor state. A completed stop leaves the project paused and its
+active change inspectable. Status text/JSON expose the supervisor, PID, child,
+waiting request ID, retry count and last error. The journal and
 `.boss/supervisor.log` record supervisor transitions.
 
 `boss dispatch` is a one-shot manual apply start (`manual: true`,
@@ -351,7 +382,7 @@ boss status [--project <path>] [--json]
 boss supervise [--project <path>]
 boss request [--project <path>] [--json]
 boss answer <id> <choice> [--extra-rounds <n>] [--project <path>] [--json]
-boss queue [list|next|add <change>|remove <change>] [--project <path>] [--json]
+boss queue [list|next|add <change>|remove <change>|run] [--project <path>] [--json]
 boss goal [show|set <text>] [--project <path>] [--json]
 boss journal [--project <path>] [--json] [--tail <n>] [<text>]
 boss dispatch <change> [--project <path>] [--runner <name>] [--note <text>] [--no-wait]
@@ -371,9 +402,9 @@ boss --help
 `boss run` starts or resumes the autonomous loop for one foreground process.
 `boss supervise` wraps it in a long-lived foreground supervisor that keeps
 running across pauses, operator answers, idle queue periods and transient
-failures. `boss stop` requests a stop at the next safe boundary (never in the
-middle of a commit, archive or merge), stops any active supervisor too, and
-leaves the branch, queue and state inspectable. `boss resume` (or a new
+failures. `boss stop` cancels a wait or settles a running test before finishing
+the stop, and lets an in-progress commit, archive or merge reach its safe
+boundary. The branch, queue and state stay inspectable. `boss resume` (or a new
 `boss run`) clears the pause and resumes the same active change.
 
 `boss status --json` exposes `active_change`, `phase`, `branch`, `worker`,
@@ -400,16 +431,22 @@ Removed commands from the old multi-transport surface (`mission`, `job`,
 ## The serial change lifecycle
 
 1. Explore: the plan worker creates or updates the change's proposal, specs,
-   design and tasks before apply starts. No master plan or milestone document
-   is required.
+   design and tasks before apply starts. When the active change already has
+   complete proposal, specs, design and tasks artifacts, the runtime skips
+   exploration and the plan quota check and advances directly to apply;
+   incomplete artifacts still require exploration. No master plan or milestone
+   document is required.
 2. Apply: the apply worker runs in the project checkout on `boss/<change>`.
    No worktree is created. Only one change is active; a second dispatch is
    refused with `active_change_exists`.
-3. Tests: the configured `[tests] command` runs in the project checkout under
-   the shared suite lock. The gate is hard: it passes only with exit zero, a
-   positive executed test count and no failures. A failed, timed-out or
-   zero-test/count-less result goes back to the applying worker with the log
-   or failure summary instead of archiving.
+3. Tests: the runtime owns the acceptance suite and runs the configured
+   `[tests] command` in the project checkout under the shared suite lock.
+   Apply, test-fix and review-fix prompts do not require the worker to run the
+   full configured suite; workers may run focused diagnostics for the changed
+   area. The gate is hard: it passes only with exit zero, a positive executed
+   test count and no failures. A failed, timed-out or zero-test/count-less
+   result goes back to the applying worker with the log or failure summary
+   instead of archiving.
 4. Commit and optional review: the tested work is committed. If `boss.toml`
    configures a review runner (`roles.review` or `[review] runner`), the
    committed change is reviewed; findings go back to the same applying worker,
@@ -466,8 +503,11 @@ under the shared suite lock and reports `result` (`pass`, `fail`, `timeout` or
 `zero_tests`), `count`, `failed`, `exit_code` and the log path. A passing
 command without a positive executed test count is `zero_tests`, not a pass.
 `boss run-locked -- <command>` serialises other heavy commands under the same
-lock. The suite lock is on by default and can be disabled with `[tests]
-suite_lock = false` or `BOSS_SUITE_LOCK=off`.
+lock. The runtime owns acceptance testing; apply and fix prompts leave the
+full configured suite to the test gate and allow focused diagnostics only.
+The suite lock is on by default and remains operator-owned: `[tests]
+suite_lock = false` or `BOSS_SUITE_LOCK=off` disables it, and the runtime
+never rewrites that setting.
 
 ## Evidence and reporting
 
