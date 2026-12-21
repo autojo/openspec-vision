@@ -1,3 +1,17 @@
+## 2.8.0
+
+- Claude Code workers, prompts and the `boss init` template now use the
+  installed OpenSpec skill spellings `/openspec-explore`, `/openspec-propose`
+  and `/openspec-apply-change {change}` instead of `/opsx:*`. Codex and
+  OpenCode spellings are unchanged.
+- The plan-prompt gate rejects legacy `/opsx:` and `/opsx-` spellings for
+  Claude with `plan_prompt_engine`, pointing at `/openspec-*`.
+- `boss doctor` reports a read-only `claude_apply_spelling:<runner>` warning
+  when a Claude runner's `apply` template uses a legacy `/opsx:` spelling or
+  does not mention `openspec-apply-change`; custom templates are advisory and
+  `boss.toml` is never modified.
+- `BOSS_VERSION` is `2.8.0`.
+
 ## 2.7.0
 
 - The explore phase now checks for complete prewritten change artifacts

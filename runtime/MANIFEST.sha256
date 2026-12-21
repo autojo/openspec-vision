@@ -3,8 +3,8 @@
 # intentional change to runtime/bin; CI verifies it.
 3736b025eb8e838d4e942322a47c1a5cc87aa7be4b4c05b3c2ce0fb2210fe64c  runtime/bin/boss
 591aa22ea19b852ff3a805f4c08b34d75dbf3b99f4e15dcc7b8caba4f958385d  runtime/bin/boss-apply.sh
-204dd4de1fa240bad3278fc821a3201a58bd02a05b8cc4801f1195958f49be4f  runtime/bin/boss-doctor.sh
-cfcbc55a5ea438da74391ac76a3aca66347a3d6a96067f3aa0b21ee42cfaee5c  runtime/bin/boss-lib.sh
+d740466488dd69fe97c8b26ddc0e19fdad04daf907e147a88f6e38d9e6bf14b4  runtime/bin/boss-doctor.sh
+6daf1173427d5014ded6d06027d8274c3db253411b4974514d7619ec87dd0549  runtime/bin/boss-lib.sh
 fa584e2a66355836ca6307bf9861e1d325c606224392bc367670123c31398bd5  runtime/bin/boss-model.sh
 cab223fc48833c0b1e44e2b8ff89a6d5ab2b555e10665c369e0d346a3b44f1b6  runtime/bin/boss-request.sh
 b0c332d47c43beb62a9f585128fa85302bf4a335a09f820e988050afa2593c8c  runtime/bin/boss-review.sh

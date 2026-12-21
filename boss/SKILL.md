@@ -75,10 +75,16 @@ Codex starts default to `--config notice.hide_rate_limit_model_nudge=true` (an
 explicit `notice.hide_rate_limit_model_nudge` in runner `args` takes precedence
 and is not duplicated) and to
 `--dangerously-bypass-approvals-and-sandbox` unless explicit sandbox or
-approval flags are present. Never edit `~/.codex/config.toml`. Codex OpenSpec
-spellings are `$openspec-explore`, `$openspec-propose` and
-`$openspec-apply-change {change}`. Quota models use `billing = "quota"` in
-`[models]`.
+approval flags are present. Never edit `~/.codex/config.toml`. OpenSpec command
+spellings are engine-specific:
+
+| Engine | Explore | Propose | Apply template |
+| --- | --- | --- | --- |
+| Claude Code | `/openspec-explore` | `/openspec-propose` | `/openspec-apply-change {change}` |
+| Codex | `$openspec-explore` | `$openspec-propose` | `$openspec-apply-change {change}` |
+| OpenCode | `/opsx-explore` | `/opsx-propose` | `/opsx-apply {change}` |
+
+Quota models use `billing = "quota"` in `[models]`.
 
 After the first answer the boss reads the harness session record or OpenCode
 API and reports the model status as `confirmed`, `mismatch` or `unverifiable`.

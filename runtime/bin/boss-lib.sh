@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.7.0"
+BOSS_VERSION="2.8.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -638,21 +638,46 @@ config_limits_json() {
     '{max_apply_fix_rounds: $apply, max_review_rounds: $review}'
 }
 
-apply_template_for() {
-  local kind="${1:-}" engine="${2:-}"
-  if [ -n "$engine" ]; then
-    case "$engine" in
-      claude) printf '/opsx:apply {change}' ;;
-      codex) printf '$openspec-apply-change {change}' ;;
-      opencode) printf '/opsx-apply {change}' ;;
-      *) printf '/opsx-apply {change}' ;;
-    esac
-    return 0
-  fi
+# engine_openspec_spelling <kind> <explore|propose|apply> -- canonical
+# OpenSpec skill spelling table shared by prompt generation, apply templates
+# and boss init. Returns non-zero for an unknown engine or command.
+engine_openspec_spelling() {
+  local kind="${1:-}" name="${2:-}"
   case "$kind" in
-    claude) printf '/opsx:apply {change}' ;;
-    codex) printf '$openspec-apply-change {change}' ;;
-    *) printf '/opsx-apply {change}' ;;
+    claude)
+      case "$name" in
+        explore) printf '/openspec-explore\n' ;;
+        propose) printf '/openspec-propose\n' ;;
+        apply) printf '/openspec-apply-change {change}\n' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    codex)
+      case "$name" in
+        explore) printf '$openspec-explore\n' ;;
+        propose) printf '$openspec-propose\n' ;;
+        apply) printf '$openspec-apply-change {change}\n' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    opencode)
+      case "$name" in
+        explore) printf '/opsx-explore\n' ;;
+        propose) printf '/opsx-propose\n' ;;
+        apply) printf '/opsx-apply {change}\n' ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+apply_template_for() {
+  local kind="${1:-}" engine="${2:-}" target
+  target="${engine:-$kind}"
+  case "$target" in
+    claude|codex|opencode) engine_openspec_spelling "$target" apply ;;
+    *) printf '/opsx-apply {change}\n' ;;
   esac
 }
 
@@ -1258,13 +1283,14 @@ engine_command() {
   local kind="${1:-}" name="${2:-}"
   [ -n "$name" ] || die_json "engine_command_missing" "engine_command needs a command name"
   case "$kind" in
-    opencode) printf '/opsx-%s\n' "$name" ;;
-    claude) printf '/opsx:%s\n' "$name" ;;
-    codex)
+    claude|codex|opencode)
       case "$name" in
-        explore) printf '$openspec-explore\n' ;;
-        propose) printf '$openspec-propose\n' ;;
-        *) die_json "unknown_engine_command" "engine 'codex' has no OpenSpec spelling for '$name'" ;;
+        explore|propose)
+          engine_openspec_spelling "$kind" "$name" || {
+            die_json "unknown_engine_command" "engine '$kind' has no OpenSpec spelling for '$name'"
+          }
+          ;;
+        *) die_json "unknown_engine_command" "engine '$kind' has no OpenSpec spelling for '$name'" ;;
       esac
       ;;
     *) die_json "unknown_engine" "runner engine '${kind:-none}' has no OpenSpec command spelling; use opencode, claude or codex" ;;
@@ -1277,7 +1303,7 @@ plan_prompt_for() {
   propose="$(engine_command "$kind" propose)" || return 1
   case "$kind" in
     opencode) other="/opsx:explore" ;;
-    claude) other="/opsx-explore" ;;
+    claude) other="/opsx:explore" ;;
     codex) other="" ;;
   esac
   if [ -n "$prompt" ]; then
@@ -1298,26 +1324,57 @@ plan_prompt_for() {
             ;;
         esac
         ;;
+      claude)
+        case "$token" in
+          "$explore")
+            body="${body#"$explore"}"
+            body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            ;;
+          "$propose")
+            die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
+            ;;
+          /opsx:*|/opsx-*)
+            die_json "plan_prompt_engine" "the plan prompt begins with $token but this runner uses $explore; start with $explore"
+            ;;
+        esac
+        ;;
       *)
         case "$token" in
           "$explore")
             body="${body#"$explore"}"
             body="$(printf '%s' "$body" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
             ;;
-          "$other")
-            die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore"
+          "$propose")
+            die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
             ;;
           /opsx-propose|/opsx:propose)
             die_json "plan_prompt_propose" "the plan prompt begins with propose; the exploration must come first ($explore $scope)"
             ;;
+          "$other")
+            die_json "plan_prompt_engine" "the plan prompt begins with $other but this runner uses $explore; start with $explore"
+            ;;
         esac
         ;;
     esac
+    if [ "$kind" = "claude" ]; then
+      case "$body" in
+        *"/opsx:"*|*"/opsx-"*)
+          die_json "plan_prompt_engine" "the plan prompt uses a legacy /opsx spelling for Claude; start with $explore and use $propose"
+          ;;
+      esac
+    fi
     case "$body" in
       *"/opsx-propose"*|*"/opsx:propose"*)
         die_json "plan_prompt_propose" "the plan prompt carries propose in the operator context; keep workflow commands out of the question"
         ;;
     esac
+    if [ "$kind" = "claude" ]; then
+      case "$body" in
+        *"$propose"*)
+          die_json "plan_prompt_propose" "the plan prompt carries propose in the operator context; keep workflow commands out of the question"
+          ;;
+      esac
+    fi
     if [ "$kind" = "codex" ]; then
       case "$body" in
         *'$openspec-propose'*)

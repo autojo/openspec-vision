@@ -129,6 +129,22 @@ cmd_doctor() {
           doctor_add "codex_bypass:${name}" warn "Codex starts in bypass mode (--dangerously-bypass-approvals-and-sandbox); the command-pattern deny list is not enforced for Codex and ~/.codex/config.toml is never edited; boss doctor changed no file"
         fi
       fi
+      if [ "$rkind" = "claude" ]; then
+        local claude_apply claude_legacy=0 claude_has_skill=0
+        claude_apply="$(printf '%s' "$cfg" | jq -r --arg n "$name" '.runners[$n].apply // empty')"
+        [ -n "$claude_apply" ] || claude_apply="$(apply_template_for claude)"
+        case "$claude_apply" in *"/opsx:"*) claude_legacy=1 ;; esac
+        case "$claude_apply" in *openspec-apply-change*) claude_has_skill=1 ;; esac
+        if [ "$claude_legacy" -eq 1 ] || [ "$claude_has_skill" -eq 0 ]; then
+          if [ "$claude_legacy" -eq 1 ]; then
+            doctor_add "claude_apply_spelling:${name}" warn "Claude runner '${name}' apply template '${claude_apply}' uses a legacy /opsx: spelling; expected /openspec-apply-change {change}; boss doctor changed no file"
+          else
+            doctor_add "claude_apply_spelling:${name}" warn "Claude runner '${name}' apply template '${claude_apply}' does not mention openspec-apply-change; expected /openspec-apply-change {change}; boss doctor changed no file"
+          fi
+        else
+          doctor_add "claude_apply_spelling:${name}" ok "apply template: ${claude_apply}"
+        fi
+      fi
     done < <(printf '%s' "$cfg" | jq -r '(.runners // {}) | to_entries[] | "\(.key)\t\(.value.kind // "")"')
 
     local quota_kind quota_eval quota_status quota_hint quota_kinds quota_cfg

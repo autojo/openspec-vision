@@ -4,7 +4,9 @@
 # commands; no real workspace or user configuration is touched.
 
 set -u
-unset BOSS_CONFIG BOSS_PROFILE BOSS_SUITE_LOCK
+# Strip outer boss/supervisor/queue settings so nested boss commands start clean.
+unset BOSS_CONFIG BOSS_PROFILE BOSS_SUITE_LOCK BOSS_SUPERVISED BOSS_QUEUE_RUN_ID \
+  BOSS_QUEUE_START_ID BOSS_QUEUE_LAUNCH_ID BOSS_SUPERVISOR_STOP_BASELINE BOSS_EXPLICIT_RESUME
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 TMP="$(cd "$(mktemp -d)" && pwd -P)"
@@ -524,7 +526,7 @@ kind = "claude"
 model = "claude-opus-5-5"
 effort = "high"
 args = ["--permission-mode", "bypassPermissions"]
-apply = "/opsx:apply {change}"
+apply = "/openspec-apply-change {change}"
 
 [models."deepseek/deepseek-flash"]
 provider = "deepseek"
@@ -745,6 +747,8 @@ check_contains "init: gitignore has boss.toml" "boss.toml" "$(cat "$P_INIT/.giti
 check_contains "init: template has codex runner" 'kind = "codex"' "$(cat "$P_INIT/boss.toml")"
 check_contains "init: template has claude runner" 'kind = "claude"' "$(cat "$P_INIT/boss.toml")"
 check_contains "init: template has opencode runner" 'kind = "opencode"' "$(cat "$P_INIT/boss.toml")"
+check_contains "init: claude apply uses installed skill name" 'apply = "/openspec-apply-change {change}"' "$(cat "$P_INIT/boss.toml")"
+check_not_contains "init: no legacy claude apply default" '/opsx:apply' "$(cat "$P_INIT/boss.toml")"
 check_eq "init: generated config validates" "plan=codex apply=opencode review=claude boss=opencode" \
   "$(run_boss config-json --project "$P_INIT" | jq -r '"plan=\(.roles.plan) apply=\(.roles.apply) review=\(.roles.review) boss=\(.roles.boss)"')"
 check_contains "init: no global boss.toml path in template" "# This file is operator-owned" "$(cat "$P_INIT/boss.toml")"
@@ -764,6 +768,37 @@ out="$(run_boss doctor --project "$TMP/proj-tracked" --json)"
 check_eq "doctor: tracked config warns" "warn" "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="config_tracked") | .status')"
 check_contains "doctor: tracked hint names gitignore" "gitignored" "$(printf '%s' "$out" | jq -r '.checks[] | select(.id=="config_tracked") | .hint')"
 check_eq "doctor: did not modify config" "$h1" "$(sha256sum "$TMP/proj-tracked/boss.toml" | cut -d' ' -f1)"
+# Claude apply template spelling doctor checks: advisory, read-only.
+P_CLDOC="$TMP/proj-claude-doctor"
+make_project "$P_CLDOC"
+sed -i 's|^apply = "/openspec-apply-change {change}"|apply = "/opsx:apply {change}"|' "$P_CLDOC/boss.toml"
+h_cl_legacy="$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+doc_cl_legacy="$(run_boss doctor --project "$P_CLDOC" --json)"
+check_eq "claude doctor legacy: warning" "warn" "$(printf '%s' "$doc_cl_legacy" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .status')"
+cl_legacy_hint="$(printf '%s' "$doc_cl_legacy" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .hint')"
+check_contains "claude doctor legacy: names runner" "claude" "$cl_legacy_hint"
+check_contains "claude doctor legacy: names template" "/opsx:apply {change}" "$cl_legacy_hint"
+check_contains "claude doctor legacy: names expected command" "/openspec-apply-change {change}" "$cl_legacy_hint"
+check_eq "claude doctor legacy: advisory not fail" "advisory" "$(printf '%s' "$doc_cl_legacy" | jq -r 'if .status == "fail" then "fail" else "advisory" end')"
+check_eq "claude doctor legacy: no changed files" "false" "$(printf '%s' "$doc_cl_legacy" | jq -r '.changed_files')"
+check_eq "claude doctor legacy: config byte-identical" "$h_cl_legacy" "$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+sed -i 's|^apply = "/opsx:apply {change}"|apply = "/openspec-apply-change {change}"|' "$P_CLDOC/boss.toml"
+h_cl_valid="$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+doc_cl_valid="$(run_boss doctor --project "$P_CLDOC" --json)"
+check_eq "claude doctor valid: ok" "ok" "$(printf '%s' "$doc_cl_valid" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .status')"
+check_eq "claude doctor valid: config byte-identical" "$h_cl_valid" "$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+sed -i 's|^apply = "/openspec-apply-change {change}"|apply = "custom-wrapper {change}"|' "$P_CLDOC/boss.toml"
+h_cl_custom="$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+doc_cl_custom="$(run_boss doctor --project "$P_CLDOC" --json)"
+check_eq "claude doctor custom: warning" "warn" "$(printf '%s' "$doc_cl_custom" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .status')"
+cl_custom_hint="$(printf '%s' "$doc_cl_custom" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .hint')"
+check_contains "claude doctor custom: names template" "custom-wrapper {change}" "$cl_custom_hint"
+check_contains "claude doctor custom: names expected command" "/openspec-apply-change {change}" "$cl_custom_hint"
+check_eq "claude doctor custom: advisory not fail" "advisory" "$(printf '%s' "$doc_cl_custom" | jq -r 'if .status == "fail" then "fail" else "advisory" end')"
+check_eq "claude doctor custom: config byte-identical" "$h_cl_custom" "$(sha256sum "$P_CLDOC/boss.toml" | cut -d' ' -f1)"
+sed -i 's|^apply = "custom-wrapper {change}"|apply = "custom-wrapper /openspec-apply-change {change}"|' "$P_CLDOC/boss.toml"
+doc_cl_custom_ok="$(run_boss doctor --project "$P_CLDOC" --json)"
+check_eq "claude doctor custom skill: ok" "ok" "$(printf '%s' "$doc_cl_custom_ok" | jq -r '.checks[] | select(.id=="claude_apply_spelling:claude") | .status')"
 P_PYTEST="$TMP/proj-pytest"
 mkdir -p "$P_PYTEST/openspec"
 printf '[pytest]\n' >"$P_PYTEST/pytest.ini"
@@ -940,6 +975,40 @@ check_contains "workers: codex profile arg" "--profile work" "$starts"
 check_contains "workers: codex nudge suppressed" "--config notice.hide_rate_limit_model_nudge=true" "$starts"
 check_contains "workers: codex default bypass" "--dangerously-bypass-approvals-and-sandbox" "$starts"
 check_contains "workers: claude model arg" "--model claude-opus-5-5" "$starts"
+# Prompt/template spellings per engine.
+claude_plan="$(run_boss plan start c1 --project "$P_WORK" --runner claude)"
+claude_plan_prompt="$(printf '%s' "$claude_plan" | jq -r '.prompt')"
+check_contains "claude plan: explore spelling" '/openspec-explore c1' "$claude_plan_prompt"
+check_contains "claude plan: propose spelling" '/openspec-propose c1' "$claude_plan_prompt"
+check_not_contains "claude plan: no legacy explore spelling" '/opsx:explore' "$claude_plan_prompt"
+opencode_plan="$(run_boss plan start c1 --project "$P_WORK" --runner opencode)"
+opencode_plan_prompt="$(printf '%s' "$opencode_plan" | jq -r '.prompt')"
+check_contains "opencode plan: explore spelling" '/opsx-explore c1' "$opencode_plan_prompt"
+check_contains "opencode plan: propose spelling" '/opsx-propose c1' "$opencode_plan_prompt"
+claude_explore="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; explore_prompt_for claude "spell-cl"' _ "$ROOT")"
+check_contains "claude explore: explore spelling" '/openspec-explore spell-cl' "$claude_explore"
+check_contains "claude explore: propose spelling" '/openspec-propose spell-cl' "$claude_explore"
+codex_explore="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; explore_prompt_for codex "spell-cx"' _ "$ROOT")"
+check_contains "codex explore: explore spelling" '$openspec-explore spell-cx' "$codex_explore"
+check_contains "codex explore: propose spelling" '$openspec-propose spell-cx' "$codex_explore"
+opencode_explore="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; explore_prompt_for opencode "spell-oc"' _ "$ROOT")"
+check_contains "opencode explore: explore spelling" '/opsx-explore spell-oc' "$opencode_explore"
+check_contains "opencode explore: propose spelling" '/opsx-propose spell-oc' "$opencode_explore"
+claude_template="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; apply_template_for claude' _ "$ROOT")"
+check_eq "claude template: default apply" '/openspec-apply-change {change}' "$claude_template"
+codex_template="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; apply_template_for codex' _ "$ROOT")"
+check_eq "codex template: default apply unchanged" '$openspec-apply-change {change}' "$codex_template"
+opencode_template="$(bash -c '. "$1/runtime/bin/boss-lib.sh"; apply_template_for opencode' _ "$ROOT")"
+check_eq "opencode template: default apply unchanged" '/opsx-apply {change}' "$opencode_template"
+for wrong_prompt in "/opsx:explore c1" "/opsx:propose c1" "/opsx-apply c1"; do
+  : >"$STUB/claude-plan-wrong.log"
+  err="$(HERDR_AGENT_START_LOG="$STUB/claude-plan-wrong.log" run_boss_fail plan start c1 --project "$P_WORK" --runner claude --prompt "$wrong_prompt")"; rc=$?
+  check_eq "claude plan: wrong spelling rejected ($wrong_prompt)" "1" "$rc"
+  check_contains "claude plan: wrong spelling token ($wrong_prompt)" "plan_prompt_engine" "$err"
+  check_contains "claude plan: wrong spelling expected ($wrong_prompt)" '/openspec-explore' "$err"
+  check_eq "claude plan: no worker started ($wrong_prompt)" "0" \
+    "$(wc -l <"$STUB/claude-plan-wrong.log" | tr -d ' ')"
+done
 # Codex plan prompt spelling gate.
 plan_out="$(run_boss plan start c1 --project "$P_WORK")"
 plan_prompt="$(printf '%s' "$plan_out" | jq -r '.prompt')"
@@ -1765,8 +1834,14 @@ check_contains "skill: native workers" "--kind codex" "$skill_text"
 check_contains "skill: unverifiable" "unverifiable" "$skill_text"
 check_contains "skill: codex explore spelling" '$openspec-explore' "$skill_text"
 check_contains "skill: codex propose spelling" '$openspec-propose' "$skill_text"
+check_contains "skill: claude explore spelling" '/openspec-explore' "$skill_text"
+check_contains "skill: claude propose spelling" '/openspec-propose' "$skill_text"
+check_contains "skill: claude apply spelling" '/openspec-apply-change {change}' "$skill_text"
+check_not_contains "skill: no claude legacy apply" '/opsx:apply' "$skill_text"
 check_contains "skill: codex quota billing" 'billing = "quota"' "$skill_text"
 check_contains "docs: README codex spellings" '$openspec-explore' "$(cat "$ROOT/README.md")"
+check_contains "docs: README claude apply spelling" '/openspec-apply-change {change}' "$(cat "$ROOT/README.md")"
+check_not_contains "docs: README no claude legacy apply" '/opsx:apply' "$(cat "$ROOT/README.md")"
 check_contains "docs: CHANGELOG codex parity" "Codex engine spellings" "$(cat "$ROOT/CHANGELOG.md")"
 help_text="$(run_boss --help 2>&1)"
 for documented in run stop resume status request answer queue journal doctor test review session; do
@@ -2989,7 +3064,7 @@ check_eq "quota manual preserve: no state file invented" "absent" "$([ -e "$P_QN
 # 16. Version, manifest, generated wrappers and installer in a temporary HOME.
 new_stub_state install
 version_out="$(run_boss --version)"
-check_contains "version: names 2.7.0" "2.7.0" "$version_out"
+check_contains "version: names 2.8.0" "2.8.0" "$version_out"
 manifest_out="$("$ROOT/scripts/runtime-manifest.sh" --verify 2>&1)"; rc=$?
 check_eq "manifest: verify passes" "0" "$rc"
 check_contains "manifest: verify output" "runtime matches the manifest" "$manifest_out"
@@ -3011,7 +3086,7 @@ check_eq "installer: runtime installed" "present" "$([ -x "$IHOME/.local/bin/bos
 check_eq "installer: no global config created" "absent" "$([ -e "$IHOME/.config/openspec-boss/boss.toml" ] && echo present || echo absent)"
 check_eq "installer: no retired ACP binary" "absent" "$([ -e "$IHOME/.local/bin/boss-acp" ] && echo present || echo absent)"
 installed_version="$(env HOME="$IHOME" "$IHOME/.local/bin/boss" --version 2>&1)"
-check_contains "installer: installed version" "2.7.0" "$installed_version"
+check_contains "installer: installed version" "2.8.0" "$installed_version"
 check_eq "installer: request runtime installed" "present" "$([ -f "$IHOME/.local/bin/boss-request.sh" ] && echo present || echo absent)"
 uninst_out="$(env PATH="$BIN:$PATH" HOME="$IHOME" "$REAL_SHELL" "$ROOT/install.sh" --uninstall 2>&1)"; rc=$?
 check_eq "installer: uninstall succeeds" "0" "$rc"

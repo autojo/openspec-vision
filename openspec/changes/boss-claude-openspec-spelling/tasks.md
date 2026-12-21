@@ -2,33 +2,33 @@
 
 ## 1. Claude Code spellings and prompt gate
 
-- [ ] 1.1 Correct the Claude entries in `runtime/bin/boss-lib.sh`
+- [x] 1.1 Correct the Claude entries in `runtime/bin/boss-lib.sh`
       (`apply_template_for`, `engine_command`, `plan_prompt_for`) so explore,
       propose and apply use `/openspec-explore`, `/openspec-propose` and
       `/openspec-apply-change`; verify with `tests/run.sh` prompt/template
       assertions and new regressions that Codex and OpenCode spellings stay
       unchanged
-- [ ] 1.2 Update the plan-prompt validation for Claude to reject
+- [x] 1.2 Update the plan-prompt validation for Claude to reject
       `/opsx:explore`, `/opsx:propose` and `/opsx-apply` spellings with
       `plan_prompt_engine`; verify the failing prompt starts no worker and
       records the expected error
-- [ ] 1.3 Correct the `boss init`/test fixture Claude template to
+- [x] 1.3 Correct the `boss init`/test fixture Claude template to
       `apply = "/openspec-apply-change {change}"`; verify a generated config
       contains the corrected template and no `/opsx:apply` Claude default
-- [ ] 1.4 Update `README.md` and `boss/SKILL.md` to document the engine
+- [x] 1.4 Update `README.md` and `boss/SKILL.md` to document the engine
       spellings table including Claude and Codex/OpenCode; verify the docs no
       longer contain a Claude `/opsx:apply` example
 
 ## 2. Doctor warning and integration
 
-- [ ] 2.1 Add a read-only `boss doctor` check for Claude runners whose
+- [x] 2.1 Add a read-only `boss doctor` check for Claude runners whose
       `apply` template uses a legacy `/opsx:` spelling or lacks
       `openspec-apply-change`; verify it warns with the runner and expected
       command and leaves `boss.toml` byte-identical
-- [ ] 2.2 Add doctor regressions for a legacy Claude template, a valid
+- [x] 2.2 Add doctor regressions for a legacy Claude template, a valid
       `/openspec-apply-change {change}` template and a custom template; verify
       the warning is advisory and a valid template reports ok
-- [ ] 2.3 Update `CHANGELOG.md`, bump `BOSS_VERSION` and regenerate
+- [x] 2.3 Update `CHANGELOG.md`, bump `BOSS_VERSION` and regenerate
       `runtime/MANIFEST.sha256`; verify manifest, `bash -n`,
       `shellcheck -S warning`, `git diff --check` and
       `openspec validate --all --strict`

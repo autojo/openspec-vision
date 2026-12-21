@@ -106,6 +106,7 @@ kind = "claude"
 model = "claude-opus-5-5"
 effort = "high"
 args = ["--permission-mode", "bypassPermissions"]
+apply = "/openspec-apply-change {change}"
 
 [models."deepseek/deepseek-flash"]
 provider = "deepseek"
@@ -161,9 +162,18 @@ Codex's low-credit model-switch nudge cannot intercept a Herdr prompt; an
 explicit `notice.hide_rate_limit_model_nudge` setting in runner `args` takes
 precedence and is not duplicated, and `~/.codex/config.toml` is never edited.
 Codex starts also default to `--dangerously-bypass-approvals-and-sandbox`
-unless an explicit sandbox, approval or bypass flag is already present. Codex
-OpenSpec spellings are `$openspec-explore`, `$openspec-propose` and the
-existing `$openspec-apply-change {change}`.
+unless an explicit sandbox, approval or bypass flag is already present.
+
+OpenSpec command spellings are engine-specific:
+
+| Engine | Explore | Propose | Apply template |
+| --- | --- | --- | --- |
+| Claude Code | `/openspec-explore` | `/openspec-propose` | `/openspec-apply-change {change}` |
+| Codex | `$openspec-explore` | `$openspec-propose` | `$openspec-apply-change {change}` |
+| OpenCode | `/opsx-explore` | `/opsx-propose` | `/opsx-apply {change}` |
+
+Claude Code uses its installed `/openspec-*` skill names; a legacy `/opsx:`
+apply template is reported by `boss doctor` as a read-only warning.
 
 ### Subscription quota monitoring
 
