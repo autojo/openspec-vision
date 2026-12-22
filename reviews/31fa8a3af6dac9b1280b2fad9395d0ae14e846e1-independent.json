@@ -1,0 +1,48 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2250,
+      "title": "Terminal-session fallback can settle on a previous turn's idle marker when preprompt idle waiting consumed the prompt-start time",
+      "description": "`wait_opencode_settle` accepts the fallback when `time.idle >= start_ms` (boss-lib.sh:2250-2256), but callers capture `prompt_start_ms` before `send_prompt` runs (boss-apply.sh:164,313,388,438; boss-review.sh:139). For OpenCode, `send_prompt` first waits in `wait_opencode_idle_boundary` (boss-lib.sh:2575-2590) for a busy session to become idle and only then sends the prompt. If that preflight waits, the previous turn's idle timestamp is after `prompt_start_ms` but before the new prompt is delivered. Whenever the new prompt's user message is not yet visible in message history (the fallback branch itself requires `delivered != true`), `outcome: succeeded`, `idle >= busy`, active=false and jobs=0 hold for that previous idle, and two polls can settle the new prompt before its turn is visible or running. This contradicts design.md:91-93 ('a pre-prompt completed turn is explicitly rejected') and the spec's pre-prompt-idle fail-closed scenario. Capture the prompt-start timestamp after the preprompt idle boundary (or pass a send timestamp from send_prompt) and add a regression where the session is busy during preflight and becomes idle during the wait."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 1919,
+      "title": "Early-stop pagination treats a message without a timestamp as a covered prompt window and masks the truncation as history_capped=false",
+      "description": "`opencode_session_messages_collect_json` computes `ms` with a 0 fallback and stops the page walk when any collected message satisfies `ms <= $start` (boss-lib.sh:1919-1927). A transcript object without `.time.created`/`.time.updated`/`.created` yields `ms=0 <= prompt_start` and ends pagination after the first page even when the current prompt tag is on a later page. Probe: page 1 `[{id:a1,type:assistant,text:work},{id:a2,time.created:9000}]`, page 2 with current user prompt `tag-current` at 5000 returned `delivered:false, pages_read:1, message_count:2, history_capped:false`, reproducing the reported-missing delivery failure and hiding it as uncapped. Require a positive timestamp (`(ms) > 0 and (ms) <= $start`) or restrict the time branch to user messages, and add a timestamp-less fixture."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 6021,
+      "title": "Live-diagnostic regression is load-sensitive and its wait_for_bg condition also matches the timeout diagnostic",
+      "description": "With `BOSS_AGENT_SETTLE_TIMEOUT_MS=3000` (tests/run.sh:6021), the state first satisfies the wait_for_bg condition about 0.5s into the settle wait (poll sleep 0.5s). The test then runs 7 jq checks and two full `boss status` invocations (tests/run.sh:6029-6040). Measured on an idle host, state visibility to status-text snapshot took ~1.9s (about 2.4s of the 3s wait; each temp-project `boss status` takes ~0.9-1.1s), leaving <0.6s before the timeout path overwrites `settle_diagnostic.reason` with `timeout`; that would fail the `reason=unsettled` assertion at tests/run.sh:6041 under modest load. In addition, the wait condition at tests/run.sh:6027 does not require `reason == \"unsettled\"`/`settled == false`, so the timeout diagnostic satisfies it too and only the tight race assertions catch a missing live diagnostic. Raise the settle timeout (e.g. 10s) and add `.settle_diagnostic.reason == \"unsettled\"` and `.settled == false` to the wait_for_bg condition."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-opencode-settle-history/tasks.md",
+      "line": 46,
+      "title": "Task 3.2 remains unchecked and the executed test count/result is not reported in the change",
+      "description": "tasks.md:46-48 still reads `- [ ] 3.2 Run the full suite synchronously ... and report the executed test count and result`, and tasks.md has no Verification section. The runtime gate for this exact commit ran before the commit: `.boss/journal.md` records `test gate for boss-opencode-settle-history: pass (executed 1995)` at 15:26:57, `.boss/test-operation.json` has exit_code 0, and `/home/ps/.local/state/openspec-boss/logs/boss-opencode-settle-history-test-4rigSJWv` ends `1995 passed, 0 failed`. Check 3.2 and add the Verification note with the count, log path and static-check results, as prior changes did."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-status.sh",
+      "line": 390,
+      "title": "Docs claim history_capped is shown in the queue status tab, but the queue tab renderer omits it",
+      "description": "README.md:320-323, boss/SKILL.md:198-201 and CHANGELOG.md:18-21 say the live settle diagnostic is exposed in status (text and JSON), the queue status tab and the journal with `history_capped`. `queue_watch_render` (runtime/bin/boss-status.sh:390-394) prints outcome, messages, pages and elapsed_ms, but not `history_capped` or `delivered_by`/`fallback` (status text/JSON and journal do include them). Add `history_capped` to the queue tab line or scope the documentation wording to the surfaces that actually show it."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-opencode-settle-history/proposal.md",
+      "line": 49,
+      "title": "Proposal Impact omits the modified runtime/bin/boss-status.sh",
+      "description": "proposal.md:49-53 lists `runtime/bin/boss-lib.sh`, `tests/run.sh`, README, boss/SKILL.md, CHANGELOG, BOSS_VERSION and the manifest, but the committed diff also modifies `runtime/bin/boss-status.sh` for the status text and queue tab evidence fields. Add it to the Impact list so the change artifacts match the diff."
+    }
+  ],
+  "reviewed_sha": "31fa8a3af6dac9b1280b2fad9395d0ae14e846e1"
+}

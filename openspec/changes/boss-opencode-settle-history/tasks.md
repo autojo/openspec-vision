@@ -43,9 +43,22 @@
       `runtime/MANIFEST.sha256`; verify `./scripts/runtime-manifest.sh --verify`,
       `bash -n`, `shellcheck -S warning`, `git diff --check` and
       `openspec validate --all --strict`
-- [ ] 3.2 Run the full suite synchronously through
+- [x] 3.2 Run the full suite synchronously through
       `boss run-locked --project /home/ps/work/vision-skill -- bash -lc './tests/run.sh'`
       with the tree frozen and report the executed test count and result
+
+## Verification
+
+- Runtime acceptance gate for `boss-opencode-settle-history` commit `31fa8a3`
+  (`boss-opencode-settle-history-test-4rigSJWv`, 2026-12-22T15:26:57,
+  exit_code 0): **1995 passed, 0 failed**; log
+  `/home/ps/.local/state/openspec-boss/logs/boss-opencode-settle-history-test-4rigSJWv`.
+- Review-fix focused diagnostics: paginated history **33/33**, paged and
+  fallback e2e **22/22**, fallback rejection and preflight-idle **21/21**,
+  live diagnostics **18/18**.
+- Static checks: `./scripts/runtime-manifest.sh --verify` **15 files OK**;
+  `bash -n`, `shellcheck -S warning` and `git diff --check` clean;
+  `openspec validate --all --strict` **20 passed, 0 failed**.
 
 ## Workflow follow-up
 

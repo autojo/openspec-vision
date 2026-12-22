@@ -48,6 +48,7 @@ None.
 
 ## Impact
 
-`runtime/bin/boss-lib.sh`, `tests/run.sh`, `README.md`, `boss/SKILL.md`,
+`runtime/bin/boss-lib.sh`, `runtime/bin/boss-status.sh`, `runtime/bin/boss-apply.sh`,
+`runtime/bin/boss-review.sh`, `tests/run.sh`, `README.md`, `boss/SKILL.md`,
 `CHANGELOG.md`, `BOSS_VERSION` and `runtime/MANIFEST.sha256`. No
 `boss.toml`, runner, queue or OpenSpec artifact-format changes.

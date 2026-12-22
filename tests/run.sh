@@ -5777,6 +5777,16 @@ path, total, start = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 msgs = [{"id": "a%d" % i, "type": "assistant", "time": {"created": start + i}, "text": "work"} for i in range(total)]
 json.dump(msgs, open(path, "w"))
 PY
+python3 - "$STUB/messages-notime.json" <<'PY'
+import json, sys
+msgs = [
+    {"id": "u1", "type": "user", "time": {"created": 5000}, "text": "prompt tag-current"},
+    {"id": "i1", "type": "idle", "time": {"created": 7000}, "outcome": "succeeded"},
+    {"id": "a1", "type": "assistant", "text": "work"},
+    {"id": "a2", "type": "assistant", "time": {"created": 9000}, "text": "work"},
+]
+json.dump(msgs, open(sys.argv[1], "w"))
+PY
 ev78="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_API_SCRIPT_PATHS=1 \
   OPENCODE_STUB_API_SCRIPT="$OC_PAGED_SCRIPT" \
   OC_PAGED_MESSAGES_FILE="$STUB/messages-78.json" OC_PAGED_PAGE_SIZE=50 \
@@ -5823,6 +5833,17 @@ check_eq "opencode history cap: message count" "20" "$(printf '%s' "$cap_out" | 
 check_eq "opencode history cap: pages read" "2" "$(printf '%s' "$cap_out" | jq -r '.pages_read')"
 check_eq "opencode history cap: capped reported" "true" "$(printf '%s' "$cap_out" | jq -r '.history_capped')"
 check_eq "opencode history cap: page walk bounded" "2" "$(wc -l <"$STUB/query-cap.log" | tr -d ' ')"
+notime_out="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" OPENCODE_STUB_API_SCRIPT_PATHS=1 \
+  OPENCODE_STUB_API_SCRIPT="$OC_PAGED_SCRIPT" \
+  OC_PAGED_MESSAGES_FILE="$STUB/messages-notime.json" OC_PAGED_PAGE_SIZE=2 \
+  OC_PAGED_QUERY_LOG="$STUB/query-notime.log" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_turn_evidence_json ses-h 5000 tag-current' _ "$ROOT")"
+check_eq "opencode history no-timestamp: delivered" "true" "$(printf '%s' "$notime_out" | jq -r '.delivered')"
+check_eq "opencode history no-timestamp: idle marker" "succeeded" "$(printf '%s' "$notime_out" | jq -r '.idle_outcome')"
+check_eq "opencode history no-timestamp: message count" "4" "$(printf '%s' "$notime_out" | jq -r '.message_count')"
+check_eq "opencode history no-timestamp: pages read" "2" "$(printf '%s' "$notime_out" | jq -r '.pages_read')"
+check_eq "opencode history no-timestamp: not capped" "false" "$(printf '%s' "$notime_out" | jq -r '.history_capped')"
+check_eq "opencode history no-timestamp: followed cursor" "1" "$(grep -c 'cursor=' "$STUB/query-notime.log" || true)"
 short_out="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" \
   OPENCODE_STUB_MESSAGES_JSON='[{"id":"u1","type":"user","time":{"created":1000},"text":"tag-short"},{"id":"i1","type":"idle","time":{"created":2000},"outcome":"succeeded"}]' \
   bash -c '. "$1/runtime/bin/boss-lib.sh"; opencode_session_turn_evidence_json ses-short 1000 tag-short' _ "$ROOT")"
@@ -5951,6 +5972,34 @@ out="$(HERDR_PROMPT_HOOK="$OC_HOOK_SCRIPT" \
 check_eq "opencode fallback preprompt: times out" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "opencode fallback preprompt: idle before prompt start" "true" "$(jq -r '.settle_diagnostic.idle < .settle_diagnostic.prompt_start_ms' "$P_OC_FBP/.boss/state.json")"
 check_eq "opencode fallback preprompt: no test gate" "0" "$(grep -c 'test gate for oc-fb-pre' "$P_OC_FBP/.boss/journal.md" || true)"
+# A busy preflight waits for the previous turn to become idle; the previous
+# idle timestamp is after the pre-send capture but before the actual send and
+# must not settle the new turn through the terminal-session fallback.
+new_stub_state opencode-fallback-preflight-idle
+P_OC_PFI="$TMP/proj-opencode-fallback-preflight-idle"
+oc_paged_project "$P_OC_PFI" "oc-fb-pfi"
+printf '{"data":{"ses-pfi":{"type":"running"}}}' >"$STUB/active.json"
+(
+  sleep 0.7
+  printf '{"data":{}}' >"$STUB/active.json"
+  flip_now="$(date +%s%3N)"
+  printf '{"data":{"id":"ses-pfi","time":{"busy":%s,"idle":%s},"outcome":"succeeded"}}\n' "$((flip_now - 500))" "$flip_now" >"$STUB/detail.json"
+) &
+pfi_flip=$!
+out="$(HERDR_PROMPT_HOOK="$OC_HOOK_SCRIPT" \
+  OC_HOOK_MODE=no-tag OC_HOOK_TOTAL=5 OC_HOOK_MESSAGES_FILE="$STUB/messages.json" \
+  OC_HOOK_SESSION_ID=ses-pfi \
+  OPENCODE_STUB_API_SCRIPT_PATHS=1 OPENCODE_STUB_API_SCRIPT="$OC_PAGED_SCRIPT" \
+  OC_PAGED_MESSAGES_FILE="$STUB/messages.json" OC_PAGED_DETAIL_FILE="$STUB/detail.json" \
+  OC_PAGED_PAGE_SIZE=200 \
+  OPENCODE_STUB_SESSION_ID=ses-pfi OPENCODE_STUB_ACTIVE_FILE="$STUB/active.json" \
+  OPENCODE_STUB_SESSION_MARKER="$STUB/pfi-started" HERDR_STUB_START_MARKER="$STUB/pfi-started" \
+  BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS=5000 BOSS_AGENT_SETTLE_TIMEOUT_MS=3000 \
+  run_boss run --project "$P_OC_PFI" --once --json)"
+wait "$pfi_flip" 2>/dev/null || true
+check_eq "opencode fallback preflight idle: times out" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "opencode fallback preflight idle: idle older than actual send" "true" "$(jq -r '.settle_diagnostic.idle < .settle_diagnostic.prompt_start_ms' "$P_OC_PFI/.boss/state.json")"
+check_eq "opencode fallback preflight idle: no test gate" "0" "$(grep -c 'test gate for oc-fb-pfi' "$P_OC_PFI/.boss/journal.md" || true)"
 new_stub_state opencode-fallback-failed
 P_OC_FBF="$TMP/proj-opencode-fallback-failed"
 oc_paged_project "$P_OC_FBF" "oc-fb-failed"
@@ -6018,13 +6067,13 @@ env PATH="$BIN:$PATH" HOME="$HOMEDIR" BOSS_STATE_DIR="$STATE" BOSS_LOG_FILE="$TM
   OC_PAGED_MESSAGES_FILE="$STUB/live-messages.json" OC_PAGED_DETAIL_FILE="$STUB/live-detail.json" \
   OC_PAGED_PAGE_SIZE=1 OC_PAGED_QUERY_LOG="$STUB/live-query.log" \
   BOSS_OPENCODE_MESSAGES_MAX_PAGES=2 BOSS_OPENCODE_SETTLE_DIAGNOSTIC_INTERVAL_MS=200 \
-  BOSS_AGENT_SETTLE_TIMEOUT_MS=3000 \
+  BOSS_AGENT_SETTLE_TIMEOUT_MS=10000 \
   OPENCODE_STUB_SESSION_ID=ses-live OPENCODE_STUB_ACTIVE_FILE="$STUB/live-active.json" \
   OPENCODE_STUB_SESSION_MARKER="$STUB/live-started" HERDR_STUB_START_MARKER="$STUB/live-started" \
   bash "$ROOT/runtime/bin/boss" run --project "$P_OC_LIVE" --once --json >"$STUB/live.out" 2>"$STUB/live.err" &
 live_pid=$!
 wait_for_bg "opencode live diagnostic: state shows wait evidence" \
-  '[ -f "$P_OC_LIVE/.boss/state.json" ] && jq -e ".phase == \"apply\" and .settle_diagnostic != null and .settle_diagnostic.delivered == false and .settle_diagnostic.message_count == 2 and .settle_diagnostic.pages_read == 2 and .settle_diagnostic.history_capped == true and .settle_diagnostic.outcome == \"succeeded\" and .settle_diagnostic.active == true and .settle_diagnostic.running_jobs == 0 and (.settle_diagnostic.elapsed_ms // -1) >= 100" "$P_OC_LIVE/.boss/state.json" >/dev/null 2>&1' "$live_pid"
+  '[ -f "$P_OC_LIVE/.boss/state.json" ] && jq -e ".phase == \"apply\" and .settle_diagnostic != null and .settle_diagnostic.reason == \"unsettled\" and .settle_diagnostic.settled == false and .settle_diagnostic.delivered == false and .settle_diagnostic.message_count == 2 and .settle_diagnostic.pages_read == 2 and .settle_diagnostic.history_capped == true and .settle_diagnostic.outcome == \"succeeded\" and .settle_diagnostic.active == true and .settle_diagnostic.running_jobs == 0 and (.settle_diagnostic.elapsed_ms // -1) >= 100" "$P_OC_LIVE/.boss/state.json" >/dev/null 2>&1' "$live_pid"
 check_eq "opencode live diagnostic: visible before timeout" "true" "$(kill -0 "$live_pid" 2>/dev/null && echo true || echo false)"
 live_state="$(cat "$P_OC_LIVE/.boss/state.json")"
 check_eq "opencode live diagnostic: state delivered false" "false" "$(printf '%s' "$live_state" | jq -r '.settle_diagnostic.delivered')"
@@ -6045,7 +6094,7 @@ check_contains "opencode live diagnostic: status text outcome" "outcome=succeede
 check_contains "opencode live diagnostic: status text elapsed" "elapsed_ms=" "$live_status_text"
 check_contains "opencode live diagnostic: journal live evidence" "OpenCode worker settle evidence: reason=unsettled" "$(cat "$P_OC_LIVE/.boss/journal.md")"
 check_contains "opencode live diagnostic: journal live counts" "messages=2 pages=2 history_capped=true" "$(cat "$P_OC_LIVE/.boss/journal.md")"
-wait_bounded "$live_pid" 10 || true
+wait_bounded "$live_pid" 20 || true
 live_out="$(cat "$STUB/live.out")"
 check_eq "opencode live diagnostic: active session eventually times out" "worker_settle_timeout" "$(printf '%s' "$live_out" | jq -r '.outcome')"
 

@@ -142,6 +142,7 @@ review_worker_turn() {
   if [ "$prompt_rc" -ne 0 ]; then
     return "$prompt_rc"
   fi
+  if [ -n "${BOSS_LAST_PROMPT_SENT_MS:-}" ]; then prompt_start_ms="$BOSS_LAST_PROMPT_SENT_MS"; fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" review "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"

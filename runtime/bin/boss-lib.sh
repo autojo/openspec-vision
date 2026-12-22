@@ -38,6 +38,7 @@ BOSS_ARTIFACT_GUARD_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_TIMEOUT_MS:-180000}"
 BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS:-}"
 BOSS_ARTIFACT_GUARD_POLL_MS="${BOSS_ARTIFACT_GUARD_POLL_MS:-500}"
 BOSS_LAST_PROMPT_NONCE=""
+BOSS_LAST_PROMPT_SENT_MS=""
 BOSS_OPENCODE_SETTLE_DIAGNOSTIC=""
 BOSS_OPENCODE_SETTLE_PATH=""
 BOSS_CODEX_SETTLE_DIAGNOSTIC=""
@@ -1923,7 +1924,7 @@ opencode_session_messages_collect_json() {
         def txt: (((.text // "") | tostring) + " " + ([.content[]? | select(type == "object" and .type == "text") | (.text // "")] | join(" ")));
         any(.[]?; type == "object"
           and ((($nonce != "") and .type == "user" and ((txt) | contains($nonce)))
-               or (($start > 0) and ((ms) <= $start))))' >/dev/null 2>&1; then
+               or (($start > 0) and ((ms) > 0) and ((ms) <= $start))))' >/dev/null 2>&1; then
         stop=1
       fi
     fi
@@ -2561,6 +2562,7 @@ send_prompt() {
   local codex_session_id="${10:-}" codex_started_at="${11:-}"
   local out rc code deadline wait_s now remaining rpc_timeout state
   local nonce send_text grace_deadline extra drift_json pre_rc=0 diag
+  BOSS_LAST_PROMPT_SENT_MS=""
   nonce="boss-$(sha1_hex "$(now_ms)-$$-${RANDOM:-0}-$text" | cut -c1-16)"
   BOSS_LAST_PROMPT_NONCE="$nonce"
   send_text="$text
@@ -2589,6 +2591,7 @@ Delivery tag (ignore): $nonce"
       fi
       opencode_settle_diagnostic_clear "$cwd"
     fi
+    BOSS_LAST_PROMPT_SENT_MS="$(now_ms)"
     out="$(exec 8>&-; herdr agent prompt "$agent" "$send_text" 2>&1)"
     rc=$?
     if [ "$rc" -eq 0 ]; then

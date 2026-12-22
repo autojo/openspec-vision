@@ -170,6 +170,7 @@ cmd_plan() {
   if [ "$plan_prompt_rc" -ne 0 ]; then
     exit "$plan_prompt_rc"
   fi
+  if [ -n "${BOSS_LAST_PROMPT_SENT_MS:-}" ]; then prompt_start_ms="$BOSS_LAST_PROMPT_SENT_MS"; fi
   jq -nc --arg project "$project" --arg status "started" --arg scope "$scope" \
     --arg runner "$(printf '%s' "$runner" | jq -r '.name')" --arg kind "$kind" \
     --argjson w "$worker" --arg plan_prompt "$plan_prompt" \
@@ -318,6 +319,7 @@ cmd_dispatch() {
     state_finish_worker_turn "$project"
     exit "$prompt_rc"
   fi
+  if [ -n "${BOSS_LAST_PROMPT_SENT_MS:-}" ]; then prompt_start_ms="$BOSS_LAST_PROMPT_SENT_MS"; fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" apply "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"
@@ -393,6 +395,7 @@ run_exploration() {
     state_finish_worker_turn "$project"
     return "$prompt_rc"
   fi
+  if [ -n "${BOSS_LAST_PROMPT_SENT_MS:-}" ]; then prompt_start_ms="$BOSS_LAST_PROMPT_SENT_MS"; fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" plan "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"
@@ -443,6 +446,7 @@ run_apply_prompt() {
     state_finish_worker_turn "$project"
     return "$prompt_rc"
   fi
+  if [ -n "${BOSS_LAST_PROMPT_SENT_MS:-}" ]; then prompt_start_ms="$BOSS_LAST_PROMPT_SENT_MS"; fi
   if [ "$kind" = "opencode" ]; then
     worker="$(opencode_worker_backfill "$project" apply "$worker" "$project" "$prompt_start_ms" "$BOSS_OPENCODE_SESSION_WAIT_MS" 2>/dev/null || true)"
     worker_wait_sid="$(worker_opencode_session_id "$worker")"
