@@ -1,0 +1,55 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-status.sh",
+      "line": 401,
+      "title": "boss queue run does not validate queued runner overrides before launching the supervisor and status tab",
+      "description": "queue_start resolves only role apply with an empty change argument (boss-status.sh:401), so when there is no active change it validates only the boss.toml default and never reads the next queued entry's runners object. A pending entry with `apply=missing-runner` therefore passes `boss queue run`; start-queue launches the supervisor and queue-view opens the Herdr status tab (boss-status.sh:403-409), and only the later supervisor child `boss run` fails with unknown_runner (and retries). This contradicts design.md's Goals (\"Validate unknown runners before any branch, tab or worker is created\"), the README/CHANGELOG claim that unknown overrides fail before any branch, tab or worker, and the spec scenario saying no tab starts for the change. Validate the active/next change's overrides (e.g. via change_runners_snapshot_json/ensure_active_change_runners_snapshot) before start-queue, and add a `boss queue run` unknown-runner regression."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_state.py",
+      "line": 188,
+      "title": "boss queue set drops existing role overrides on one-cell table rows",
+      "description": "rewrite_table_line only updates cells[1] and appends role_suffix(runners) inside `if len(cells) >= 2`. A one-column table entry accepted by parse_line (len(cells) >= 1), such as `| single [apply=claude] |`, is rewritten without any suffix: my probe `queue-set <project> single - review=codex` returned JSON runners `{apply: claude, review: codex}` but wrote `| single|`, and queue-list then exposed no runners at all. The requirement says boss queue set preserves existing overrides and renders the canonical suffix rather than dropping it. Preserve the suffix for one-cell rows (or create a status cell) and add a table regression for that shape."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_state.py",
+      "line": 236,
+      "title": "Status updates can round-trip to the wrong status when a preserved description contains a status word",
+      "description": "Because the new rewrite preserves unrelated description text after the status, `boss queue set note-change --status active` on `- [ ] note-change — pending — operator note: done later [apply=claude-core]` writes `- [ ] note-change — active — operator note: done later [apply=claude-core]`. parse_line (boss_state.py:132-139) then scans the entire rest of the line and prefers done/archived/complete over active, so `boss queue --json` reports `status: done` and queue_next_change skips the change. The new tests only use `operator note` with no status keywords. Make the status parse/rewrite unambiguous (parse status from the status segment or ensure the canonical status cannot be overridden by preserved description text) and add a regression."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-review.sh",
+      "line": 136,
+      "title": "boss review --runner journals the wrong source for an explicit CLI runner",
+      "description": "cmd_review accepts `--runner` and resolves it directly at boss-review.sh:238-239, but review_worker_turn calls runner_source_for without the explicit flag. runner_source_for compares the selected runner name with role_runner_name_and_source, so `boss review start <change> --runner opencode` against a default review runner codex journals `source default`, and an explicit runner matching the queue override journals `source queue` instead of `source cli`. The spec's precedence and journal visibility require explicit CLI --runner to win and journals to record the chosen runner/source. Pass the explicit runner through to review_worker_turn/runner_source_for (or emit cli when --runner was used) and add a journal assertion for explicit review."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-queue-runner-overrides/specs/boss-autonomous-loop/spec.md",
+      "line": 27,
+      "title": "Clear-override scenario conflicts with snapshot immutability for running changes",
+      "description": "The `Clear an override` scenario says `boss queue set <change> --apply none` removes the apply override and the role falls back to the project default, without qualifying the change state. The design and implementation deliberately keep an active change's snapshot authoritative (ensure_active_change_runners_snapshot and role_runner_name_and_source), so clearing the queue override for a running change does not fall back to the project default; it only does so for a pending/not-started change. Scope the scenario/requirement to a pending change or document the active-snapshot exception so the archived spec does not contradict the snapshot requirement."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-queue-runner-overrides/tasks.md",
+      "line": 41,
+      "title": "Task 2.6 is left unchecked and the executed test count/result is not reported in the change artifacts",
+      "description": "Task 2.6 still reads `- [ ] 2.6 Run the full suite synchronously through boss run-locked ... and report the executed test count and result` (tasks.md:41-43), and no executed count or result appears in tasks.md, CHANGELOG.md or the commit message. The actual runtime gate did run before this commit: .boss/journal.md records `test gate for boss-queue-runner-overrides: pass (executed 1827)` and /home/ps/.local/state/openspec-boss/logs/boss-queue-runner-overrides-test-XpDTR5oq ends `1827 passed, 0 failed`. Check task 2.6 and add the Verification note with the count and log path, as the previous change's tasks.md did."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/lib/boss_state.py",
+      "line": 370,
+      "title": "boss queue set writes unrecognized --status values verbatim into queue.md",
+      "description": "The old cmd_queue_set normalized any value other than done/active to pending; the new status_explicit path passes the raw status straight into rewrite_queue_line and the result JSON. The CLI usage documents `--status pending|done|active` but neither cmd_queue nor cmd_queue_set validates it, so `boss queue set foo --status bogus` now writes `- [ ] foo — bogus` into openspec/queue.md and returns `{\"status\":\"bogus\"}` (probe). Validate the status at the CLI/state layer (usage error) or normalize unknown values to pending, and add a regression for invalid status."
+    }
+  ],
+  "reviewed_sha": "320cd47cf8ab853ddfd9aa24b475e928985f110d"
+}

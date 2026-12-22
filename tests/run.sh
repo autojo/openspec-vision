@@ -5688,8 +5688,10 @@ cat >"$P_QRO/openspec/queue.md" <<'EOF'
 - [ ] trailing-prose — pending see [note]
 - [ ] malformed — pending [apply=]
 - [ ] keep-note — pending — operator note [apply=claude-core]
+- [ ] note-done — pending — operator note: done later [apply=claude]
 | table-one | pending [apply=claude-core] |
 | table-two | active | [plan=claude review=claude] |
+| single [apply=claude] |
 EOF
 qjson="$(run_boss queue --project "$P_QRO" --json)"
 check_eq "queue override: list apply parsed" "claude-core" \
@@ -5708,6 +5710,10 @@ check_eq "queue override: table trailing block parsed" "claude-core" \
   "$(printf '%s' "$qjson" | jq -r '.queue[] | select(.change=="table-one") | .runners.apply')"
 check_eq "queue override: table last cell parsed" "active/claude/claude" \
   "$(printf '%s' "$qjson" | jq -r '.queue[] | select(.change=="table-two") | "\(.status)/\(.runners.plan)/\(.runners.review)"')"
+check_eq "queue override: one-column table parsed" "claude" \
+  "$(printf '%s' "$qjson" | jq -r '.queue[] | select(.change=="single") | .runners.apply')"
+check_eq "queue override: description status word does not win" "pending" \
+  "$(printf '%s' "$qjson" | jq -r '.queue[] | select(.change=="note-done") | .status')"
 run_boss queue add cli-added --review claude --plan codex --apply claude --project "$P_QRO" >/dev/null
 check_contains "queue override: add renders canonical suffix" \
   "- [ ] cli-added — pending [plan=codex apply=claude review=claude]" "$(cat "$P_QRO/openspec/queue.md")"
@@ -5729,6 +5735,27 @@ check_contains "queue override: role update keeps unrelated text" \
 run_boss queue set table-one --status active --project "$P_QRO" >/dev/null
 check_contains "queue override: table status update preserves override" \
   "| table-one | active [apply=claude-core] |" "$(cat "$P_QRO/openspec/queue.md")"
+run_boss queue set single --review codex --project "$P_QRO" >/dev/null
+check_contains "queue override: one-column table keeps suffix" \
+  "| single | pending [apply=claude review=codex] |" "$(cat "$P_QRO/openspec/queue.md")"
+qsingle="$(run_boss queue --project "$P_QRO" --json)"
+check_eq "queue override: one-column table runners exposed" "claude/codex" \
+  "$(printf '%s' "$qsingle" | jq -r '.queue[] | select(.change=="single") | "\(.runners.apply)/\(.runners.review)"')"
+run_boss queue set note-done --status active --project "$P_QRO" >/dev/null
+check_eq "queue override: preserved description status round-trips" "active" \
+  "$(run_boss queue --project "$P_QRO" --json | jq -r '.queue[] | select(.change=="note-done") | .status')"
+check_contains "queue override: preserved description text remains" \
+  "- [ ] note-done — active — operator note: done later [apply=claude]" "$(cat "$P_QRO/openspec/queue.md")"
+qhash_invalid_before="$(sha256sum "$P_QRO/openspec/queue.md" | cut -d' ' -f1)"
+err="$(run_boss_fail queue set keep-note --status bogus --project "$P_QRO")"; rc=$?
+check_eq "queue override: invalid status rejected" "2" "$rc"
+check_contains "queue override: invalid status message" "pending, done or active" "$err"
+check_eq "queue override: invalid status leaves queue" "$qhash_invalid_before" \
+  "$(sha256sum "$P_QRO/openspec/queue.md" | cut -d' ' -f1)"
+run_boss queue add review-check --review claude --project "$P_QRO" >/dev/null
+run_boss review start review-check --project "$P_QRO" --runner claude --json >/dev/null
+check_contains "queue override: explicit review journals cli source" \
+  "(reviewer claude, source cli)" "$(cat "$P_QRO/.boss/journal.md")"
 qhash_before="$(sha256sum "$P_QRO/openspec/queue.md" | cut -d' ' -f1)"
 qdoc="$(run_boss doctor --project "$P_QRO" --json)"
 check_eq "queue override: doctor valid overrides ok" "ok" \
@@ -5865,6 +5892,14 @@ check_contains "queue override unknown: doctor names runner" "missing-runner" \
   "$(printf '%s' "$uk_doc" | jq -r '.checks[] | select(.id=="queue_runners") | .hint')"
 check_eq "queue override unknown: doctor read-only" "$uk_hash_before" \
   "$(sha256sum "$P_QOR_UK/openspec/queue.md" | cut -d' ' -f1)"
+err="$(run_boss_fail queue run --project "$P_QOR_UK" --json)"; rc=$?
+check_eq "queue override unknown: queue run fails" "1" "$rc"
+check_contains "queue override unknown: queue run error token" "unknown_runner" "$err"
+check_contains "queue override unknown: queue run names runner" "missing-runner" "$err"
+check_eq "queue override unknown: queue run starts no supervisor" "absent" \
+  "$([ -f "$P_QOR_UK/.boss/supervisor.json" ] && echo present || echo absent)"
+check_eq "queue override unknown: queue run opens no status tab" "0" \
+  "$(grep -c 'Boss queue' "$HERDR_STUB_LOG" || true)"
 
 # --------------------------------------------------------------- result ---
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

@@ -111,12 +111,13 @@ review_evidence_stamp() {
   python3 -c 'from pathlib import Path; import sys; f=Path(sys.argv[1]).stat(); print(f.st_ino, f.st_mtime_ns, f.st_ctime_ns, f.st_size)' "$1" 2>/dev/null
 }
 
-# review_worker_turn <project> <change> <runner-json> [stale-file] -- prompt the configured
-# reviewer for the committed HEAD, wait, verify its model and read the verdict.
+# review_worker_turn <project> <change> <runner-json> [stale-file] [explicit-runner]
+# -- prompt the configured reviewer for the committed HEAD, wait, verify its
+# model and read the verdict.
 review_worker_turn() {
   local project="$1" change="$2" runner="$3"
   local sha kind agent worker worker_started worker_session worker_wait_sid session_id model_result verdict round window_round findings_json result file md prompt resume_note
-  local prompt_start_ms wait_rc=0 session_source prev_shas prompt_rc=0 stale_file="${4:-}" stale_stamp=""
+  local prompt_start_ms wait_rc=0 session_source prev_shas prompt_rc=0 stale_file="${4:-}" stale_stamp="" explicit_runner="${5:-}"
   sha="$(git -C "$project" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$sha" ] || sha="unknown"
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
@@ -133,7 +134,7 @@ review_worker_turn() {
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   local review_runner_name review_runner_source
   review_runner_name="$(printf '%s' "$runner" | jq -r '.name')"
-  review_runner_source="$(runner_source_for "$project" review "$review_runner_name" "$change")"
+  review_runner_source="$(runner_source_for "$project" review "$review_runner_name" "$change" "$explicit_runner")"
   journal_append "$project" "review round for $change at $sha started (reviewer $review_runner_name, source $review_runner_source)"
   prompt_start_ms="$(now_ms)"
   send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
@@ -257,7 +258,7 @@ cmd_review() {
     return 0
   fi
   local review_rc=0
-  verdict="$(exec 8>&-; review_worker_turn "$project" "$change" "$runner")" || review_rc=$?
+  verdict="$(exec 8>&-; review_worker_turn "$project" "$change" "$runner" "" "$runner_name")" || review_rc=$?
   if [ "$review_rc" -eq 2 ]; then
     die_json "worker_settle_unavailable" "OpenCode review worker for $change could not be bound to a readable session timing record"
   elif [ "$review_rc" -eq 3 ]; then

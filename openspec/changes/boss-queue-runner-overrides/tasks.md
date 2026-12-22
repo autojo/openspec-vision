@@ -38,9 +38,19 @@
       `runtime/MANIFEST.sha256`; verify manifest, `bash -n`,
       `shellcheck -S warning`, `git diff --check` and
       `openspec validate --all --strict`
-- [ ] 2.6 Run the full suite synchronously through
+- [x] 2.6 Run the full suite synchronously through
       `boss run-locked --project /home/ps/work/vision-skill -- bash -lc './tests/run.sh'`
       with the tree frozen and report the executed test count and result
+
+## Verification
+
+- The boss runtime acceptance gate for commit `320cd47` executed the full
+  suite: **1827 passed, 0 failed** (log
+  `/home/ps/.local/state/openspec-boss/logs/boss-queue-runner-overrides-test-XpDTR5oq`).
+  The following review-fix commit adds regressions for `boss queue run`
+  override validation, one-column table rows, status-word round-tripping,
+  explicit review runner source and invalid status values; the next runtime
+  gate reruns the full suite.
 
 ## Workflow follow-up
 

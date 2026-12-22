@@ -19,6 +19,11 @@
   journal lines report effective runners and their sources; complete-artifact
   changes with an apply override skip exploration and start apply with the
   overridden runner. `boss doctor` validates queue override names read-only.
+- `boss queue run` preflights the active or next change's queue override
+  runner names before launching a supervisor or status tab; `boss queue set`
+  rejects unknown `--status` values, preserves overrides on one-column table
+  rows, and parses the canonical status ahead of preserved description text;
+  explicit `boss review --runner` journals source `cli`.
 - `BOSS_VERSION` is `2.9.0`.
 
 ## 2.8.0

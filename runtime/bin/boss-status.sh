@@ -396,9 +396,17 @@ queue_view_watch() {
 }
 
 queue_start() {
-  local project="$1" json_only="$2" result run_id view
+  local project="$1" json_only="$2" result run_id view active_change target_change
   git_repo_check "$project"
-  resolve_role_runner "$project" apply "" >/dev/null || return 1
+  active_change="$(state_read_json "$project" | jq -r '.active_change // .active.change // empty')"
+  target_change="$active_change"
+  [ -n "$target_change" ] || target_change="$(queue_next_change "$project")"
+  if [ -n "$active_change" ]; then
+    ensure_active_change_runners_snapshot "$project" "$active_change" || return 1
+  elif [ -n "$target_change" ]; then
+    change_runners_snapshot_json "$project" "$target_change" >/dev/null || return 1
+  fi
+  resolve_role_runner "$project" apply "" "$target_change" >/dev/null || return 1
   config_limits_json "$project" >/dev/null || return 1
   result="$(python3 "$(boss_process_py)" start-queue "$project" "$BOSS_RUNTIME_BIN" 8)" ||
     die_json "queue_start_failed" "cannot launch the queue supervisor for $project"
@@ -449,6 +457,12 @@ cmd_queue() {
   [ "$have_plan" -eq 0 ] || [ -n "$plan_value" ] || usage_error "--plan requires a runner name or 'none'"
   [ "$have_apply" -eq 0 ] || [ -n "$apply_value" ] || usage_error "--apply requires a runner name or 'none'"
   [ "$have_review" -eq 0 ] || [ -n "$review_value" ] || usage_error "--review requires a runner name or 'none'"
+  if [ "$status_given" -eq 1 ]; then
+    case "$add_status" in
+      pending|done|active) ;;
+      *) usage_error "--status must be pending, done or active" ;;
+    esac
+  fi
   [ "$have_plan" -eq 0 ] || role_args+=("plan=$plan_value")
   [ "$have_apply" -eq 0 ] || role_args+=("apply=$apply_value")
   [ "$have_review" -eq 0 ] || role_args+=("review=$review_value")

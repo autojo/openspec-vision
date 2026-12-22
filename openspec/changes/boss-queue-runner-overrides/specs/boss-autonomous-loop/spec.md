@@ -23,8 +23,9 @@ Queue entries SHALL support optional per-change `plan`, `apply` and `review` run
 
 #### Scenario: Clear an override
 
-- **WHEN** the operator clears an override with `boss queue set <change> --apply none`
+- **WHEN** the operator clears an override with `boss queue set <change> --apply none` for a pending change
 - **THEN** the apply override is removed and the role falls back to the project default
+- **AND** an already running change keeps its snapshotted runner until archive or a new change
 
 ### Requirement: Runner override precedence and snapshot
 

@@ -19,6 +19,7 @@ import sys
 
 QUEUE_HEADER = "# Change queue\n\n"
 ROLE_KEYS = ("plan", "apply", "review")
+VALID_STATUSES = ("pending", "active", "done")
 
 # A trailing bracketed role block, either at end of line or immediately before
 # the closing pipe of a Markdown table row. Only a block whose contents parse
@@ -86,6 +87,18 @@ def role_suffix(runners: dict[str, str] | None) -> str:
     return f" [{' '.join(parts)}]" if parts else ""
 
 
+def status_from_text(text: str) -> str | None:
+    match = STATUS_WORD_RE.search(text)
+    if not match:
+        return None
+    word = match.group(1).lower()
+    if word in ("done", "archived", "completed", "complete"):
+        return "done"
+    if word in ("active", "in-progress", "in progress", "running", "started"):
+        return "active"
+    return "pending"
+
+
 def parse_line(line: str) -> dict | None:
     parse_text, runners = extract_trailing_runners(line)
     stripped = parse_text.strip()
@@ -104,11 +117,11 @@ def parse_line(line: str) -> dict | None:
             return None
         name = clean_name(cells[0])
         if len(cells) > 1:
-            state = cells[1].lower()
-            if "done" in state or "archiv" in state or state in ("x", "✓"):
+            state = cells[1].strip().lower()
+            if state in ("x", "✓"):
                 status = "done"
-            elif "active" in state or "progress" in state or "running" in state:
-                status = "active"
+            else:
+                status = status_from_text(cells[1])
         if not name:
             return None
         item = {"change": name, "status": status or "pending", "raw": line}
@@ -129,14 +142,9 @@ def parse_line(line: str) -> dict | None:
     name = clean_name(body)
     if not name or name.startswith("<!--"):
         return None
-    rest = body[len(name):].lower()
+    rest = body[len(name):]
     if status != "done":
-        if re.search(r"\b(done|archived|complete[d]?)\b", rest):
-            status = "done"
-        elif re.search(r"\b(active|in[- ]progress|running|started)\b", rest):
-            status = "active"
-        else:
-            status = "pending"
+        status = status_from_text(rest) or "pending"
     item = {"change": name, "status": status, "raw": line}
     if runners:
         item["runners"] = runners
@@ -194,6 +202,14 @@ def rewrite_table_line(
         if runners:
             content = content.rstrip() + role_suffix(runners)
         cells[1] = f" {content} "
+    elif status_explicit or runners:
+        name_cell = cells[0].strip() if cells else change
+        content = status
+        if runners:
+            content = content.rstrip() + role_suffix(runners)
+        cells = [f" {name_cell} ", f" {content} "]
+    elif cells:
+        cells = [f" {cells[0].strip()} "]
     out = ("|" if has_lead else "") + "|".join(cells)
     if has_trail:
         out += "|"
@@ -322,6 +338,13 @@ def ensure_queue_header(lines: list[str]) -> list[str]:
     return lines
 
 
+def invalid_status(status: str) -> int:
+    sys.stderr.write(
+        f"boss_state.py: invalid status '{status}'; use pending, active or done\n"
+    )
+    return 2
+
+
 def cmd_queue_add(
     project: str,
     change: str,
@@ -329,6 +352,8 @@ def cmd_queue_add(
     updates: dict[str, str] | None = None,
     cleared: set[str] | None = None,
 ) -> int:
+    if status not in VALID_STATUSES:
+        return invalid_status(status)
     path = queue_path(project)
     lines = ensure_queue_header(read_lines(path))
     items = {item["change"]: item for item in queue_items(project)}
@@ -365,6 +390,8 @@ def cmd_queue_set(
     updates: dict[str, str] | None = None,
     cleared: set[str] | None = None,
 ) -> int:
+    if status not in ("-", "") and status not in VALID_STATUSES:
+        return invalid_status(status)
     path = queue_path(project)
     lines = ensure_queue_header(read_lines(path))
     status_explicit = bool(status) and status != "-"

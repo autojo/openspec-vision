@@ -49,8 +49,9 @@ source. A malformed bracketed role block is left as description and produces
 no override rather than changing status parsing. `boss queue add` accepts
 `--plan`, `--apply`, `--review`; `boss queue set` preserves existing overrides
 when flags are omitted, changes roles given a runner name, clears a role with
-`none`, and always re-renders the canonical suffix in `plan,apply,review`
-order after the status rather than dropping it.
+`none` for pending changes (an active change keeps its snapshot), and always
+re-renders the canonical suffix in `plan,apply,review` order after the status
+rather than dropping it.
 
 Alternative considered: a separate `runners` field in `.openspec.yaml`.
 Rejected because the operator wants the mapping visible in the ordered queue
