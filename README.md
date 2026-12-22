@@ -644,4 +644,9 @@ never changes it automatically.
   regenerate it with `./scripts/runtime-manifest.sh --write` after intentional
   runtime changes.
 - `./tests/run.sh` runs the regression suite in temporary projects with stub
-  `herdr`, `openspec` and harness commands.
+  `herdr`, `openspec` and harness commands. Cases run in parallel with two
+  workers by default on multi-CPU hosts; `--jobs N` or `BOSS_TEST_JOBS=N`
+  overrides the worker count (`--jobs` wins). `--list` prints the available
+  case names, and `--only <case>...` runs focused cases, for example
+  `./tests/run.sh --only config-status --jobs 1`. Use `--jobs 1` as the
+  deterministic fallback when reproducing timing-sensitive failures.
