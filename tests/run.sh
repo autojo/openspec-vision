@@ -6,7 +6,11 @@
 set -u
 # Strip outer boss/supervisor/queue settings so nested boss commands start clean.
 unset BOSS_CONFIG BOSS_PROFILE BOSS_SUITE_LOCK BOSS_SUPERVISED BOSS_QUEUE_RUN_ID \
-  BOSS_QUEUE_START_ID BOSS_QUEUE_LAUNCH_ID BOSS_SUPERVISOR_STOP_BASELINE BOSS_EXPLICIT_RESUME
+  BOSS_QUEUE_START_ID BOSS_QUEUE_LAUNCH_ID BOSS_SUPERVISOR_STOP_BASELINE BOSS_EXPLICIT_RESUME \
+  BOSS_CODEX_SETTLE_QUIET_MS BOSS_CODEX_SETTLE_POLL_MS BOSS_ARTIFACT_GUARD_TIMEOUT_MS \
+  BOSS_ARTIFACT_GUARD_POLL_MS
+# Keep unrelated Codex settlement fixtures fast; specific tests override this.
+export BOSS_CODEX_SETTLE_QUIET_MS=300
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 TMP="$(cd "$(mktemp -d)" && pwd -P)"
@@ -5529,6 +5533,44 @@ check_eq "opencode job outlives: gate saw cleared job" "present" "$([ -f "$STUB/
 check_eq "opencode job outlives: first gate passed after job" "1" "$(grep -c 'test gate for oc-job: pass' "$P_OC_JOB/.boss/journal.md" || true)"
 check_eq "opencode job outlives: no failed gate before job cleared" "0" "$(grep -c 'test gate for oc-job: fail' "$P_OC_JOB/.boss/journal.md" || true)"
 
+# Deterministic regression for the running-job floor race: an idle marker
+# written after the poll started must not be rejected by a floor timestamped
+# after the evidence reads. The fake clock puts the idle marker between the
+# poll-start timestamp and the old post-read timestamp.
+new_stub_state opencode-settle-race
+oc_race_out="$(env PATH="$BIN:$PATH" HOME="$HOMEDIR" bash -c '
+  . "$1/runtime/bin/boss-lib.sh"
+  now_file="$2"
+  job_file="$3"
+  printf "0\n" >"$now_file"
+  printf "0\n" >"$job_file"
+  now_ms() {
+    local n
+    n="$(cat "$now_file" 2>/dev/null || printf 0)"
+    n=$((n + 1))
+    printf "%s\n" "$n" >"$now_file"
+    printf "%s\n" "$((100000 + n * 10))"
+  }
+  sleep() { :; }
+  log() { :; }
+  opencode_session_detail_json() { printf "%s\n" "{\"id\":\"ses-race\",\"time\":{\"busy\":1000,\"idle\":1000}}"; }
+  opencode_session_is_active() { return 1; }
+  opencode_session_running_job_count() {
+    local n
+    n="$(cat "$job_file" 2>/dev/null || printf 0)"
+    n=$((n + 1))
+    printf "%s\n" "$n" >"$job_file"
+    if [ "$n" -eq 1 ]; then printf "1\n"; else printf "0\n"; fi
+  }
+  opencode_session_turn_evidence_json() {
+    printf "%s\n" "{\"delivered\":true,\"delivered_at\":900,\"delivered_id\":\"u1\",\"idle_at\":100035,\"idle_id\":\"i2\",\"idle_outcome\":\"succeeded\"}"
+  }
+  rc=0
+  wait_opencode_settle ses-race 2000 900 nonce || rc=$?
+  printf "%s\n" "$rc"
+' _ "$ROOT" "$STUB/race-now" "$STUB/race-job")"
+check_eq "opencode settle race: idle marker after poll start accepted" "0" "$oc_race_out"
+
 # Preflight active session and running job keep the prompt undelivered.
 new_stub_state opencode-preflight-busy
 P_OC_PRE="$TMP/proj-opencode-preflight-busy"
@@ -5906,6 +5948,10 @@ check_eq "queue override unknown: queue run opens no status tab" "0" \
   "$(grep -c 'Boss queue' "$HERDR_STUB_LOG" || true)"
 
 # 38. Codex settle evidence and bounded explore artifact guard.
+codex_default_quiet="$(env -u BOSS_CODEX_SETTLE_QUIET_MS PATH="$BIN:$PATH" HOME="$HOMEDIR" \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; printf "%s\n" "$BOSS_CODEX_SETTLE_QUIET_MS"' _ "$ROOT")"
+check_eq "codex settle: default quiet window is meaningful" "15000" "$codex_default_quiet"
+
 # Early Herdr idle followed by late Codex session activity and late artifacts:
 # old behavior paused with artifacts_missing immediately after Herdr idle.
 new_stub_state codex-settle-early
@@ -5984,13 +6030,38 @@ printf -- '- [ ] codex-unread — pending\n' >"$P_CSU/openspec/queue.md"
 out="$(HERDR_NO_ARTIFACTS=1 HERDR_STUB_SESSION_ID=ses-unread \
   BOSS_CODEX_SESSIONS_DIR="$STUB/no-codex-sessions" \
   BOSS_CODEX_SETTLE_QUIET_MS=200 BOSS_CODEX_SETTLE_POLL_MS=50 BOSS_ARTIFACT_GUARD_POLL_MS=50 \
-  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=2000 \
+  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=1000 \
   run_boss run --project "$P_CSU" --once --json)"
 check_eq "codex settle unreadable: fallback quiet pause" "artifacts_missing" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "codex settle unreadable: fallback reason" "herdr_fallback" "$(jq -r '.settle_diagnostic.reason // empty' "$P_CSU/.boss/state.json")"
 check_eq "codex settle unreadable: no invented session" "false" "$(jq -r '.settle_diagnostic.session_readable // false' "$P_CSU/.boss/state.json")"
 check_eq "codex settle unreadable: fallback source" "herdr" "$(jq -r '.settle_diagnostic.source // empty' "$P_CSU/.boss/state.json")"
 check_contains "codex settle unreadable: journal fallback" "Codex worker settle evidence: reason=herdr_fallback" "$(cat "$P_CSU/.boss/journal.md")"
+
+# Unreadable evidence must not settle a worker whose Herdr state is working;
+# fallback only applies after Herdr is terminal.
+new_stub_state codex-unreadable-working
+P_CUW="$TMP/proj-codex-unreadable-working"
+make_project "$P_CUW" "" $'[roles]\nplan = "codex"\napply = "opencode"\nboss = "opencode"'
+printf -- '- [ ] codex-working — pending\n' >"$P_CUW/openspec/queue.md"
+cat >"$STUB/codex-working-hook.sh" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  *"Explore the change"*) printf 'working' >"$HERDR_STUB_AGENT_STATUS_FILE" ;;
+esac
+exit 0
+EOF
+chmod +x "$STUB/codex-working-hook.sh"
+out="$(HERDR_NO_ARTIFACTS=1 HERDR_PROMPT_HOOK="$STUB/codex-working-hook.sh" \
+  HERDR_STUB_AGENT_STATUS_FILE="$STUB/codex-working.status" \
+  HERDR_STUB_SESSION_ID=ses-working BOSS_CODEX_SESSIONS_DIR="$STUB/no-codex-sessions" \
+  BOSS_CODEX_SETTLE_QUIET_MS=200 BOSS_CODEX_SETTLE_POLL_MS=50 BOSS_AGENT_SETTLE_TIMEOUT_MS=700 \
+  run_boss run --project "$P_CUW" --once --json)"
+cuw_req="$(jq -c '.pending_request // null' "$P_CUW/.boss/state.json")"
+check_eq "codex unreadable working: timeout instead of fallback settle" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
+check_eq "codex unreadable working: request kind" "worker_settle_timeout" "$(printf '%s' "$cuw_req" | jq -r '.kind')"
+check_eq "codex unreadable working: diagnostic timeout" "timeout" "$(jq -r '.settle_diagnostic.reason // empty' "$P_CUW/.boss/state.json")"
+check_eq "codex unreadable working: active change preserved" "codex-working" "$(jq -r '.active_change // empty' "$P_CUW/.boss/state.json")"
 
 # A Codex worker whose session continues to show activity times out with the
 # existing named settle-timeout outcome.
@@ -6005,19 +6076,24 @@ cat >"$STUB/stuck-hook.sh" <<'EOF'
 #!/usr/bin/env bash
 case "${1:-}" in *"Explore the change"*) ;; *) exit 0 ;; esac
 (
-  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    sleep 0.1
+  i=0
+  while [ "$i" -lt 100 ]; do
     printf '{"type":"event_msg","payload":{"type":"token_count"},"timestamp":%s}\n' "$(date +%s%3N)" >>"$CODEX_STUCK_SESSION"
+    i=$((i + 1))
+    [ -f "$CODEX_STUCK_STOP" ] && break
+    sleep 0.1
   done
 ) >/dev/null 2>&1 &
 EOF
 chmod +x "$STUB/stuck-hook.sh"
 out="$(HERDR_NO_ARTIFACTS=1 HERDR_PROMPT_HOOK="$STUB/stuck-hook.sh" \
   HERDR_STUB_SESSION_ID=ses-stuck CODEX_STUCK_SESSION="$STUCK_SESSION" \
+  CODEX_STUCK_STOP="$STUB/stuck-stop" \
   BOSS_CODEX_SESSIONS_DIR="$STUB/codex-stuck" \
-  BOSS_CODEX_SETTLE_QUIET_MS=300 BOSS_CODEX_SETTLE_POLL_MS=50 \
-  BOSS_AGENT_SETTLE_TIMEOUT_MS=800 \
+  BOSS_CODEX_SETTLE_QUIET_MS=500 BOSS_CODEX_SETTLE_POLL_MS=50 \
+  BOSS_AGENT_SETTLE_TIMEOUT_MS=1000 \
   run_boss run --project "$P_CSS" --once --json)"
+: >"$STUB/stuck-stop"
 stuck_req="$(jq -c '.pending_request // null' "$P_CSS/.boss/state.json")"
 check_eq "codex settle stuck: named timeout outcome" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "codex settle stuck: request kind" "worker_settle_timeout" "$(printf '%s' "$stuck_req" | jq -r '.kind')"
@@ -6031,11 +6107,12 @@ new_stub_state artifact-guard-late
 P_AGL="$TMP/proj-artifact-guard-late"
 make_project "$P_AGL"
 mkdir -p "$P_AGL/.boss"
-jq -n '{version:1, active_change:"guard-late", phase:"explore", branch:"boss/guard-late",
+AGL_STARTED="$(date +%s%3N)"
+jq -n --argjson sm "$AGL_STARTED" '{version:1, active_change:"guard-late", phase:"explore", branch:"boss/guard-late",
   status:"running", paused:false,
   workers:{plan:{kind:"codex", agent:"plan-guard-late", pane_id:"pane-guard",
-    session_id:"ses-none", runner:"codex"}},
-  settle_diagnostic:{reason:"herdr_fallback", prompt_start_ms:0}}' >"$P_AGL/.boss/state.json"
+    session_id:"ses-none", runner:"codex", started_ms:$sm}},
+  settle_diagnostic:{reason:"old", prompt_start_ms:1}}' >"$P_AGL/.boss/state.json"
 (
   sleep 0.15
   mkdir -p "$P_AGL/openspec/changes/guard-late/specs/core"
@@ -6059,6 +6136,8 @@ check_eq "artifact guard late: artifact mtimes recorded" "true" \
   "$(jq -r '(.artifact_guard.artifact_mtimes | length) >= 4' "$P_AGL/.boss/state.json")"
 check_eq "artifact guard late: worker evidence recorded" "true" \
   "$(jq -r '.artifact_guard.worker.project_readable == true' "$P_AGL/.boss/state.json")"
+check_eq "artifact guard late: prompt start falls back to worker start" "$AGL_STARTED" \
+  "$(jq -r '.artifact_guard.worker.prompt_start_ms // empty' "$P_AGL/.boss/state.json")"
 check_contains "artifact guard late: journal outcome" "artifact guard for guard-late: outcome=artifacts_ready" \
   "$(cat "$P_AGL/.boss/journal.md")"
 
@@ -6068,11 +6147,12 @@ new_stub_state artifact-guard-extend
 P_AGX="$TMP/proj-artifact-guard-extend"
 make_project "$P_AGX"
 mkdir -p "$P_AGX/.boss"
-jq -n '{version:1, active_change:"guard-extend", phase:"explore", branch:"boss/guard-extend",
+AGX_STARTED="$(date +%s%3N)"
+jq -n --argjson sm "$AGX_STARTED" '{version:1, active_change:"guard-extend", phase:"explore", branch:"boss/guard-extend",
   status:"running", paused:false,
   workers:{plan:{kind:"codex", agent:"plan-guard-extend", pane_id:"pane-guard",
-    session_id:"ses-none", runner:"codex"}},
-  settle_diagnostic:{reason:"herdr_fallback", prompt_start_ms:0}}' >"$P_AGX/.boss/state.json"
+    session_id:"ses-none", runner:"codex", started_ms:$sm}},
+  settle_diagnostic:{reason:"old", prompt_start_ms:1}}' >"$P_AGX/.boss/state.json"
 (
   for _ in 1 2 3 4 5 6 7; do
     sleep 0.12
@@ -6101,6 +6181,91 @@ check_eq "artifact guard extend: extended past one quiet window" "true" \
   "$(printf '%s' "$guard_x_out" | jq -r '(.elapsed_ms // 0) >= 500')"
 check_eq "artifact guard extend: activity evidence recorded" "true" \
   "$(printf '%s' "$guard_x_out" | jq -r '(.artifact_mtimes | length) >= 4 and (.changed_latest_ms != null)')"
+
+# A quiet gap longer than the quiet window must not pause a Codex guard early:
+# late artifacts after an 800 ms gap arrive while the bounded guard still runs.
+new_stub_state artifact-guard-gap
+P_AGG="$TMP/proj-artifact-guard-gap"
+make_project "$P_AGG"
+mkdir -p "$P_AGG/.boss" "$STUB/codex-gap/2026/12/22"
+AGG_STARTED="$(date +%s%3N)"
+AGG_OLD=$((AGG_STARTED - 60000))
+printf '{"type":"session_meta","payload":{"id":"ses-gap"},"timestamp":%s}\n{"type":"event_msg","payload":{"type":"task_complete"},"timestamp":%s}\n' \
+  "$AGG_OLD" "$AGG_OLD" >"$STUB/codex-gap/2026/12/22/rollout-ses-gap.jsonl"
+printf 'unrelated operator file\n' >"$P_AGG/unrelated-old.txt"
+touch -d '2020-01-01 00:00:00' "$P_AGG/unrelated-old.txt"
+jq -n --argjson sm "$AGG_STARTED" '{version:1, active_change:"guard-gap", phase:"explore", branch:"boss/guard-gap",
+  status:"running", paused:false,
+  workers:{plan:{kind:"codex", agent:"plan-guard-gap", pane_id:"pane-guard",
+    session_id:"ses-gap", runner:"codex", started_ms:$sm}},
+  settle_diagnostic:{reason:"old", prompt_start_ms:1}}' >"$P_AGG/.boss/state.json"
+(
+  sleep 0.8
+  mkdir -p "$P_AGG/openspec/changes/guard-gap/specs/core"
+  printf '# Proposal late gap\n' >"$P_AGG/openspec/changes/guard-gap/proposal.md"
+  printf '# Spec late gap\n' >"$P_AGG/openspec/changes/guard-gap/specs/core/spec.md"
+  sleep 0.1
+  printf '# Design late gap\n' >"$P_AGG/openspec/changes/guard-gap/design.md"
+  sleep 0.1
+  printf -- '- [ ] 1.1 Do it late\n' >"$P_AGG/openspec/changes/guard-gap/tasks.md"
+) >/dev/null 2>&1 &
+agg_rc=0
+guard_gap_out="$(HERDR_STUB_SESSION_ID=ses-gap BOSS_CODEX_SESSIONS_DIR="$STUB/codex-gap" \
+  BOSS_CODEX_SETTLE_QUIET_MS=200 BOSS_ARTIFACT_GUARD_POLL_MS=50 \
+  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=4000 \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-apply.sh"; guard_plan_artifacts "$2" guard-gap' \
+  _ "$ROOT" "$P_AGG")" || agg_rc=$?
+check_eq "artifact guard gap: waits past quiet window for late artifacts" "0" "$agg_rc"
+check_eq "artifact guard gap: outcome ready" "artifacts_ready" "$(printf '%s' "$guard_gap_out" | jq -r '.outcome')"
+check_eq "artifact guard gap: old turn-complete marker ignored" "false" \
+  "$(printf '%s' "$guard_gap_out" | jq -r '.worker.turn_complete // false')"
+check_eq "artifact guard gap: old unrelated dirty path ignored" "true" \
+  "$(printf '%s' "$guard_gap_out" | jq -r '((.changed_paths // []) | index("unrelated-old.txt")) == null')"
+check_eq "artifact guard gap: prompt start uses worker start" "$AGG_STARTED" \
+  "$(printf '%s' "$guard_gap_out" | jq -r '.worker.prompt_start_ms // empty')"
+
+# Non-Codex plan workers honor project activity and artifact writes too: a
+# Claude guard with regular writes must not pause on the first poll.
+new_stub_state artifact-guard-claude
+P_AGC="$TMP/proj-artifact-guard-claude"
+make_project "$P_AGC"
+mkdir -p "$P_AGC/.boss"
+AGC_STARTED="$(date +%s%3N)"
+jq -n --argjson sm "$AGC_STARTED" '{version:1, active_change:"guard-claude", phase:"explore", branch:"boss/guard-claude",
+  status:"running", paused:false,
+  workers:{plan:{kind:"claude", agent:"plan-guard-claude", pane_id:"pane-guard",
+    runner:"claude", started_ms:$sm}},
+  settle_diagnostic:{reason:"old", prompt_start_ms:1}}' >"$P_AGC/.boss/state.json"
+cat >"$STUB/claude-guard-activity.sh" <<'EOF'
+#!/usr/bin/env bash
+dir="$1"
+stop="$2"
+change="$3"
+i=0
+while [ "$i" -lt 100 ] && [ ! -f "$stop" ]; do
+  printf 'activity\n' >>"$dir/worker-activity.txt"
+  case "$i" in
+    1) mkdir -p "$dir/openspec/changes/$change/specs/core"; printf '# Proposal\n' >"$dir/openspec/changes/$change/proposal.md"; printf '# Spec\n' >"$dir/openspec/changes/$change/specs/core/spec.md" ;;
+    4) printf '# Design\n' >"$dir/openspec/changes/$change/design.md" ;;
+    7) printf -- '- [ ] 1.1 Do it\n' >"$dir/openspec/changes/$change/tasks.md" ;;
+  esac
+  i=$((i + 1))
+  sleep 0.1
+done
+EOF
+chmod +x "$STUB/claude-guard-activity.sh"
+"$STUB/claude-guard-activity.sh" "$P_AGC" "$STUB/claude-guard.stop" guard-claude >/dev/null 2>&1 &
+agc_rc=0
+guard_c_out="$(HERDR_STUB_SESSION_ID=ses-none \
+  BOSS_CODEX_SETTLE_QUIET_MS=250 BOSS_ARTIFACT_GUARD_POLL_MS=50 \
+  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=5000 \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-apply.sh"; guard_plan_artifacts "$2" guard-claude' \
+  _ "$ROOT" "$P_AGC")" || agc_rc=$?
+: >"$STUB/claude-guard.stop"
+check_eq "artifact guard claude: activity prevents early pause" "0" "$agc_rc"
+check_eq "artifact guard claude: outcome ready" "artifacts_ready" "$(printf '%s' "$guard_c_out" | jq -r '.outcome')"
+check_eq "artifact guard claude: activity evidence recorded" "true" \
+  "$(printf '%s' "$guard_c_out" | jq -r '(.changed_latest_ms != null)')"
 
 # Active worker never becomes quiet: guard ends in the existing settle timeout
 # outcome through the explore branch, preserving the active change.
@@ -6146,7 +6311,7 @@ printf -- '- [ ] guard-missing — pending\n' >"$P_AGM/openspec/queue.md"
 out="$(HERDR_NO_ARTIFACTS=1 HERDR_STUB_SESSION_ID=ses-missing \
   BOSS_CODEX_SESSIONS_DIR="$STUB/no-codex-sessions" \
   BOSS_CODEX_SETTLE_QUIET_MS=200 BOSS_CODEX_SETTLE_POLL_MS=50 \
-  BOSS_ARTIFACT_GUARD_POLL_MS=50 BOSS_ARTIFACT_GUARD_TIMEOUT_MS=2000 \
+  BOSS_ARTIFACT_GUARD_POLL_MS=50 BOSS_ARTIFACT_GUARD_TIMEOUT_MS=1000 \
   run_boss run --project "$P_AGM" --once --json)"
 agm_req="$(jq -c '.pending_request // null' "$P_AGM/.boss/state.json")"
 check_eq "artifact guard missing: pause outcome" "artifacts_missing" "$(printf '%s' "$out" | jq -r '.outcome')"

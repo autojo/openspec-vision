@@ -191,17 +191,19 @@ the Herdr fallback.
 For Codex workers Herdr `idle`/`done`/`blocked` is verified with bounded
 session-rollout and project-activity evidence: a clear turn-completion record
 settles immediately, otherwise the terminal state must stay quiet for
-`BOSS_CODEX_SETTLE_QUIET_MS` (default 2000 ms). No readable evidence keeps the
-Herdr fallback; continuing activity times out with `worker_settle_timeout`.
+`BOSS_CODEX_SETTLE_QUIET_MS` (default 15000 ms). No readable evidence keeps
+the Herdr fallback only while Herdr is terminal; a worker still working waits
+or times out, and continuing activity times out with `worker_settle_timeout`.
 The evidence fields are recorded in `settle_diagnostic` and the journal. After
 an explore plan worker settles, a bounded artifact guard keeps waiting while
-worker or artifact writes continue and advances as soon as proposal, specs,
-design and tasks are ready; it pauses with `artifacts_missing` only after the
-worker is quiet and artifacts remain incomplete, records artifact mtimes and
-worker activity in state (`artifact_guard`), journal and request context, and
-uses `worker_settle_timeout` (bounded by `BOSS_ARTIFACT_GUARD_TIMEOUT_MS`) if
-the worker never becomes quiet. Complete prewritten changes still skip
-exploration.
+worker or artifact writes continue for all worker kinds and advances as soon
+as proposal, specs, design and tasks are ready; Codex workers wait through the
+bounded stabilization window before pausing with `artifacts_missing` once
+quiet and incomplete, while non-Codex workers pause once genuinely quiet. The
+guard records artifact mtimes and worker activity in state (`artifact_guard`),
+journal and request context, and uses `worker_settle_timeout` (bounded by
+`BOSS_ARTIFACT_GUARD_TIMEOUT_MS`) if the worker never becomes quiet. Complete
+prewritten changes still skip exploration.
 
 ## Operator requests
 

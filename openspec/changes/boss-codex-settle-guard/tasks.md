@@ -34,9 +34,32 @@
       `BOSS_VERSION` and regenerate `runtime/MANIFEST.sha256`; verify manifest,
       `bash -n`, `shellcheck -S warning`, `git diff --check` and
       `openspec validate --all --strict`
-- [ ] 2.5 Run the full suite synchronously through
+- [x] 2.5 Run the full suite synchronously through
       `boss run-locked --project /home/ps/work/vision-skill -- bash -lc './tests/run.sh'`
       with the tree frozen and report the executed test count and result
+
+## 3. Review fixes
+
+- [x] 3.1 Raise the default Codex quiet window, make the Codex artifact guard
+      wait through its bounded stabilization deadline (covering gaps longer
+      than the quiet window), honor project activity for all worker kinds,
+      keep unreadable-evidence fallback terminal-only and use the worker
+      `started_ms` fallback for the turn start
+- [x] 3.2 Declare and deterministically test the OpenCode running-job floor
+      timestamp race fix in scope, and harden the stuck-worker regression
+      margins so activity outlives the timeout plus quiet/poll slack
+- [x] 3.3 Explicitly scope the unrelated pre-existing OpenSpec proposals/queue
+      edits in the apply commit and record verification
+
+## Verification
+
+- Runtime acceptance gate for commit `846f5a7`
+  (`boss-codex-settle-guard-test-EAqiijys`): **1890 passed, 0 failed**.
+- Review-fix focused diagnostics: Codex settlement / artifact-guard regression
+  section **62 passed, 0 failed**; deterministic OpenCode running-job floor
+  race regression **1 passed, 0 failed**; `openspec validate --all --strict`
+  **21 passed, 0 failed**; runtime manifest **15 files verified**; `bash -n`,
+  `shellcheck -S warning` and `git diff --check` clean.
 
 ## Workflow follow-up
 

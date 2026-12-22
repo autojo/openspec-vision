@@ -1,0 +1,62 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P1",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2866,
+      "title": "Default two-second quiet window still pauses a late-writing Codex worker early",
+      "description": "Both waits treat a worker as quiet after only BOSS_CODEX_SETTLE_QUIET_MS (default 2000 ms, line 35) without activity, and guard_plan_artifacts stops with artifacts_missing as soon as quiet_for >= effective_quiet (lines 2856-2869), long before BOSS_ARTIFACT_GUARD_TIMEOUT_MS (default 180000 ms). The motivating Komcierge pause happened at 01:10:57 with the next artifact at 01:13:44 (about 167 s later), and Codex rollout/tool activity can easily have gaps longer than 2 s. Probe: an idle Codex worker with artifacts written at 4 s returned rc=2 and outcome=artifacts_missing before the files appeared; the same happened with a readable session file whose last record was older than the quiet window. The new tests only simulate activity gaps shorter than the configured quiet window (0.15-0.35 s at tests/run.sh:5919-5944 and 6039-6048); no test covers the several-minute late write claimed in design.md:89-92. The guard needs a meaningful default quiet/stabilization window (or must not pause on a short quiet gap before a substantial portion of the guard deadline), plus a regression with a gap longer than the quiet window."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2810,
+      "title": "Non-Codex plan workers bypass the guard's activity window entirely",
+      "description": "effective_quiet is set to 0 for every kind other than codex, so the break condition at lines 2866-2869 is true on the first poll whenever Herdr is not reporting working, even when project_turn_activity_json shows artifact or file writes arriving right now. This contradicts the added requirement in openspec/changes/boss-codex-settle-guard/specs/boss-autonomous-loop/spec.md:7 and scenario at lines 19-22, plus task 2.1 (poll while worker activity or artifact writes continue); only the design note at design.md:76-78 and README narrow it to Codex. Probe: a kind=claude guard with artifacts written every 250 ms returned rc=2, outcome=artifacts_missing while artifact guard reported project_readable=true and artifacts.ready=false. Either honor project activity for all kinds or narrow the spec and tasks to Codex explicitly."
+    },
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2715,
+      "title": "Unreadable-evidence fallback settles even while Herdr reports working",
+      "description": "A state of working sets herdr_terminal=0 and active=true (lines 2665-2672 and 2695-2698), but the no-readable-evidence branch at lines 2715-2718 returns rc=0 with reason=herdr_fallback before checking herdr_terminal. The turn_complete and quiet branches are guarded by herdr_terminal=1, so this branch is the only one that reports a Codex worker settled while the observed Herdr state is non-terminal. Environments with an unreadable session store are explicitly supported, and callers such as apply/review/manual dispatch trust a zero return to advance; fallback should preserve the terminal state/timeout behavior rather than settle a worker that just flipped back to working."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2807,
+      "title": "Artifact guard reads a turn-start state field that is never written",
+      "description": "The fallback .workers.plan.turn_started_ms does not exist anywhere in the runtime; the worker record writes .workers.plan.started_ms (runtime/bin/boss-apply.sh:32). prompt_start only exists in .settle_diagnostic for Codex; OpenCode clears settle_diagnostic on success (boss-lib.sh:2954-2956 and 2979-2981) and Claude has none, so guard_plan_artifacts gets prompt_start=0 for those workers. project_turn_activity_json then skips its since_ms > 0 filter and records unrelated dirty paths as worker activity, while a missing Codex diagnostic would let read_codex_settle_evidence accept an old turn-complete marker. The direct guard tests seed settle_diagnostic.prompt_start_ms:0 (tests/run.sh:6038 and 6075), masking the bug. Use .workers.plan.started_ms or pass the turn start explicitly and test with an old diagnostic and an unrelated dirty file."
+    },
+    {
+      "severity": "P3",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2096,
+      "title": "OpenCode settlement modification is outside the change's Non-Goals and has no regression test",
+      "description": "wait_opencode_settle now captures now at the start of the poll and assigns job_floor=$now instead of calling now_ms() after reading evidence (lines 2066-2067 and 2095-2096), changing OpenCode settlement; design.md:29 states 'No change to OpenCode session settlement or Claude-specific behavior', and the proposal, spec delta, tasks and impact do not mention it. CHANGELOG.md:27 documents it, but no new test isolates the race: the existing opencode-job-outlives fixture writes a fresh idle marker at tests/run.sh:5521-5528, so it passes with the old job_floor as well. Either declare and test the change in scope or revert it."
+    },
+    {
+      "severity": "P3",
+      "file": "tests/run.sh",
+      "line": 6015,
+      "title": "Stuck-worker settle regression is load-sensitive and can return quiet instead of timeout",
+      "description": "The stuck hook emits token events every 100 ms for 1.2 s, while BOSS_AGENT_SETTLE_TIMEOUT_MS=800 and BOSS_CODEX_SETTLE_QUIET_MS=300 (lines 6015-6020). wait_codex_settle_evidence checks quiet before the deadline (boss-lib.sh:2725-2733), and each poll spawns the Python session reader, the Python/git project scanner and many jq processes (observed around half a second to one second per iteration even unloaded). If one poll starts after about 1.5 s, the last record is at 1.2 s, quiet_for is at least 300 ms and the loop returns reason=quiet rc=0 before checking the expired deadline, so the test gets artifacts_missing instead of worker_settle_timeout. Keep activity running beyond timeout plus quiet plus poll slack, or widen the margins."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-codex-settle-guard/tasks.md",
+      "line": 37,
+      "title": "Task 2.5 remains unchecked and the executed test count is not reported in the change",
+      "description": "Task 2.5 (full suite through boss run-locked with the tree frozen, reporting count and result) is still unchecked, and there is no Verification block. The runtime gate for this exact commit did pass 1890 tests (.boss/journal.md:97 and /home/ps/.local/state/openspec-boss/logs/boss-codex-settle-guard-test-EAqiijys ending '1890 passed, 0 failed'), but the committed change artifacts and commit message do not report it. Prior changes check the equivalent task and add a Verification section."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/queue.md",
+      "line": 9,
+      "title": "Apply commit also contains unrelated OpenSpec proposals and spec edits",
+      "description": "Besides the boss-codex-settle-guard changes, this commit adds three complete pending change directories (boss-opencode-settle-history, boss-opencode-model-pin, boss-gate-evidence-for-review) and rewrites boss-agent-event-supervision's design, proposal, specs and tasks to add heartbeat requirements, plus these queue entries. None is named in boss-codex-settle-guard's proposal, design, tasks or Impact. These are unreviewed scope additions in an apply commit for an unrelated change and should be split out or explicitly scoped."
+    }
+  ],
+  "reviewed_sha": "846f5a77f99425b14ef8a058d80affcb9b62229c"
+}

@@ -18,8 +18,8 @@ The runtime SHALL NOT treat a Codex worker turn as settled from a single Herdr i
 
 #### Scenario: Unreadable evidence uses existing fallback
 
-- **WHEN** no readable Codex session or activity evidence exists for a settled worker
-- **THEN** the runtime uses the existing Herdr fallback and timeout behavior without inventing evidence
+- **WHEN** no readable Codex session or activity evidence exists for a worker whose Herdr state is terminal
+- **THEN** the runtime uses the existing Herdr fallback and timeout behavior without inventing evidence, and a non-terminal working state still waits or times out instead of settling
 
 #### Scenario: Stuck worker times out
 

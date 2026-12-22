@@ -26,7 +26,9 @@ occurred for `count-the-ascent-the-way-komoot-does` (pause 20:14:52, files
 
 **Non-Goals:**
 
-- No change to OpenCode session settlement or Claude-specific behavior.
+- No change to Claude-specific behavior, and no OpenCode settlement policy
+  change beyond fixing the running-job floor timestamp race surfaced by the
+  acceptance gate.
 - No unbounded wait for a crashed worker.
 - No automatic editing or invention of missing artifacts.
 
@@ -47,12 +49,13 @@ available on this host:
 
 Settlement is confirmed only after the Herdr-reported state remains terminal
 and the readable activity evidence has been quiet for a configured quiet
-window (e.g. `BOSS_CODEX_SETTLE_QUIET_MS`, default a few seconds) or a clear
+window (`BOSS_CODEX_SETTLE_QUIET_MS`, default 15000 ms) or a clear
 turn-complete session record is seen. If activity keeps appearing, the loop
 keeps waiting until the existing settle timeout
 (`BOSS_AGENT_SETTLE_TIMEOUT_MS`) and pauses with the existing timeout outcome.
 If no evidence source is readable, behavior falls back to the existing Herdr
-result so environments without session records keep working.
+result only once Herdr is actually terminal, so an unreadable session store
+cannot settle a worker that is still working.
 
 The observed evidence (source, last activity timestamp, quiet duration,
 whether a session record was readable) is recorded in `settle_diagnostic`
@@ -73,9 +76,15 @@ with mtimes and the worker activity summary. The guard deadline is bounded
 settle timeout when the worker never becomes quiet, so stuck workers still end
 in a named timeout outcome and no infinite wait is possible.
 
-The guard is generic over worker kinds but the early-idle evidence
-verification is Codex-specific; non-Codex workers keep current fast behavior
-unless their settle signal indicates ongoing activity.
+The guard is generic over worker kinds and honors project/session activity
+for all of them: artifact writes and recent file changes reset the quiet
+window for every worker kind. Codex workers wait through the full bounded
+stabilization window before an `artifacts_missing` pause because Codex rollout
+tool calls can have quiet gaps longer than the quiet window; non-Codex workers
+may pause once they have been genuinely quiet for the configured window. The
+turn start is taken from the newer of the Codex settle diagnostic and the
+worker's recorded `started_ms`, so an old diagnostic or unrelated old dirty
+file cannot be counted as current turn activity.
 
 ### Interaction with agent recovery
 
@@ -88,8 +97,10 @@ artifacts or worker activity are observed after the pause.
 
 - **[Late-write window longer than a short quiet window]** → Codex session
   rollout activity is checked as well as file changes; while the worker keeps
-  writing the guard continues. A configurable quiet window and guard deadline
-  bound the wait and tests cover a simulated several-minute late write.
+  writing the guard continues, and the Codex artifact guard does not pause
+  before its bounded stabilization deadline. A configurable quiet window and
+  guard deadline bound the wait and tests cover gaps longer than the quiet
+  window with late artifact writes.
 - **[Stale or unrelated file activity]** → Activity is scoped to the worker
   turn/prompt start and the active change's artifact/test paths; unrelated
   project edits do not extend the wait forever.

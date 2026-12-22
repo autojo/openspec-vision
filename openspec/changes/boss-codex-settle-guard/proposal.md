@@ -31,9 +31,14 @@ Codex worker has finished writing.
 - Keep the guard bounded so a stuck or crashed worker still times out and
   never loops forever; cover non-explore Codex worker turns where the same
   early-idle pattern can cause premature advancement if evidence is available.
+- Fix the OpenCode settlement running-job floor timestamp race surfaced by the
+  acceptance gate by capturing the poll timestamp before reading job/evidence
+  state, and cover it with a deterministic regression; this is an in-scope
+  correctness fix, not an OpenCode policy change.
 - Add regression tests reproducing early idle followed by late artifact writes,
-  a crashed/truly incomplete worker, and a normal quick settle; update docs,
-  version and manifest.
+  quiet gaps longer than the quiet window, non-Codex worker activity,
+  unreadable-evidence working state, a crashed/truly incomplete worker, and a
+  normal quick settle; update docs, version and manifest.
 
 ## Capabilities
 
@@ -52,8 +57,19 @@ None.
 
 ## Impact
 
-`runtime/bin/boss-lib.sh` (Codex settle wait/evidence),
+`runtime/bin/boss-lib.sh` (Codex settle wait/evidence, generic explore artifact
+guard and the OpenCode running-job floor race fix),
 `runtime/bin/boss-run.sh` (explore artifact check/guard),
 `runtime/lib/boss_model.py` or a bounded Codex session reader if reused,
 `tests/run.sh`, `README.md`, `boss/SKILL.md`, `CHANGELOG.md`, `BOSS_VERSION`
 and `runtime/MANIFEST.sha256`.
+
+## Scope note
+
+The apply commit for this change also carried pre-existing operator/boss
+planning artifacts outside this change: the `boss-agent-event-supervision`
+proposal/design/spec/task updates, new pending change directories
+`boss-opencode-settle-history`, `boss-opencode-model-pin` and
+`boss-gate-evidence-for-review`, and their `openspec/queue.md` entries. Those
+are not part of this change's runtime behavior and should be reviewed or split
+out separately; this change does not edit or remove them.

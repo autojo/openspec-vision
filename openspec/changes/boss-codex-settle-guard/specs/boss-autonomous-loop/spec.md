@@ -8,7 +8,7 @@ After a plan worker settles, if required artifacts are not yet present, the runt
 
 #### Scenario: Late artifacts avoid premature pause
 
-- **WHEN** a Codex plan worker settles early but writes the required artifacts during the bounded guard window
+- **WHEN** a Codex plan worker settles early but writes the required artifacts during the bounded guard window, including after a quiet gap longer than the quiet window
 - **THEN** the runtime waits for the artifacts, records that exploration completed, and advances to apply without creating `artifacts_missing`
 
 #### Scenario: Genuinely missing artifacts still pause

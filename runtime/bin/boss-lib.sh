@@ -32,7 +32,7 @@ BOSS_MAX_APPLY_FIX_ROUNDS="${BOSS_MAX_APPLY_FIX_ROUNDS:-}"
 BOSS_MAX_REVIEW_ROUNDS="${BOSS_MAX_REVIEW_ROUNDS:-}"
 BOSS_OPENCODE_SESSION_WAIT_MS="${BOSS_OPENCODE_SESSION_WAIT_MS:-3000}"
 BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS="${BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS:-300000}"
-BOSS_CODEX_SETTLE_QUIET_MS="${BOSS_CODEX_SETTLE_QUIET_MS:-2000}"
+BOSS_CODEX_SETTLE_QUIET_MS="${BOSS_CODEX_SETTLE_QUIET_MS:-15000}"
 BOSS_CODEX_SETTLE_POLL_MS="${BOSS_CODEX_SETTLE_POLL_MS:-500}"
 BOSS_ARTIFACT_GUARD_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_TIMEOUT_MS:-180000}"
 BOSS_ARTIFACT_GUARD_POLL_MS="${BOSS_ARTIFACT_GUARD_POLL_MS:-500}"
@@ -2647,8 +2647,8 @@ PY
 # Returns 0 settled, 1 timeout.
 wait_codex_settle_evidence() {
   local target="$1" deadline="$2" prompt_start="${3:-}" cwd="${4:-}" terminal_at="${5:-}"
-  local quiet_ms="${BOSS_CODEX_SETTLE_QUIET_MS:-2000}" poll_ms="${BOSS_CODEX_SETTLE_POLL_MS:-500}"
-  case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=2000 ;; esac
+  local quiet_ms="${BOSS_CODEX_SETTLE_QUIET_MS:-15000}" poll_ms="${BOSS_CODEX_SETTLE_POLL_MS:-500}"
+  case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=15000 ;; esac
   case "$poll_ms" in ''|*[!0-9]*|0) poll_ms=500 ;; esac
   case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
   case "$terminal_at" in ''|*[!0-9]*|0) terminal_at="$(now_ms)" ;; esac
@@ -2712,7 +2712,7 @@ wait_codex_settle_evidence() {
     else
       source="herdr"
     fi
-    if [ "$session_readable" != "true" ] && [ "$project_readable" != "true" ]; then
+    if [ "$herdr_terminal" -eq 1 ] && [ "$session_readable" != "true" ] && [ "$project_readable" != "true" ]; then
       reason="herdr_fallback"
       rc=0
       break
@@ -2789,7 +2789,7 @@ guard_plan_artifacts() {
   local quiet_ms="$BOSS_CODEX_SETTLE_QUIET_MS" effective_quiet
   case "$timeout" in ''|*[!0-9]*|0) timeout=180000 ;; esac
   case "$poll_ms" in ''|*[!0-9]*|0) poll_ms=500 ;; esac
-  case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=2000 ;; esac
+  case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=15000 ;; esac
   local state worker kind agent pane_id target session_id prompt_start
   local started_at start_ms deadline now
   local artifacts_json project_json session_json
@@ -2804,10 +2804,14 @@ guard_plan_artifacts() {
   pane_id="$(printf '%s' "$worker" | jq -r '.pane_id // empty' 2>/dev/null || true)"
   session_id="$(printf '%s' "$worker" | jq -r '.session_id // empty' 2>/dev/null || true)"
   target="${agent:-$pane_id}"
-  prompt_start="$(printf '%s' "$state" | jq -r '.settle_diagnostic.prompt_start_ms // .workers.plan.turn_started_ms // 0' 2>/dev/null || printf 0)"
+  prompt_start="$(printf '%s' "$state" | jq -r '
+    [ (.settle_diagnostic.prompt_start_ms // 0),
+      (.workers.plan.started_ms // 0),
+      (.plan_worker.started_ms // 0) ]
+    | map(if type == "number" then . elif type == "string" then (tonumber? // 0) else 0 end)
+    | max // 0' 2>/dev/null || printf 0)"
   case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
   effective_quiet="$quiet_ms"
-  if [ "$kind" != "codex" ]; then effective_quiet=0; fi
   started_at="$(now_iso)"
   start_ms="$(now_ms)"
   deadline=$(( start_ms + timeout ))
@@ -2863,15 +2867,32 @@ guard_plan_artifacts() {
         complete=true
       fi
     fi
-    if [ "$active" != "true" ] && { [ "$complete" = "true" ] || [ "$quiet_for" -ge "$effective_quiet" ]; }; then
-      outcome="artifacts_missing"
-      rc=2
-      break
-    fi
-    if [ "$now" -ge "$deadline" ]; then
-      outcome="worker_settle_timeout"
-      rc=1
-      break
+    if [ "$kind" = "codex" ]; then
+      # A Codex rollout can be quiet for a long time between tool calls or
+      # late artifact writes, so the Codex guard waits through its bounded
+      # stabilization window and only distinguishes quiet vs stuck at the
+      # deadline.
+      if [ "$now" -ge "$deadline" ]; then
+        if [ "$active" != "true" ] && { [ "$complete" = "true" ] || [ "$quiet_for" -ge "$effective_quiet" ]; }; then
+          outcome="artifacts_missing"
+          rc=2
+        else
+          outcome="worker_settle_timeout"
+          rc=1
+        fi
+        break
+      fi
+    else
+      if [ "$active" != "true" ] && [ "$quiet_for" -ge "$effective_quiet" ]; then
+        outcome="artifacts_missing"
+        rc=2
+        break
+      fi
+      if [ "$now" -ge "$deadline" ]; then
+        outcome="worker_settle_timeout"
+        rc=1
+        break
+      fi
     fi
     sleep_ms "$poll_ms"
   done
@@ -3020,7 +3041,7 @@ wait_worker_settle() {
   if [ "$terminal_at" -eq 0 ]; then
     if [ "$kind" = "codex" ]; then
       local to_diag
-      to_diag="$(jq -nc --arg hs "${state:-unknown}" --arg ps "${prompt_start:-0}" --arg qw "${BOSS_CODEX_SETTLE_QUIET_MS:-2000}" '
+      to_diag="$(jq -nc --arg hs "${state:-unknown}" --arg ps "${prompt_start:-0}" --arg qw "${BOSS_CODEX_SETTLE_QUIET_MS:-15000}" '
         def val: if . == "" or . == "null" then null elif . == "true" then true elif . == "false" then false else (tonumber? // .) end;
         {reason:"timeout", kind:"codex", source:"herdr", session_id:null,
          session_readable:false, session_last_activity_at:null,
