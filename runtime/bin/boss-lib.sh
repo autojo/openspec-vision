@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.8.0"
+BOSS_VERSION="2.9.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -703,25 +703,176 @@ resolve_runner_json() {
                   limit_usd: null, limit_tokens: null}) end)'
 }
 
-# resolve_role_runner <project> <role> [<explicit-name>] -- print complete
-# runner JSON. An explicit name wins; roles.<role> is next; review also accepts
-# review.runner. plan and boss fall back to roles.apply when unset.
-resolve_role_runner() {
-  local project="$1" role="$2" explicit="${3:-}" cfg name
-  cfg="$(config_json "$project")" || exit 1
+# queue_entry_runners_json <project> <change> -- queue entry role overrides
+queue_entry_runners_json() {
+  local project="$1" change="$2" q
+  if [ -z "$change" ]; then
+    printf '{}\n'
+    return 0
+  fi
+  q="$(queue_list_json "$project")"
+  printf '%s' "$q" | jq -c --arg c "$change" '([.[] | select(.change == $c)][0].runners // {})'
+}
+
+# role_runner_name_and_source <project> <role> [<explicit-name>] [<change>]
+# -- print "<name>\t<source>" with precedence explicit CLI > active change
+# snapshot > queue entry override > project [roles]. The boss role stays
+# project-global. Prints nothing when no runner is configured for the role.
+role_runner_name_and_source() {
+  local project="$1" role="$2" explicit="${3:-}" change="${4:-}"
+  local cfg name state active snapshot snapshot_change snapshot_role snapshot_authoritative=0 override
   if [ -n "$explicit" ]; then
-    name="$explicit"
-  else
-    name="$(printf '%s' "$cfg" | jq -r --arg r "$role" '
-      .roles[$r] // (if $r == "review" then (.review.runner // "") else "" end) // ""')"
-    if [ -z "$name" ]; then
-      case "$role" in
-        plan|boss) name="$(printf '%s' "$cfg" | jq -r '.roles.apply // empty')" ;;
-      esac
+    printf '%s\tcli\n' "$explicit"
+    return 0
+  fi
+  state="$(state_read_json "$project")"
+  active="$(printf '%s' "$state" | jq -r '.active_change // .active.change // .change // empty')"
+  [ -n "$change" ] || change="$active"
+  if [ "$role" != "boss" ]; then
+    snapshot="$(printf '%s' "$state" | jq -c '.change_runners // null')"
+    if [ "$snapshot" != "null" ] && [ -n "$change" ]; then
+      snapshot_change="$(printf '%s' "$snapshot" | jq -r '.change // empty')"
+      if [ "$snapshot_change" = "$change" ]; then
+        snapshot_role="$(printf '%s' "$snapshot" | jq -r --arg r "$role" '(.runners[$r] // .[$r]) // empty')"
+        if [ -n "$snapshot_role" ]; then
+          printf '%s\tqueue-snapshot\n' "$snapshot_role"
+          return 0
+        fi
+        snapshot_authoritative=1
+      fi
+    fi
+    if [ "$snapshot_authoritative" -eq 0 ] && [ -n "$change" ]; then
+      override="$(queue_entry_runners_json "$project" "$change" | jq -r --arg r "$role" '.[$r] // empty')"
+      if [ -n "$override" ]; then
+        printf '%s\tqueue\n' "$override"
+        return 0
+      fi
     fi
   fi
+  cfg="$(config_json "$project")" || return 1
+  name="$(printf '%s' "$cfg" | jq -r --arg r "$role" '
+    .roles[$r] // (if $r == "review" then (.review.runner // "") else "" end) // ""')"
+  if [ -z "$name" ]; then
+    case "$role" in
+      plan|boss) name="$(printf '%s' "$cfg" | jq -r '.roles.apply // empty')" ;;
+    esac
+  fi
+  [ -n "$name" ] || return 0
+  printf '%s\tdefault\n' "$name"
+}
+
+# resolve_role_runner <project> <role> [<explicit-name>] [<change>] -- print
+# complete runner JSON for the role under queue/snapshot precedence.
+resolve_role_runner() {
+  local project="$1" role="$2" explicit="${3:-}" change="${4:-}" selection name
+  selection="$(role_runner_name_and_source "$project" "$role" "$explicit" "$change")" || exit 1
+  name="${selection%%$'\t'*}"
   [ -n "$name" ] || die_json "role_runner_missing" "no runner configured for role '$role' in $project/boss.toml"
   resolve_runner_json "$project" "$name"
+}
+
+# change_queue_runners_validated_json <project> <change> -- validate every
+# queue override runner name for the change against [runners] and print the
+# compact role object. Unknown names fail with unknown_runner.
+change_queue_runners_validated_json() {
+  local project="$1" change="$2" q runners role name
+  q="$(queue_list_json "$project")"
+  runners="$(printf '%s' "$q" | jq -c --arg c "$change" '([.[] | select(.change == $c)][0].runners // {})')"
+  while IFS=$'\t' read -r role name; do
+    [ -n "$role" ] || continue
+    case "$role" in plan|apply|review) ;; *) continue ;; esac
+    resolve_runner_json "$project" "$name" >/dev/null || exit 1
+  done < <(printf '%s' "$runners" | jq -r 'to_entries[] | [.key, (.value | tostring)] | @tsv')
+  printf '%s' "$runners" | jq -c '{plan: .plan, apply: .apply, review: .review} | with_entries(select(.value != null))'
+}
+
+# change_runners_snapshot_json <project> <change> -- validated queue override
+# snapshot for state.change_runners, including change name and source.
+change_runners_snapshot_json() {
+  local project="$1" change="$2" runners
+  runners="$(change_queue_runners_validated_json "$project" "$change")" || return 1
+  jq -nc --arg change "$change" --arg source "queue" --argjson runners "$runners" '
+    {change: $change, source: $source, runners: $runners} + $runners'
+}
+
+# ensure_active_change_runners_snapshot <project> <change> -- snapshot runner
+# overrides for an active change resumed from an older state without one, and
+# clear/rebuild a snapshot left over from a different change.
+ensure_active_change_runners_snapshot() {
+  local project="$1" change="$2" state snap summary
+  state="$(state_read_json "$project")"
+  if printf '%s' "$state" | jq -e --arg c "$change" \
+      '.change_runners | type == "object" and .change == $c' >/dev/null 2>&1; then
+    return 0
+  fi
+  snap="$(change_runners_snapshot_json "$project" "$change")" || return 1
+  state_update "$project" '.change_runners = $r | .updated_at = $at' \
+    --argjson r "$snap" --arg at "$(now_iso)" || return 1
+  summary="$(printf '%s' "$snap" | jq -r '.runners | to_entries | map("\(.key)=\(.value)") | join(" ") | if . == "" then "none" else . end')"
+  journal_append "$project" "runner overrides snapshotted for $change (source queue): $summary"
+}
+
+# effective_runners_json <project> [<change>] [<explicit-apply>] -- effective
+# runner and source per role for status/run reporting.
+effective_runners_json() {
+  local project="$1" change="${2:-}" explicit_apply="${3:-}" cfg state queue
+  cfg="$(config_json "$project")" || return 1
+  state="$(state_read_json "$project")"
+  queue="$(queue_list_json "$project")"
+  jq -nc --arg change "$change" --arg explicit_apply "$explicit_apply" \
+    --argjson cfg "$cfg" --argjson s "$state" --argjson queue "$queue" '
+    def resolve_role($role; $change; $explicit):
+      if ($explicit // "") != "" then {runner: $explicit, source: "cli"}
+      else
+        ($s.change_runners // null) as $snap
+        | (($snap | type) == "object" and $change != ""
+           and (($snap.change // "") == $change)) as $snap_ok
+        | (if $snap_ok then
+             ((($snap.runners // {})[$role] // $snap[$role]) // null)
+           else null end) as $snap_runner
+        | (if ($snap_ok and $snap_runner != null) then
+             {runner: $snap_runner, source: "queue-snapshot"}
+           elif $snap_ok then null
+           else
+             (([$queue[] | select(.change == $change)][0].runners // {})[$role] // null) as $qrunner
+             | if $change != "" and $qrunner != null
+               then {runner: $qrunner, source: "queue"} else null end
+           end) as $picked
+        | if $picked != null then $picked
+          else
+            (($cfg.roles // {})[$role]
+              // (if $role == "review" then ($cfg.review // {}).runner else null end)
+              // (if $role == "plan" then ($cfg.roles // {}).apply else null end)
+              // null) as $def
+            | if $def != null and $def != ""
+              then {runner: $def, source: "default"}
+              else {runner: null, source: null} end
+          end
+      end;
+    {
+      plan: resolve_role("plan"; $change; null),
+      apply: resolve_role("apply"; $change; $explicit_apply),
+      review: resolve_role("review"; $change; null)
+    }'
+}
+
+# runner_source_for <project> <role> <selected-name> [<change>] [<explicit>]
+# -- source label for a selected runner in journal lines.
+runner_source_for() {
+  local project="$1" role="$2" selected="$3" change="${4:-}" explicit="${5:-}"
+  local pair name source
+  if [ -n "$explicit" ]; then
+    printf 'cli\n'
+    return 0
+  fi
+  pair="$(role_runner_name_and_source "$project" "$role" "" "$change" 2>/dev/null || true)"
+  name="${pair%%$'\t'*}"
+  source="${pair#*$'\t'}"
+  if [ -n "$name" ] && [ "$name" = "$selected" ] && [ -n "$source" ]; then
+    printf '%s\n' "$source"
+  else
+    printf 'default\n'
+  fi
 }
 
 # runner_config_fingerprint <runner-json> -- stable hash of the native launch
@@ -3064,12 +3215,14 @@ queue_next_change() {
 queue_add_change() {
   local project="$1" change="$2" status="${3:-pending}" py
   py="$(boss_state_py)" || die_json "missing_dependency" "boss_state.py is missing"
-  python3 "$py" queue-add "$project" "$change" "$status" >/dev/null
+  if [ "$#" -ge 3 ]; then shift 3; else set --; fi
+  python3 "$py" queue-add "$project" "$change" "$status" "$@" >/dev/null
 }
 queue_set_status() {
   local project="$1" change="$2" status="$3" py
   py="$(boss_state_py)" || die_json "missing_dependency" "boss_state.py is missing"
-  python3 "$py" queue-set "$project" "$change" "$status" >/dev/null
+  if [ "$#" -ge 3 ]; then shift 3; else set --; fi
+  python3 "$py" queue-set "$project" "$change" "$status" "$@" >/dev/null
 }
 queue_remove_change() {
   local project="$1" change="$2" py

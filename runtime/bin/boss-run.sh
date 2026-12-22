@@ -649,6 +649,7 @@ cmd_run() {
   [ "$once" -eq 1 ] && max_changes=1
   case "$max_changes" in ''|*[!0-9]*) usage_error "--max-changes must be a non-negative integer" ;; esac
   local project apply_runner project_state outcome="" archived_count=0 archived_json="[]" stop_loop=0
+  local run_effective_runners="" run_effective_change=""
   local limits_json max_apply_fix max_review unattended_policy
   local queue_run_id="${BOSS_QUEUE_RUN_ID:-}"
   project="$(resolve_project "$project_name")"
@@ -704,6 +705,7 @@ cmd_run() {
     local initial_active
     initial_active="$(printf '%s' "$project_state" | jq -r '.active_change // .active.change // empty')"
     if [ -n "$initial_active" ]; then
+      ensure_active_change_runners_snapshot "$project" "$initial_active" || exit 1
       if ! dirty_guard_check_and_pause "$project" "on resume" "$initial_active"; then
         outcome="$DIRTY_GUARD_OUTCOME"
       fi
@@ -836,9 +838,11 @@ cmd_run() {
         else die_json "base_branch_unknown" "cannot determine a base branch in $project"
         fi
       fi
+      local next_runners_json
+      next_runners_json="$(change_runners_snapshot_json "$project" "$next")" || exit 1
       if ! artifacts_ready "$project" "$next"; then
         local pre_plan_runner pre_rc
-        pre_plan_runner="$(resolve_role_runner "$project" plan "")" || exit 1
+        pre_plan_runner="$(resolve_role_runner "$project" plan "" "$next")" || exit 1
         quota_preflight_for_runner "$project" "$pre_plan_runner" "pre_start" "$next" "explore"
         pre_rc=$?
         if [ "$pre_rc" -eq 2 ]; then
@@ -868,6 +872,7 @@ cmd_run() {
         | .worker = null
         | .review_worker = null
         | .plan_worker = null
+        | .change_runners = $runners
         | .apply_fix_rounds = 0
         | .review_window_shas = []
         | .budget_overrides = {}
@@ -885,7 +890,7 @@ cmd_run() {
           }
         | .derived_from_goal = $derived
         | .last_result = {status: "started", change: $change, source: $source, at: $started}
-      ' --arg change "$next" --arg branch "$branch" --arg base "$base" --arg started "$started" --arg source "$source" --argjson derived "$derived_flag"
+      ' --arg change "$next" --arg branch "$branch" --arg base "$base" --arg started "$started" --arg source "$source" --argjson derived "$derived_flag" --argjson runners "$next_runners_json"
       if printf '%s' "$(queue_list_json "$project")" | jq -e --arg c "$next" 'any(.[]; .change == $c)' >/dev/null 2>&1; then
         queue_set_status "$project" "$next" active
       else
@@ -916,6 +921,11 @@ cmd_run() {
         git_ensure_change_branch "$project" "$active" "$base" >/dev/null || exit 1
       fi
     fi
+    if [ -n "$active" ] && [ "$run_effective_change" != "$active" ]; then
+      run_effective_runners="$(effective_runners_json "$project" "$active" "$runner_name" 2>/dev/null || printf '{}')"
+      [ -n "$run_effective_runners" ] || run_effective_runners='{}'
+      run_effective_change="$active"
+    fi
 
     local change_done=0
     while :; do
@@ -937,14 +947,17 @@ cmd_run() {
       fi
       case "$phase" in
         explore)
-          local plan_runner model_result gate_rc worker_rc=0
+          local plan_runner model_result gate_rc worker_rc=0 skip_pair skip_runner skip_source
           if artifacts_ready "$project" "$active"; then
-            journal_append "$project" "exploration skipped for $active: change artifacts already present"
+            skip_pair="$(role_runner_name_and_source "$project" apply "$runner_name" "$active" 2>/dev/null || true)"
+            skip_runner="${skip_pair%%$'\t'*}"
+            skip_source="${skip_pair#*$'\t'}"
+            journal_append "$project" "exploration skipped for $active: change artifacts already present; apply uses ${skip_runner:-unknown} (source ${skip_source:-unknown})"
             set_state_phase "$project" apply
             state_update "$project" '.last_result = {status: "exploration_skipped", change: $c, at: $at} | .updated_at = $at' --arg c "$active" --arg at "$(now_iso)"
             continue
           fi
-          plan_runner="$(resolve_role_runner "$project" plan "")" || exit 1
+          plan_runner="$(resolve_role_runner "$project" plan "" "$active")" || exit 1
           quota_preflight_for_runner "$project" "$plan_runner" "pre_start" "$active" "explore"
           gate_rc=$?
           if [ "$gate_rc" -eq 2 ]; then
@@ -1001,7 +1014,7 @@ cmd_run() {
           ;;
         apply)
           local apply_prompt test_cmd model_result gate_rc worker_rc=0
-          apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+          apply_runner="$(resolve_role_runner "$project" apply "$runner_name" "$active")" || exit 1
           quota_preflight_for_runner "$project" "$apply_runner" "pre_start" "$active" "apply"
           gate_rc=$?
           if [ "$gate_rc" -eq 2 ]; then
@@ -1012,7 +1025,7 @@ cmd_run() {
           if [ "$gate_rc" -ne 0 ] && [ "$gate_rc" -ne 3 ]; then exit 1; fi
           test_cmd="$(config_test_command "$project" 2>/dev/null || true)"
           apply_prompt="$(compose_apply_prompt "$project" "$active" "$apply_runner" "$branch" "$test_cmd")"
-          model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt")" || worker_rc=$?
+          model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$apply_prompt" "$runner_name")" || worker_rc=$?
           if [ "$worker_rc" -ne 0 ]; then
             pause_worker_turn_failure "$project" "$active" "$phase" "$worker_rc" "apply"
             outcome="$WORKER_FAILURE_OUTCOME"
@@ -1119,7 +1132,7 @@ cmd_run() {
               stop_loop=1
               break
             fi
-            apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+            apply_runner="$(resolve_role_runner "$project" apply "$runner_name" "$active")" || exit 1
             quota_preflight_for_runner "$project" "$apply_runner" "pre_start" "$active" "test"
             gate_rc=$?
             if [ "$gate_rc" -eq 2 ]; then
@@ -1134,7 +1147,7 @@ cmd_run() {
             journal_append "$project" "returning $test_result test gate for $active to the apply worker (round $((fix_rounds + 1))/$effective_apply)"
             local fix_worker_rc=0
             if [ "$resume_kind" = "tests_failed" ]; then mark_policy_fix_dispatch "$project"; fi
-            model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || fix_worker_rc=$?
+            model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt" "$runner_name")" || fix_worker_rc=$?
             if [ "$fix_worker_rc" -ne 0 ]; then
               pause_worker_turn_failure "$project" "$active" "$phase" "$fix_worker_rc" "apply"
               outcome="$WORKER_FAILURE_OUTCOME"
@@ -1186,7 +1199,7 @@ cmd_run() {
           state_update "$project" '.apply_fix_rounds = 0 | .pending_fix = null | .resume_dispatch = null | .last_result = {status: "committed", change: $c, commit: $s, at: $at} | .active.owned_paths = [] | .active.owned_fingerprints = {} | .active.turn_baseline = null | .updated_at = $at' \
             --arg c "$active" --arg s "$commit_sha" --arg at "$(now_iso)"
           journal_append "$project" "committed change $active on $(printf '%s' "$commit_sha" | cut -c1-7)"
-          if [ -n "$(review_runner_configured "$project" 2>/dev/null || true)" ]; then
+          if [ -n "$(review_runner_configured "$project" "$active" 2>/dev/null || true)" ]; then
             set_state_phase "$project" review
           else
             state_update "$project" '.last_review = {result: "skipped", reason: "no_review_runner", at: $at} | .active.last_review = .last_review' --arg at "$(now_iso)"
@@ -1198,7 +1211,7 @@ cmd_run() {
           local resume_kind review_from_resume=0 gate_rc review_rc=0 effective_review checkpoint_state stale_review_file=""
           review_out=""
           checkpoint_state="$(jq -r '.review_checkpoint.state // ""' <<<"$project_state")"
-          review_name="$(review_runner_configured "$project" 2>/dev/null || true)"
+          review_name="$(review_runner_configured "$project" "$active" 2>/dev/null || true)"
           if [ -z "$review_name" ]; then
             state_update "$project" '.last_review = {result: "skipped", reason: "no_review_runner", at: $at} | .active.last_review = .last_review' --arg at "$(now_iso)"
             set_state_phase "$project" archive
@@ -1228,7 +1241,7 @@ cmd_run() {
             ' --arg at "$(now_iso)"
             journal_append "$project" "resuming stored review findings for $active; sending fix prompt without re-reviewing the commit"
           else
-            review_runner="$(resolve_role_runner "$project" review "$review_name")" || exit 1
+            review_runner="$(resolve_role_runner "$project" review "" "$active")" || exit 1
             quota_preflight_for_runner "$project" "$review_runner" "pre_start" "$active" "review"
             gate_rc=$?
             if [ "$gate_rc" -eq 2 ]; then
@@ -1316,7 +1329,7 @@ cmd_run() {
               stop_loop=1
               break
             fi
-            apply_runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+            apply_runner="$(resolve_role_runner "$project" apply "$runner_name" "$active")" || exit 1
             if [ "$checkpoint_state" != "fix_settled" ]; then
               quota_preflight_for_runner "$project" "$apply_runner" "pre_start" "$active" "review"
               gate_rc=$?
@@ -1336,7 +1349,7 @@ cmd_run() {
               state_update "$project" '
                 if .review_checkpoint.state == "pending" then .review_checkpoint.state = "dispatching" else . end
               ' || die_json "review_state_failed" "cannot record the review fix dispatch"
-              model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt")" || review_fix_rc=$?
+              model_result="$(exec 8>&-; run_apply_prompt "$project" "$active" "$apply_runner" "$fix_prompt" "$runner_name")" || review_fix_rc=$?
               if [ "$review_fix_rc" -ne 0 ]; then
                 pause_worker_turn_failure "$project" "$active" "$phase" "$review_fix_rc" "apply"
                 outcome="$WORKER_FAILURE_OUTCOME"
@@ -1425,6 +1438,7 @@ cmd_run() {
             | .branch = null
             | .base_branch = null
             | .active = null
+            | .change_runners = null
             | .workers = {}
             | .worker = null
             | .review_worker = null
@@ -1474,7 +1488,7 @@ cmd_run() {
   done
 
   local final_state final_status active_out phase_out branch_out next_out final_cfg final_quota
-  local final_limits final_effective_limits final_budgets final_pending
+  local final_limits final_effective_limits final_budgets final_pending final_effective_runners
   final_state="$(state_read_json "$project")"
   final_limits="$(printf '%s' "$limits_json")"
   final_effective_limits="$(operator_request_effective_limits_json "$final_limits" "$final_state")"
@@ -1500,6 +1514,14 @@ cmd_run() {
   fi
   final_cfg="$(config_json "$project" 2>/dev/null || printf '{}')"
   final_quota="$(quota_overview_json "$project" "$final_state" "$final_cfg" 2>/dev/null || printf '{}')"
+  if [ -n "$active_out" ]; then
+    final_effective_runners="$(effective_runners_json "$project" "$active_out" "$runner_name" 2>/dev/null || printf '{}')"
+  elif [ -n "$run_effective_runners" ]; then
+    final_effective_runners="$run_effective_runners"
+  else
+    final_effective_runners="$(effective_runners_json "$project" "" "$runner_name" 2>/dev/null || printf '{}')"
+  fi
+  [ -n "$final_effective_runners" ] || final_effective_runners='{}'
   if [ "${outcome:-}" != "pending_operator_request" ]; then
     journal_append "$project" "loop run ended: ${outcome:-done}"
   fi
@@ -1514,8 +1536,10 @@ cmd_run() {
     --argjson limits "$final_limits" \
     --argjson effective_limits "$final_effective_limits" \
     --argjson budgets "$final_budgets" \
+    --argjson effective_runners "$final_effective_runners" \
     '{project: $project, status: $status, outcome: $outcome,
       paused: ($s.paused // false),
+      effective_runners: $effective_runners,
       active_change: (if $active == "" then null else $active end),
       phase: (if $phase == "" then null else $phase end),
       branch: (if $branch == "" then null else $branch end),

@@ -148,7 +148,7 @@ cmd_plan() {
   [ -n "$scope" ] || usage_error "usage: boss plan start <scope> [--project <path>] [--runner <name>] [--prompt <text>] [--json]"
   local project runner kind plan_prompt agent worker prompt_start_ms sid
   project="$(resolve_project "$project_name")"
-  runner="$(resolve_role_runner "$project" plan "$runner_name")" || exit 1
+  runner="$(resolve_role_runner "$project" plan "$runner_name" "$scope")" || exit 1
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
@@ -204,7 +204,7 @@ cmd_dispatch() {
   git_repo_check "$project"
   mkdir -p "$(state_dir_for "$project")" 2>/dev/null || true
   run_lock_acquire "$project"
-  runner="$(resolve_role_runner "$project" apply "$runner_name")" || exit 1
+  runner="$(resolve_role_runner "$project" apply "$runner_name" "$change")" || exit 1
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   state="$(state_read_json "$project")"
   active="$(printf '%s' "$state" | jq -r '.active_change // .active.change // empty')"
@@ -252,6 +252,8 @@ cmd_dispatch() {
     else die_json "base_branch_unknown" "cannot determine a base branch in $project; check out a base branch before dispatching"
     fi
   fi
+  local dispatch_runners dispatch_runner_source
+  dispatch_runners="$(change_runners_snapshot_json "$project" "$change")" || exit 1
   branch="$(git_ensure_change_branch "$project" "$change" "$base_branch")" || exit 1
   started_at="$(now_iso)"
   agent="$(apply_agent_name "$change")"
@@ -274,6 +276,7 @@ cmd_dispatch() {
     | .started_at = $started
     | .updated_at = $started
     | .next_change = null
+    | .change_runners = $runners
     | .workers = {}
     | .worker = null
     | .review_worker = null
@@ -293,13 +296,14 @@ cmd_dispatch() {
         owned_paths: [], owned_fingerprints: {}
       }
     | .last_result = {status: "dispatched", change: $change, at: $started}
-  ' --arg change "$change" --arg branch "$branch" --arg base "$base_branch" --arg started "$started_at"
+  ' --arg change "$change" --arg branch "$branch" --arg base "$base_branch" --arg started "$started_at" --argjson runners "$dispatch_runners"
   if printf '%s' "$(queue_list_json "$project")" | jq -e --arg c "$change" 'any(.[]; .change == $c)' >/dev/null 2>&1; then
     queue_set_status "$project" "$change" active
   else
     queue_add_change "$project" "$change" active
   fi
-  journal_append "$project" "dispatched apply for change $change on branch $branch (runner $(printf '%s' "$runner" | jq -r '.name'))"
+  dispatch_runner_source="$(runner_source_for "$project" apply "$(printf '%s' "$runner" | jq -r '.name')" "$change" "$runner_name")"
+  journal_append "$project" "dispatched apply for change $change on branch $branch (runner $(printf '%s' "$runner" | jq -r '.name'), source $dispatch_runner_source)"
   worker="$(exec 8>&-; ensure_role_worker "$project" apply apply "$runner" "$change" "$agent" "$project")" || exit 1
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   [ -n "$worker_started" ] || worker_started="$started_at"
@@ -377,7 +381,10 @@ run_exploration() {
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
   state_update "$project" '.phase = "explore" | .status = "running" | .paused = false | .active.phase = "explore" | .updated_at = $at' --arg at "$(now_iso)"
-  journal_append "$project" "exploration started for $change (plan worker $(printf '%s' "$worker" | jq -r '.agent'))"
+  local plan_runner_name plan_runner_source
+  plan_runner_name="$(printf '%s' "$runner" | jq -r '.name')"
+  plan_runner_source="$(runner_source_for "$project" plan "$plan_runner_name" "$change")"
+  journal_append "$project" "exploration started for $change (plan worker $(printf '%s' "$worker" | jq -r '.agent'), runner $plan_runner_name, source $plan_runner_source)"
   prompt_start_ms="$(now_ms)"
   state_begin_worker_turn "$project"
   send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
@@ -412,9 +419,9 @@ run_exploration() {
 # to the active apply worker, wait for the answer and verify its model. Prints
 # the adapter result JSON.
 run_apply_prompt() {
-  local project="$1" change="$2" runner="$3" prompt="$4"
+  local project="$1" change="$2" runner="$3" prompt="$4" explicit_runner="${5:-}"
   local kind agent worker worker_started worker_session worker_wait_sid session_id model_result
-  local current_phase resume_note
+  local current_phase resume_note apply_runner_name apply_runner_source
   kind="$(printf '%s' "$runner" | jq -r '.kind')"
   current_phase="$(state_read_json "$project" | jq -r '.phase // "apply"')"
   resume_note="$(quota_resume_note_for "$project" "$current_phase")"
@@ -425,6 +432,9 @@ run_apply_prompt() {
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
+  apply_runner_name="$(printf '%s' "$runner" | jq -r '.name')"
+  apply_runner_source="$(runner_source_for "$project" apply "$apply_runner_name" "$change" "$explicit_runner")"
+  journal_append "$project" "apply worker $(printf '%s' "$worker" | jq -r '.agent') started for $change (apply runner $apply_runner_name, source $apply_runner_source, kind $kind)"
   prompt_start_ms="$(now_ms)"
   state_begin_worker_turn "$project"
   send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \

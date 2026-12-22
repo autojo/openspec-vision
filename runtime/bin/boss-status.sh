@@ -56,7 +56,45 @@ status_build_json() {
     --argjson limits "$limits_json" --argjson effective_limits "$effective_limits_json" \
     --argjson budget_overrides "$budget_overrides_json" \
     --argjson supervisor "$supervisor_json" --argjson view "$view" --argjson test "$test_json" --argjson now "$(date +%s)" '
+    def resolve_role($role; $change; $explicit):
+      if ($explicit // "") != "" then {runner: $explicit, source: "cli"}
+      else
+        ($s.change_runners // null) as $snap
+        | (($snap | type) == "object" and $change != ""
+           and (($snap.change // "") == $change)) as $snap_ok
+        | (if $snap_ok then
+             ((($snap.runners // {})[$role] // $snap[$role]) // null)
+           else null end) as $snap_runner
+        | (if ($snap_ok and $snap_runner != null) then
+             {runner: $snap_runner, source: "queue-snapshot"}
+           elif $snap_ok then null
+           else
+             (([$queue[] | select(.change == $change)][0].runners // {})[$role] // null) as $qrunner
+             | if $change != "" and $qrunner != null
+               then {runner: $qrunner, source: "queue"} else null end
+           end) as $picked
+        | if $picked != null then $picked
+          else
+            (($cfg.roles // {})[$role]
+              // (if $role == "review" then ($cfg.review // {}).runner else null end)
+              // (if $role == "plan" then ($cfg.roles // {}).apply else null end)
+              // null) as $def
+            | if $def != null and $def != ""
+              then {runner: $def, source: "default"}
+              else {runner: null, source: null} end
+          end
+      end;
     ($s.active_change // $s.active.change // $s.change // null) as $active
+    | (($active // (if $next_change == "" then null else $next_change end)) // "") as $eff_change
+    | {
+        plan: resolve_role("plan"; $eff_change; null),
+        apply: resolve_role("apply"; $eff_change; null),
+        review: resolve_role("review"; $eff_change; null)
+      } as $effective_runners
+    | (if $next_change == "" then null else
+        {change: $next_change,
+         runners: (([$queue[] | select(.change == $next_change)][0].runners // {}))}
+       end) as $next_queue_runners
     | ($s.phase // $s.active.phase // null) as $phase
     | ($s.branch // $s.active.branch // null) as $branch
     | ($s.worker // $s.active.worker // null) as $worker
@@ -121,6 +159,8 @@ status_build_json() {
         resume_at: ($quota.resume_at // null),
         resume_at_iso: ($quota.resume_at_iso // null),
         quota_wait: ($quota.quota_wait // null),
+        effective_runners: $effective_runners,
+        next_queue_runners: $next_queue_runners,
         next_change: (if $next_change == "" then null else $next_change end),
         goal: (if $goal == "" then null else $goal end),
         queue: $queue,
@@ -258,10 +298,24 @@ cmd_status() {
         ((.quota.warnings // [])[] | "quota warning: \(.)")
       )
      else empty end),
+    "effective runners: plan=\(.effective_runners.plan.runner // "-")[\(.effective_runners.plan.source // "-")] apply=\(.effective_runners.apply.runner // "-")[\(.effective_runners.apply.source // "-")] review=\(.effective_runners.review.runner // "-")[\(.effective_runners.review.source // "-")]",
+    (if .next_queue_runners != null and (((.next_queue_runners.runners // {}) | length) > 0) then
+       "next queue overrides: \(.next_queue_runners.change) " +
+       ([["plan", (.next_queue_runners.runners.plan // null)],
+         ["apply", (.next_queue_runners.runners.apply // null)],
+         ["review", (.next_queue_runners.runners.review // null)]]
+        | map(select(.[1] != null) | "\(.[0])=\(.[1])") | join(" "))
+     else empty end),
     "next change: \(.next_change // "-")",
     (if .goal != null then "goal: \(.goal)" else "goal: -" end),
     (if (.queue | length) > 0 then
-      "queue:\n" + (.queue | map("  - \(.change) [\(.status)]") | join("\n"))
+      "queue:\n" + (.queue | map(
+        "  - \(.change) [\(.status)]" +
+        (if ((.runners // {}) | length) > 0 then
+           " [" + ([["plan", (.runners.plan // null)], ["apply", (.runners.apply // null)], ["review", (.runners.review // null)]]
+                   | map(select(.[1] != null) | "\(.[0])=\(.[1])") | join(" ")) + "]"
+         else "" end)
+      ) | join("\n"))
      else "queue: (empty)" end),
     (if (.journal_tail | length) > 0 then
       "journal:\n" + (.journal_tail | map("  " + .) | join("\n"))
@@ -375,18 +429,29 @@ cmd_queue() {
     esac
   fi
   [ -n "$sub" ] || sub="list"
-  local add_change="" add_status="pending"
+  local add_change="" add_status="pending" status_given=0
+  local plan_value="" apply_value="" review_value="" have_plan=0 have_apply=0 have_review=0
+  local -a role_args=()
   while [ $# -gt 0 ]; do
     arg="$1"; shift
     case "$arg" in
       --project) project_name="${1:-}"; shift ;;
       --json) json_only=1 ;;
-      --status) add_status="${1:-}"; shift ;;
+      --status) add_status="${1:-}"; status_given=1; shift ;;
+      --plan) plan_value="${1:-}"; have_plan=1; shift ;;
+      --apply) apply_value="${1:-}"; have_apply=1; shift ;;
+      --review) review_value="${1:-}"; have_review=1; shift ;;
       -h|--help) usage ;;
       --*) usage_error "unknown option: $arg" ;;
       *) if [ -z "$add_change" ]; then add_change="$arg"; else usage_error "unexpected argument: $arg"; fi ;;
     esac
   done
+  [ "$have_plan" -eq 0 ] || [ -n "$plan_value" ] || usage_error "--plan requires a runner name or 'none'"
+  [ "$have_apply" -eq 0 ] || [ -n "$apply_value" ] || usage_error "--apply requires a runner name or 'none'"
+  [ "$have_review" -eq 0 ] || [ -n "$review_value" ] || usage_error "--review requires a runner name or 'none'"
+  [ "$have_plan" -eq 0 ] || role_args+=("plan=$plan_value")
+  [ "$have_apply" -eq 0 ] || role_args+=("apply=$apply_value")
+  [ "$have_review" -eq 0 ] || role_args+=("review=$review_value")
   project="$(resolve_project "$project_name")"
   case "$sub" in
     run)
@@ -395,16 +460,32 @@ cmd_queue() {
       return
       ;;
     add)
-      [ -n "$add_change" ] || usage_error "usage: boss queue add <change> [--status pending|done|active]"
-      queue_add_change "$project" "$add_change" "$add_status" >/dev/null
+      [ -n "$add_change" ] || usage_error "usage: boss queue add <change> [--status pending|done|active] [--plan <runner>] [--apply <runner>] [--review <runner>]"
+      if [ "${#role_args[@]}" -gt 0 ]; then
+        queue_add_change "$project" "$add_change" "$add_status" "${role_args[@]}" >/dev/null
+      else
+        queue_add_change "$project" "$add_change" "$add_status" >/dev/null
+      fi
       ;;
     remove)
       [ -n "$add_change" ] || usage_error "usage: boss queue remove <change>"
       queue_remove_change "$project" "$add_change" >/dev/null
       ;;
     set)
-      [ -n "$add_change" ] || usage_error "usage: boss queue set <change> --status <status>"
-      queue_set_status "$project" "$add_change" "$add_status" >/dev/null
+      [ -n "$add_change" ] || usage_error "usage: boss queue set <change> [--status <status>] [--plan <runner|none>] [--apply <runner|none>] [--review <runner|none>]"
+      if [ "$status_given" -eq 1 ]; then
+        if [ "${#role_args[@]}" -gt 0 ]; then
+          queue_set_status "$project" "$add_change" "$add_status" "${role_args[@]}" >/dev/null
+        else
+          queue_set_status "$project" "$add_change" "$add_status" >/dev/null
+        fi
+      else
+        if [ "${#role_args[@]}" -gt 0 ]; then
+          queue_set_status "$project" "$add_change" "-" "${role_args[@]}" >/dev/null
+        else
+          queue_set_status "$project" "$add_change" "-" >/dev/null
+        fi
+      fi
       ;;
   esac
   local queue next
@@ -425,7 +506,12 @@ cmd_queue() {
     jq -nc --arg project "$project" --argjson queue "$queue" \
       '{project: $project, queue: $queue, items: $queue}'
   else
-    printf '%s' "$queue" | jq -r '.[] | "- [\(if .status == "done" then "x" else " " end)] \(.change) [\(.status)]"'
+    printf '%s' "$queue" | jq -r '.[] |
+      "- [\(if .status == "done" then "x" else " " end)] \(.change) [\(.status)]" +
+      (if ((.runners // {}) | length) > 0 then
+         " [" + ([["plan", (.runners.plan // null)], ["apply", (.runners.apply // null)], ["review", (.runners.review // null)]]
+                 | map(select(.[1] != null) | "\(.[0])=\(.[1])") | join(" ")) + "]"
+       else "" end)'
   fi
 }
 

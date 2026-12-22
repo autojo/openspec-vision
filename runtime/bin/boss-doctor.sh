@@ -94,6 +94,31 @@ cmd_doctor() {
     [ -n "$limits_desc" ] || limits_desc="cannot resolve [limits] configuration"
     doctor_add limits ok "$limits_desc"
 
+    local queue_json qchange qrole qrunner queue_valid=1 queue_count=0 queue_issues="" queue_configured="" queue_id
+    queue_json="$(queue_list_json "$project")"
+    while IFS=$'\t' read -r qchange qrole qrunner; do
+      [ -n "$qchange" ] || continue
+      queue_count=$((queue_count + 1))
+      queue_id="queue_runner:${qchange}:${qrole}"
+      if printf '%s' "$cfg" | jq -e --arg n "$qrunner" '(.runners // {}) | has($n)' >/dev/null 2>&1; then
+        doctor_add "$queue_id" ok "queue override $qrole=$qrunner"
+      else
+        queue_configured="$(printf '%s' "$cfg" | jq -r '(.runners // {}) | keys | join(", ") | if . == "" then "(none)" else . end')"
+        doctor_add "$queue_id" fail "queue change '$qchange' role '$qrole' names unknown runner '$qrunner'; configured runners: $queue_configured; boss doctor changed no file"
+        queue_valid=0
+        queue_issues="${queue_issues}${queue_issues:+, }${qchange}:${qrole}=${qrunner}"
+      fi
+    done < <(printf '%s' "$queue_json" | jq -r '.[] | select((.runners // {}) | length > 0) | .change as $c | .runners | to_entries[] | [$c, .key, (.value | tostring)] | @tsv')
+    if [ "$queue_valid" -eq 1 ]; then
+      if [ "$queue_count" -eq 0 ]; then
+        doctor_add queue_runners ok "no queue runner overrides"
+      else
+        doctor_add queue_runners ok "$queue_count queue runner override(s) name configured runners"
+      fi
+    else
+      doctor_add queue_runners fail "unknown queue override runner(s): $queue_issues; boss doctor changed no file"
+    fi
+
     local kinds="" kind status_out bad_kinds="" bad_runner="" name rjson rkind
     status_out=""
     if [ "$have_herdr" -eq 1 ]; then

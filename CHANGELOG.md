@@ -1,3 +1,26 @@
+## 2.9.0
+
+- Queue entries support trailing per-change runner overrides
+  `[plan=... apply=... review=...]` on list and table rows; `boss queue --json`
+  exposes them as `runners`, and ordinary bracketed prose is left untouched.
+- `boss queue add` accepts `--plan`, `--apply` and `--review`; `boss queue set`
+  updates or clears roles with `none`, preserves omitted overrides and
+  unrelated text on status rewrites, and renders the canonical suffix in
+  `plan,apply,review` order.
+- Role resolution now uses precedence explicit CLI `--runner` > active change
+  snapshot > queue entry override > `boss.toml` `[roles]`; `boss` stays
+  project-global. Overrides are validated against `[runners]` before any
+  branch, tab or worker starts, failing with `unknown_runner` when unknown.
+- Validated overrides are snapshotted into `.boss/state.json` as
+  `change_runners` at change start (and on first resume of an older active
+  change), used for later phases and resumes even after queue edits, and
+  cleared on archive or a new change.
+- `boss status`, `boss status --json`, `boss run --json` and phase-start
+  journal lines report effective runners and their sources; complete-artifact
+  changes with an apply override skip exploration and start apply with the
+  overridden runner. `boss doctor` validates queue override names read-only.
+- `BOSS_VERSION` is `2.9.0`.
+
 ## 2.8.0
 
 - Claude Code workers, prompts and the `boss init` template now use the

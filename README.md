@@ -365,6 +365,38 @@ Durable operator inputs inside the project:
 - `openspec/queue.md` — visible ordered changes with status, for example
   `- [ ] change-a — pending`. Operator queue items take priority.
 
+Queue entries may carry a trailing runner override block for `plan`, `apply`
+and `review`:
+
+```markdown
+- [ ] band-fast-sync — pending [apply=claude-core]
+- [ ] polar-sdk-9-1 — pending [plan=claude apply=claude-core review=claude]
+- [ ] signal-processing — pending [apply=opencode]
+```
+
+Only a trailing bracket block whose tokens are supported `role=runner` pairs is
+metadata; ordinary bracketed prose in a description stays untouched. Both list
+and table rows are parsed, and `boss queue --json` exposes the overrides as a
+`runners` object.
+
+```bash
+boss queue add band-fast-sync --apply claude-core
+boss queue set band-fast-sync --status active --review claude
+boss queue set band-fast-sync --apply none
+```
+
+`boss queue set` preserves omitted overrides and unrelated text when updating
+status or roles, clears a role with `none`, and renders overrides in canonical
+`plan,apply,review` order. Role resolution uses precedence explicit CLI
+`--runner` > active change snapshot > queue entry override > `boss.toml`
+`[roles]` default; the `boss` role stays project-global. At change start the
+runtime validates every override against `[runners]` before creating a branch,
+tab or worker and snapshots the validated overrides into
+`.boss/state.json` (`change_runners`). Later phases and resumes keep using that
+snapshot even if the queue entry is edited or removed; the snapshot is cleared
+on archive or when a new change starts. An unknown override fails with
+`unknown_runner` naming the runner.
+
 Runtime state, ignored through `.gitignore`:
 
 - `.boss/state.json` — active change, phase, branch, worker, model
@@ -392,7 +424,9 @@ boss status [--project <path>] [--json]
 boss supervise [--project <path>]
 boss request [--project <path>] [--json]
 boss answer <id> <choice> [--extra-rounds <n>] [--project <path>] [--json]
-boss queue [list|next|add <change>|remove <change>|run] [--project <path>] [--json]
+boss queue [list|next|add <change>|set <change>|remove <change>|run] [--project <path>] [--json]
+boss queue add <change> [--status pending|done|active] [--plan <runner>] [--apply <runner>] [--review <runner>]
+boss queue set <change> [--status pending|done|active] [--plan <runner|none>] [--apply <runner|none>] [--review <runner|none>]
 boss goal [show|set <text>] [--project <path>] [--json]
 boss journal [--project <path>] [--json] [--tail <n>] [<text>]
 boss dispatch <change> [--project <path>] [--runner <name>] [--note <text>] [--no-wait]
@@ -419,13 +453,20 @@ boundary. The branch, queue and state stay inspectable. `boss resume` (or a new
 
 `boss status --json` exposes `active_change`, `phase`, `branch`, `worker`,
 `last_test`, `last_review`, `quota`, `waiting_quota`, `resume_at`,
-`next_change`, `queue`, `goal`, `journal_tail`, `paused`, `pending_request`,
-`last_request`, `limits`, `effective_limits` and `budget_overrides`. The
-`quota` object reports provider snapshots, windows, thresholds, observed time,
-source, blocked/unknown state, blocking windows, `waiting_quota` and
-`resume_at`. `boss run --json` includes the same quota and request fields,
-including when stopped during a wait (`status: paused`, `outcome: stopped` with
-the waiting state preserved) or paused with `pending_operator_request`.
+`effective_runners`, `next_queue_runners`, `next_change`, `queue`, `goal`,
+`journal_tail`, `paused`, `pending_request`, `last_request`, `limits`,
+`effective_limits` and `budget_overrides`. `effective_runners` maps `plan`,
+`apply` and `review` to `{runner, source}` with source `cli`, `queue-snapshot`,
+`queue` or `default`; `next_queue_runners` shows the next queued change's
+overrides. `boss status` text prints the effective runners and their sources,
+and the journal records the selected runner and source at each phase start
+(including an explicit note when exploration is skipped). The `quota` object
+reports provider snapshots, windows, thresholds, observed time, source,
+blocked/unknown state, blocking windows, `waiting_quota` and `resume_at`.
+`boss run --json` includes the same quota, request and `effective_runners`
+fields, including when stopped during a wait (`status: paused`, `outcome:
+stopped` with the waiting state preserved) or paused with
+`pending_operator_request`.
 `boss request` shows the pending request with exact `boss answer`/`boss resume`
 commands, and `boss answer` records the operator's choice. `boss queue` and
 `boss journal` provide the queue and journal views.
@@ -502,11 +543,13 @@ prompt.
 
 `boss doctor --project <path> --json` checks the project config, warns when
 `boss.toml` is tracked by Git, checks the configured test command and options,
-checks the harness binaries and Herdr integrations read-only, checks configured
-Claude/Codex quota sources for availability, shape, freshness and
-unknown/stale/blocked status, reports the legacy Claude `usage-guard.sh` hook
-as informational status, and reports the shared suite lock state. It never
-writes provider files, `~/.codex/config.toml` or `boss.toml`.
+checks the harness binaries and Herdr integrations read-only, validates queue
+runner override names against `[runners]` read-only (reporting unknown names
+before a change starts), checks configured Claude/Codex quota sources for
+availability, shape, freshness and unknown/stale/blocked status, reports the
+legacy Claude `usage-guard.sh` hook as informational status, and reports the
+shared suite lock state. It never writes provider files, `~/.codex/config.toml`,
+`openspec/queue.md` or `boss.toml`.
 
 `boss test` runs the configured project test command in the project checkout
 under the shared suite lock and reports `result` (`pass`, `fail`, `timeout` or

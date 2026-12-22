@@ -18,6 +18,20 @@ import sys
 
 
 QUEUE_HEADER = "# Change queue\n\n"
+ROLE_KEYS = ("plan", "apply", "review")
+
+# A trailing bracketed role block, either at end of line or immediately before
+# the closing pipe of a Markdown table row. Only a block whose contents parse
+# completely as supported role=runner pairs counts as an override; anything
+# else stays ordinary description text.
+TRAILING_ROLE_BLOCK_RE = re.compile(
+    r"(?:^|[ \t]+)\[([^\[\]]*)\][ \t]*(?=\|[ \t]*\Z|\Z)"
+)
+STATUS_WORD_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(pending|in[- ]progress|running|started|active|archived|completed|complete|done)"
+    r"(?![A-Za-z0-9_-])"
+)
 
 
 def queue_path(project: str) -> str:
@@ -40,8 +54,41 @@ def clean_name(raw: str) -> str:
     return value
 
 
+def parse_role_block(content: str) -> dict | None:
+    tokens = content.strip().split()
+    if not tokens:
+        return None
+    runners: dict[str, str] = {}
+    for token in tokens:
+        if "=" not in token:
+            return None
+        key, value = token.split("=", 1)
+        if key not in ROLE_KEYS or not value or key in runners:
+            return None
+        runners[key] = value
+    return runners or None
+
+
+def extract_trailing_runners(line: str) -> tuple[str, dict[str, str] | None]:
+    match = TRAILING_ROLE_BLOCK_RE.search(line)
+    if not match:
+        return line, None
+    runners = parse_role_block(match.group(1))
+    if not runners:
+        return line, None
+    return line[:match.start()] + line[match.end():], runners
+
+
+def role_suffix(runners: dict[str, str] | None) -> str:
+    if not runners:
+        return ""
+    parts = [f"{role}={runners[role]}" for role in ROLE_KEYS if runners.get(role)]
+    return f" [{' '.join(parts)}]" if parts else ""
+
+
 def parse_line(line: str) -> dict | None:
-    stripped = line.strip()
+    parse_text, runners = extract_trailing_runners(line)
+    stripped = parse_text.strip()
     if not stripped or stripped.startswith("#"):
         return None
     status = None
@@ -64,7 +111,10 @@ def parse_line(line: str) -> dict | None:
                 status = "active"
         if not name:
             return None
-        return {"change": name, "status": status or "pending", "raw": line}
+        item = {"change": name, "status": status or "pending", "raw": line}
+        if runners:
+            item["runners"] = runners
+        return item
     m = re.match(r"^\s*(?:[-*+]|\d+\.)\s+(.*)$", stripped)
     if not m:
         return None
@@ -87,7 +137,134 @@ def parse_line(line: str) -> dict | None:
             status = "active"
         else:
             status = "pending"
-    return {"change": name, "status": status, "raw": line}
+    item = {"change": name, "status": status, "raw": line}
+    if runners:
+        item["runners"] = runners
+    return item
+
+
+def replace_status_word(text: str, new_status: str) -> str | None:
+    match = STATUS_WORD_RE.search(text)
+    if not match:
+        return None
+    return text[:match.start()] + new_status + text[match.end():]
+
+
+def parse_role_args(args: list[str]) -> tuple[dict[str, str], set[str]]:
+    updates: dict[str, str] = {}
+    cleared: set[str] = set()
+    for arg in args:
+        if "=" not in arg:
+            continue
+        role, value = arg.split("=", 1)
+        if role not in ROLE_KEYS or not value:
+            continue
+        if value.lower() == "none":
+            cleared.add(role)
+            updates.pop(role, None)
+        else:
+            updates[role] = value
+            cleared.discard(role)
+    return updates, cleared
+
+
+def rewrite_table_line(
+    line: str,
+    change: str,
+    status: str,
+    status_explicit: bool,
+    runners: dict[str, str],
+) -> str:
+    base, _ = extract_trailing_runners(line)
+    stripped = base.strip()
+    has_lead = stripped.startswith("|")
+    has_trail = stripped.endswith("|")
+    inner = stripped[1:] if has_lead else stripped
+    if has_trail:
+        inner = inner[:-1]
+    cells = inner.split("|")
+    while len(cells) > 2 and cells[-1].strip() == "":
+        cells.pop()
+    if len(cells) >= 2:
+        cell = cells[1]
+        content = cell.strip()
+        if status_explicit:
+            replaced = replace_status_word(content, status)
+            content = replaced if replaced is not None else f"{status} {content}".strip()
+        if runners:
+            content = content.rstrip() + role_suffix(runners)
+        cells[1] = f" {content} "
+    out = ("|" if has_lead else "") + "|".join(cells)
+    if has_trail:
+        out += "|"
+    return out
+
+
+def rewrite_list_line(
+    line: str,
+    change: str,
+    status: str,
+    status_explicit: bool,
+    runners: dict[str, str],
+) -> str:
+    base, _ = extract_trailing_runners(line)
+    base = base.rstrip()
+    match = re.match(r"^(\s*(?:[-*+]|\d+\.)\s+)\[([^\]]*)\](.*)$", base)
+    prefix = ""
+    box: str | None = None
+    body = ""
+    if match and match.group(2).strip().lower() in ("", "x", "✓"):
+        prefix = match.group(1)
+        box = match.group(2)
+        body = match.group(3).strip()
+    else:
+        match = re.match(r"^(\s*(?:[-*+]|\d+\.)\s+)(.*)$", base)
+        if not match:
+            box = "x" if status == "done" else " "
+            return f"- [{box}] {change} — {status}{role_suffix(runners)}"
+        prefix = match.group(1)
+        body = match.group(2).strip()
+    idx = body.find(change)
+    if idx < 0:
+        head = change
+        tail = body
+        if body:
+            tail = f" — {body}"
+    else:
+        head = body[:idx + len(change)]
+        tail = body[idx + len(change):]
+    if status_explicit:
+        if tail.strip():
+            replaced = replace_status_word(tail, status)
+            if replaced is not None:
+                tail = replaced
+            else:
+                sep = re.match(r"^(\s*[—–:-]\s*)(.*)$", tail)
+                if sep:
+                    rest = sep.group(2).strip()
+                    tail = sep.group(1) + status + (f" {rest}" if rest else "")
+                else:
+                    tail = f" — {status} {tail.strip()}".rstrip()
+        else:
+            tail = f" — {status}"
+        box = "x" if status == "done" else " "
+    if box is None:
+        out = prefix.rstrip() + " " + head + tail
+    else:
+        out = prefix + "[" + box + "]" + " " + head + tail
+    return out.rstrip() + role_suffix(runners)
+
+
+def rewrite_queue_line(
+    line: str,
+    change: str,
+    status: str,
+    status_explicit: bool,
+    runners: dict[str, str],
+) -> str:
+    if line.strip().startswith("|"):
+        return rewrite_table_line(line, change, status, status_explicit, runners)
+    return rewrite_list_line(line, change, status, status_explicit, runners)
 
 
 def read_lines(path: str) -> list[str]:
@@ -145,51 +322,92 @@ def ensure_queue_header(lines: list[str]) -> list[str]:
     return lines
 
 
-def cmd_queue_add(project: str, change: str, status: str = "pending") -> int:
+def cmd_queue_add(
+    project: str,
+    change: str,
+    status: str = "pending",
+    updates: dict[str, str] | None = None,
+    cleared: set[str] | None = None,
+) -> int:
     path = queue_path(project)
     lines = ensure_queue_header(read_lines(path))
     items = {item["change"]: item for item in queue_items(project)}
+    runners = {k: v for k, v in (updates or {}).items() if k not in (cleared or set())}
     if change in items:
-        print(json.dumps({"change": change, "status": items[change]["status"], "added": False}))
+        result = {"change": change, "status": items[change]["status"], "added": False}
+        if items[change].get("runners"):
+            result["runners"] = items[change]["runners"]
+        print(json.dumps(result))
         return 0
     if status == "done":
         entry = f"- [x] {change} — done"
     elif status == "active":
         entry = f"- [ ] {change} — active"
     else:
+        status = "pending"
         entry = f"- [ ] {change} — pending"
+    entry += role_suffix(runners)
     while lines and lines[-1].strip() == "":
         lines.pop()
     lines.append(entry)
     write_lines(path, lines)
-    print(json.dumps({"change": change, "status": status, "added": True}))
+    result = {"change": change, "status": status, "added": True}
+    if runners:
+        result["runners"] = runners
+    print(json.dumps(result))
     return 0
 
 
-def cmd_queue_set(project: str, change: str, status: str) -> int:
+def cmd_queue_set(
+    project: str,
+    change: str,
+    status: str = "-",
+    updates: dict[str, str] | None = None,
+    cleared: set[str] | None = None,
+) -> int:
     path = queue_path(project)
     lines = ensure_queue_header(read_lines(path))
+    status_explicit = bool(status) and status != "-"
     changed = False
+    final_status = status if status_explicit else "pending"
+    final_runners: dict[str, str] = dict(updates or {})
     for idx, line in enumerate(lines):
         item = parse_line(line)
         if item and item["change"] == change:
-            if status == "done":
-                lines[idx] = f"- [x] {change} — done"
-            elif status == "active":
-                lines[idx] = f"- [ ] {change} — active"
-            else:
-                lines[idx] = f"- [ ] {change} — pending"
+            runners = dict(item.get("runners") or {})
+            for role, value in (updates or {}).items():
+                if value.lower() == "none":
+                    runners.pop(role, None)
+                else:
+                    runners[role] = value
+            for role in cleared or set():
+                if role not in (updates or {}):
+                    runners.pop(role, None)
+            final_status = status if status_explicit else item["status"]
+            final_runners = runners
+            lines[idx] = rewrite_queue_line(
+                line, change, final_status, status_explicit, runners
+            )
             changed = True
             break
     if not changed:
-        if status == "done":
-            lines.append(f"- [x] {change} — done")
-        elif status == "active":
-            lines.append(f"- [ ] {change} — active")
-        else:
-            lines.append(f"- [ ] {change} — pending")
+        runners = dict(updates or {})
+        for role, value in (updates or {}).items():
+            if value.lower() == "none":
+                runners.pop(role, None)
+        for role in cleared or set():
+            if role not in (updates or {}):
+                runners.pop(role, None)
+        final_status = status if status_explicit else "pending"
+        final_runners = runners
+        box = "x" if final_status == "done" else " "
+        state = final_status if final_status in ("done", "active") else "pending"
+        lines.append(f"- [{box}] {change} — {state}{role_suffix(runners)}")
     write_lines(path, lines)
-    print(json.dumps({"change": change, "status": status, "updated": True}))
+    result = {"change": change, "status": final_status, "updated": True}
+    if final_runners:
+        result["runners"] = final_runners
+    print(json.dumps(result))
     return 0
 
 
@@ -295,9 +513,23 @@ def main(argv: list[str]) -> int:
     if command == "queue-next":
         return cmd_queue_next(project)
     if command == "queue-add":
-        return cmd_queue_add(project, argv[3], argv[4] if len(argv) > 4 else "pending")
+        updates, cleared = parse_role_args(argv[5:])
+        return cmd_queue_add(
+            project,
+            argv[3],
+            argv[4] if len(argv) > 4 else "pending",
+            updates,
+            cleared,
+        )
     if command == "queue-set":
-        return cmd_queue_set(project, argv[3], argv[4])
+        updates, cleared = parse_role_args(argv[5:])
+        return cmd_queue_set(
+            project,
+            argv[3],
+            argv[4] if len(argv) > 4 else "-",
+            updates,
+            cleared,
+        )
     if command == "queue-remove":
         return cmd_queue_remove(project, argv[3])
     if command == "goal-get":

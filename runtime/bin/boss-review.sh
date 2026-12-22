@@ -3,8 +3,9 @@
 # boss-review -- optional independent review stage and review worker starts.
 
 review_runner_configured() {
-  local project="$1" name
-  name="$(config_review_runner_name "$project" 2>/dev/null || true)"
+  local project="$1" change="${2:-}" pair name
+  pair="$(role_runner_name_and_source "$project" review "" "$change" 2>/dev/null || true)"
+  name="${pair%%$'\t'*}"
   [ -n "$name" ] || return 1
   printf '%s\n' "$name"
 }
@@ -130,7 +131,10 @@ review_worker_turn() {
   worker_session="$(printf '%s' "$worker" | jq -r '.session_id // empty')"
   worker_started="$(printf '%s' "$worker" | jq -r '.started_at // empty')"
   worker_wait_sid="$(worker_opencode_session_id "$worker")"
-  journal_append "$project" "review round for $change at $sha started (reviewer $(printf '%s' "$runner" | jq -r '.name'))"
+  local review_runner_name review_runner_source
+  review_runner_name="$(printf '%s' "$runner" | jq -r '.name')"
+  review_runner_source="$(runner_source_for "$project" review "$review_runner_name" "$change")"
+  journal_append "$project" "review round for $change at $sha started (reviewer $review_runner_name, source $review_runner_source)"
   prompt_start_ms="$(now_ms)"
   send_prompt "$(printf '%s' "$worker" | jq -r '.agent')" "$prompt" "$kind" "$project" "$worker_wait_sid" "$prompt_start_ms" \
     "$runner" "$project" review "$worker_session" "$worker_started" || prompt_rc=$?
@@ -234,7 +238,7 @@ cmd_review() {
   if [ -n "$runner_name" ]; then
     runner="$(resolve_runner_json "$project" "$runner_name")" || exit 1
   else
-    configured="$(review_runner_configured "$project" 2>/dev/null || true)"
+    configured="$(review_runner_configured "$project" "$change" 2>/dev/null || true)"
     if [ -z "$configured" ]; then
       if [ "$sub" = "start" ]; then
         die_json "review_runner_missing" "no review runner is configured for $project; add roles.review = \"<runner>\" to boss.toml"
@@ -244,7 +248,7 @@ cmd_review() {
       if [ "$json_only" -eq 1 ]; then printf '%s\n' "$out"; else printf 'review skipped: no review runner configured\n'; fi
       return 0
     fi
-    runner="$(resolve_role_runner "$project" review "$configured")" || exit 1
+    runner="$(resolve_role_runner "$project" review "" "$change") || exit 1"
   fi
   if quota_manual_block "$project" "$runner" "pre_start" "$change" "review"; then
     quota_manual_blocked_json "$project" "$change" | jq -c --arg kind "$(printf '%s' "$runner" | jq -r '.kind')" \

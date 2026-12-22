@@ -4,6 +4,6 @@
 - [x] boss-operator-requests — done
 - [x] boss-supervisor — done
 - [x] boss-claude-openspec-spelling — done
-- [ ] boss-queue-runner-overrides — pending
+- [ ] boss-queue-runner-overrides — active
 - [ ] boss-codex-settle-guard — pending
 - [ ] boss-agent-event-supervision — pending

@@ -4,7 +4,7 @@ description: Starts or reconnects to an autonomous OpenSpec queue run for the cu
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.8.0"
+  version: "2.9.0"
 ---
 
 # Boss – autonomous OpenSpec change loop
@@ -29,6 +29,21 @@ The boss owns one project at a time. Its inputs are the project's gitignored
 `boss.toml`, the optional short `openspec/goal.md` and the visible ordered
 `openspec/queue.md`. Work happens directly in the project checkout on a
 `boss/<change>` branch, one active change at a time.
+
+Queue entries can name per-change `plan`, `apply` and `review` runners with a
+trailing block such as `- [ ] band-fast-sync — pending [apply=claude-core]` or
+`[plan=claude apply=claude-core review=claude]`. Manage them with
+`boss queue add <change> --plan/--apply/--review <runner>` and
+`boss queue set <change> [--status ...] [--plan/--apply/--review <runner|none>]`.
+`boss queue set` preserves omitted overrides and unrelated text and renders the
+canonical `plan,apply,review` order. Effective resolution is explicit CLI
+`--runner` > active change snapshot > queue entry override > `boss.toml`
+`[roles]` default; `boss` stays project-global. Overrides are validated against
+`[runners]` before any branch, tab or worker starts (unknown names fail with
+`unknown_runner`) and snapshotted into `.boss/state.json` at change start so
+later queue edits do not switch a running change; status and run JSON expose
+`effective_runners` with sources, and the journal records the chosen runner at
+each phase start.
 
 ## Configuration
 
@@ -104,6 +119,11 @@ ever writing `~/.codex/config.toml`.
 
 - `openspec/goal.md` is an optional short stable goal. It is not a master plan.
 - `openspec/queue.md` is the visible ordered list of changes with status.
+  Optional trailing `[plan=... apply=... review=...]` overrides select runners
+  per change; they are visible in `boss queue --json` as `runners`, preserved
+  by status updates, validated before work starts and snapshotted when the
+  change starts. Use `boss queue add/set` for changes and `none` to clear an
+  override; `boss doctor` validates override names read-only.
 - Queue-only runs finish when the visible queue is empty. When the operator
   requests goal-driven work, queued items still have priority and the runtime
   can derive the next concrete change from the goal.
