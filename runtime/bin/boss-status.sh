@@ -235,7 +235,17 @@ cmd_status() {
        | if ($sd.kind // "") == "codex" then
            "worker settle evidence: reason=\($sd.reason // "unknown") source=\($sd.source // "unknown") session_readable=\($sd.session_readable | sval) last_activity_at=\($sd.last_activity_at | sval) quiet_for_ms=\($sd.quiet_for_ms | sval) turn_complete=\($sd.turn_complete | sval) herdr_state=\($sd.herdr_state | sval) artifact_latest_ms=\($sd.artifact_latest_ms | sval)"
          else
-           "worker settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) delivered_at=\($sd.delivered_at | sval) idle_at=\($sd.idle_at | sval) busy=\($sd.busy | sval) idle=\($sd.idle | sval)"
+           "worker settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval)" +
+           (if $sd.delivered_by != null then " delivered_by=\($sd.delivered_by)" else "" end) +
+           (if $sd.fallback != null then " fallback=\($sd.fallback | sval)" else "" end) +
+           " delivered_at=\($sd.delivered_at | sval) idle_at=\($sd.idle_at | sval) busy=\($sd.busy | sval) idle=\($sd.idle | sval)" +
+           (if $sd.outcome != null then " outcome=\($sd.outcome)" else "" end) +
+           (if $sd.idle_outcome != null then " idle_outcome=\($sd.idle_outcome)" else "" end) +
+           (if $sd.message_count != null then " messages=\($sd.message_count)" else "" end) +
+           (if $sd.pages_read != null then " pages=\($sd.pages_read)" else "" end) +
+           (if $sd.history_capped != null then " history_capped=\($sd.history_capped | sval)" else "" end) +
+           (if $sd.elapsed_ms != null then " elapsed_ms=\($sd.elapsed_ms)" else "" end) +
+           (if $sd.settled != null then " settled=\($sd.settled | sval)" else "" end)
          end
      else empty end),
     (if .artifact_guard != null then
@@ -377,7 +387,11 @@ queue_watch_render() {
        | if ($sd.kind // "") == "codex" then
            "Settle evidence: reason=\($sd.reason // "unknown") source=\($sd.source // "unknown") session_readable=\($sd.session_readable | sval) last_activity_at=\($sd.last_activity_at | sval) quiet_for_ms=\($sd.quiet_for_ms | sval) turn_complete=\($sd.turn_complete | sval)"
          else
-           "Settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) idle_at=\($sd.idle_at | sval)"
+           "Settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) idle_at=\($sd.idle_at | sval)" +
+           (if $sd.outcome != null then " outcome=\($sd.outcome)" else "" end) +
+           (if $sd.message_count != null then " messages=\($sd.message_count)" else "" end) +
+           (if $sd.pages_read != null then " pages=\($sd.pages_read)" else "" end) +
+           (if $sd.elapsed_ms != null then " elapsed_ms=\($sd.elapsed_ms)" else "" end)
          end
      else empty end),
     (if .artifact_guard then

@@ -1,3 +1,31 @@
+## 2.11.0
+
+- OpenCode message history is now read with `limit=200` and bounded
+  `cursor.next` pagination (default cap 20 pages,
+  `BOSS_OPENCODE_MESSAGES_MAX_PAGES`), deduplicated by message id and stopped
+  early once the prompt-start/nonce window is covered. Delivery evidence older
+  than one page is found again, a failed page stays unreadable evidence, and
+  `message_count`, `pages_read` and `history_capped` are recorded in settle
+  diagnostics.
+- OpenCode settlement accepts a terminal-session fallback only when readable
+  history cannot prove delivery and session detail reports `outcome: succeeded`
+  with `time.idle` at/after prompt start, `idle >= busy`, an inactive session
+  and zero running jobs, confirmed by the same two polls. Fallback evidence is
+  recorded as `delivered_by: terminal-session` and `fallback: true` in
+  `settle_diagnostic` and the journal; busy sessions, running background jobs,
+  failed outcomes, pre-prompt idle markers and unreadable session, active, job
+  or message evidence remain fail-closed.
+- A bounded live `settle_diagnostic` is persisted while an OpenCode worker
+  waits and exposed in status (text and JSON), the queue status tab and the
+  journal with delivered flag, message count/pages, `history_capped`, active
+  state, running jobs, session idle/outcome and elapsed wait; the delivery path
+  clears it on settlement and the fallback marks it settled.
+- Added regression coverage for 78- and 250-message paginated sessions, page
+  failure, history caps, terminal-session fallback success and rejection paths
+  (active session, running job, pre-prompt idle, failed outcome, unreadable
+  active/job evidence) and live wait diagnostics before timeout.
+- `BOSS_VERSION` is `2.11.0`.
+
 ## 2.10.0
 
 - Codex worker settlement now requires bounded quiet/complete evidence after

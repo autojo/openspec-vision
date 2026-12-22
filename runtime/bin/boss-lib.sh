@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.10.0"
+BOSS_VERSION="2.11.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -39,6 +39,7 @@ BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS:-}"
 BOSS_ARTIFACT_GUARD_POLL_MS="${BOSS_ARTIFACT_GUARD_POLL_MS:-500}"
 BOSS_LAST_PROMPT_NONCE=""
 BOSS_OPENCODE_SETTLE_DIAGNOSTIC=""
+BOSS_OPENCODE_SETTLE_PATH=""
 BOSS_CODEX_SETTLE_DIAGNOSTIC=""
 BOSS_OPENCODE_ENV_DEFAULT='OPENCODE_CONFIG_CONTENT={"permission":"allow"}'
 BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
@@ -1823,6 +1824,15 @@ opencode_api_get_json() {
   printf '%s' "$parsed"
 }
 
+# opencode_api_get_raw_json <path> -- read one JSON document from the local
+# OpenCode API without unwrapping its data/cursor envelope.
+opencode_api_get_raw_json() {
+  local path="$1" raw
+  raw="$(exec 8>&-; run_with_deadline 10 opencode api get "$path" 2>/dev/null)" || return 1
+  [ -n "$raw" ] || return 1
+  printf '%s' "$raw" | jq -ce . 2>/dev/null
+}
+
 # opencode_session_detail_json <session-id> -- read one session's timing
 # record from the local OpenCode API.
 opencode_session_detail_json() {
@@ -1858,12 +1868,85 @@ opencode_session_is_active() {
   esac
 }
 
-# opencode_session_messages_json <session-id> -- the session event/message
-# transcript from the local OpenCode API, including idle markers.
+# opencode_session_messages_collect_json <session-id> [<prompt-start-ms>] [nonce]
+# -- read session message history across bounded cursor pages. The API returns
+# newest messages first with cursor.next pointing at older pages. Prints
+# {messages, message_count, pages_read, history_capped}; fails when any page is
+# unreadable rather than returning a silently truncated history.
+opencode_session_messages_collect_json() {
+  local sid="$1" prompt_start="${2:-0}" nonce="${3:-}"
+  local limit="${BOSS_OPENCODE_MESSAGES_LIMIT:-200}"
+  local max_pages="${BOSS_OPENCODE_MESSAGES_MAX_PAGES:-20}"
+  case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
+  case "$limit" in ''|*[!0-9]*|0) limit=200 ;; esac
+  [ "$limit" -le 200 ] || limit=200
+  case "$max_pages" in ''|*[!0-9]*|0) max_pages=20 ;; esac
+  local page=0 cursor="" path encoded raw page_json page_data next_cursor
+  local messages='[]' pages_read=0 capped=false stop=0
+  while [ "$page" -lt "$max_pages" ]; do
+    if [ -z "$cursor" ]; then
+      path="/api/session/$sid/message?limit=$limit&order=desc"
+    else
+      encoded="$(printf '%s' "$cursor" | jq -sRr '@uri' 2>/dev/null || printf '%s' "$cursor")"
+      path="/api/session/$sid/message?limit=$limit&cursor=$encoded"
+    fi
+    raw="$(opencode_api_get_raw_json "$path")" || return 1
+    page_json="$(printf '%s' "$raw" | jq -ce '
+      if type == "array" then {data: ., cursor: null}
+      elif type == "object" and (.data | type) == "array" then
+        {data: .data, cursor: (if (.cursor | type) == "object" then .cursor else null end)}
+      elif type == "object" and (.result | type) == "array" then {data: .result, cursor: null}
+      elif type == "object" and (.result | type) == "object" and (.result.data | type) == "array" then
+        {data: .result.data, cursor: (if (.result.cursor | type) == "object" then .result.cursor else null end)}
+      else error("invalid message list")
+      end' 2>/dev/null)" || return 1
+    page_data="$(printf '%s' "$page_json" | jq -c '.data')" || return 1
+    messages="$(printf '%s' "$messages" | jq -ce --argjson page "$page_data" '
+      reduce ((. + $page)[]) as $m ({seen: {}, out: []};
+        ($m | if type == "object" then (.id // null) else null end) as $id
+        | if ($m | type) != "object" or $id == null or ($id | tostring) == "" then
+            .out += [$m]
+          elif (.seen[($id | tostring)] // false) then .
+          else .seen[($id | tostring)] = true | .out += [$m]
+          end)
+      | .out' 2>/dev/null)" || return 1
+    page=$((page + 1))
+    pages_read=$page
+    next_cursor="$(printf '%s' "$page_json" | jq -r '
+      if (.cursor | type) == "object" then
+        (.cursor.next // "" | if type == "string" then . else "" end)
+      else "" end' 2>/dev/null || true)"
+    if [ -n "$next_cursor" ] && [ "$page" -lt "$max_pages" ] &&
+       { [ "$prompt_start" -gt 0 ] || [ -n "$nonce" ]; }; then
+      if printf '%s' "$messages" | jq -e --argjson start "$prompt_start" --arg nonce "$nonce" '
+        def ms: ((.time.created // .time.updated // .created // 0) | tonumber? // 0);
+        def txt: (((.text // "") | tostring) + " " + ([.content[]? | select(type == "object" and .type == "text") | (.text // "")] | join(" ")));
+        any(.[]?; type == "object"
+          and ((($nonce != "") and .type == "user" and ((txt) | contains($nonce)))
+               or (($start > 0) and ((ms) <= $start))))' >/dev/null 2>&1; then
+        stop=1
+      fi
+    fi
+    if [ -z "$next_cursor" ] || [ "$stop" -eq 1 ]; then
+      break
+    fi
+    cursor="$next_cursor"
+    if [ "$page" -ge "$max_pages" ]; then
+      capped=true
+      break
+    fi
+  done
+  printf '%s' "$messages" | jq -ce --argjson pages "$pages_read" --argjson capped "$capped" '
+    {messages: ., message_count: length, pages_read: $pages, history_capped: $capped}' 2>/dev/null
+}
+
+# opencode_session_messages_json <session-id> [<prompt-start-ms>] [nonce] --
+# the session event/message transcript from the local OpenCode API, including
+# idle markers. Keeps the historical array return shape for callers/stubs.
 opencode_session_messages_json() {
-  local sid="$1" out
-  out="$(opencode_api_get_json "/api/session/$sid/message")" || return 1
-  printf '%s' "$out" | jq -ce 'if type == "array" then . else error("invalid message list") end' 2>/dev/null || return 1
+  local sid="$1" collected
+  collected="$(opencode_session_messages_collect_json "$sid" "${2:-0}" "${3:-}")" || return 1
+  printf '%s' "$collected" | jq -ce 'if (.messages | type) == "array" then .messages else error("invalid message list") end' 2>/dev/null || return 1
 }
 
 # opencode_session_running_jobs_json <session-id> -- running background jobs
@@ -1892,18 +1975,21 @@ opencode_session_running_job_count() {
 # opencode_session_turn_evidence_json <session-id> <prompt-start-ms> [nonce] --
 # infer prompt delivery and the first/next idle marker from the session log.
 opencode_session_turn_evidence_json() {
-  local sid="$1" prompt_start="${2:-0}" nonce="${3:-}" msgs
+  local sid="$1" prompt_start="${2:-0}" nonce="${3:-}" collected
   case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
-  msgs="$(opencode_session_messages_json "$sid")" || return 1
-  printf '%s' "$msgs" | jq -ce --argjson start "$prompt_start" --arg nonce "$nonce" '
+  collected="$(opencode_session_messages_collect_json "$sid" "$prompt_start" "$nonce")" || return 1
+  printf '%s' "$collected" | jq -ce --argjson start "$prompt_start" --arg nonce "$nonce" '
     def ms: ((.time.created // .time.updated // .created // 0) | tonumber? // 0);
     def txt: (((.text // "") | tostring) + " " + ([.content[]? | select(type == "object" and .type == "text") | (.text // "")] | join(" ")));
-    map(select(type == "object")) as $m
+    (.messages | map(select(type == "object"))) as $m
+    | (.message_count // ($m | length)) as $count
+    | (.pages_read // 0) as $pages
+    | (.history_capped // false) as $capped
     | ([ $m[] | select(.type == "user")
          | {id: (.id // null), t: (ms), tag: (($nonce != "") and ((txt) | contains($nonce)))}
          | select(.tag or (.t >= $start))
        ] | sort_by(.t) | last) as $delivery
-    | if $delivery == null then
+    | (if $delivery == null then
         {delivered: false, delivered_at: null, delivered_id: null, delivered_by: null,
          idle_at: null, idle_id: null, idle_outcome: null}
       else
@@ -1915,25 +2001,56 @@ opencode_session_turn_evidence_json() {
            delivered_by: (if $delivery.tag then "tag" else "time" end),
            idle_at: ($idle.t // null), idle_id: ($idle.id // null),
            idle_outcome: ($idle.outcome // null)}
-      end' 2>/dev/null
+      end)
+    + {message_count: $count, pages_read: $pages, history_capped: $capped}' 2>/dev/null
 }
 
 opencode_settle_diagnostic_make() {
   local reason="$1" sid="$2" active="${3:-}" jobs="${4:-}" delivered="${5:-}" delivered_at="${6:-}" idle_at="${7:-}" busy="${8:-}" idle="${9:-}" detail="${10:-}"
+  local delivered_by="${11:-}" idle_outcome="${12:-}" outcome="${13:-}" message_count="${14:-}" pages_read="${15:-}" history_capped="${16:-}" elapsed_ms="${17:-}" fallback="${18:-}" prompt_start_ms="${19:-}" settled="${20:-}"
   jq -nc --arg reason "$reason" --arg sid "$sid" --arg active "$active" --arg jobs "$jobs" \
     --arg delivered "$delivered" --arg delivered_at "$delivered_at" --arg idle_at "$idle_at" \
-    --arg busy "$busy" --arg idle "$idle" --arg detail "$detail" '
+    --arg busy "$busy" --arg idle "$idle" --arg detail "$detail" \
+    --arg delivered_by "$delivered_by" --arg idle_outcome "$idle_outcome" --arg outcome "$outcome" \
+    --arg message_count "$message_count" --arg pages_read "$pages_read" --arg history_capped "$history_capped" \
+    --arg elapsed_ms "$elapsed_ms" --arg fallback "$fallback" --arg prompt_start_ms "$prompt_start_ms" --arg settled "$settled" '
     def val:
       if . == "" or . == "null" then null
       elif . == "true" then true
       elif . == "false" then false
       else (tonumber? // .) end;
+    def sval:
+      if . == "" or . == "null" then null else . end;
     {reason: $reason, session_id: (if $sid == "" then null else $sid end),
      active: ($active | val), running_jobs: ($jobs | val),
      delivered: ($delivered | val), delivered_at: ($delivered_at | val),
-     idle_at: ($idle_at | val), busy: ($busy | val), idle: ($idle | val)}
+     delivered_by: ($delivered_by | sval), fallback: ($fallback | val),
+     idle_at: ($idle_at | val), idle_outcome: ($idle_outcome | sval),
+     outcome: ($outcome | sval), busy: ($busy | val), idle: ($idle | val),
+     message_count: ($message_count | val), pages_read: ($pages_read | val),
+     history_capped: ($history_capped | val), elapsed_ms: ($elapsed_ms | val),
+     prompt_start_ms: ($prompt_start_ms | val), settled: ($settled | val)}
     + (if $detail != "" then {detail: $detail} else {} end)' 2>/dev/null ||
     printf '{"reason":"%s","session_id":"%s"}\n' "$reason" "$sid"
+}
+
+opencode_settle_diagnostic_journal_line() {
+  local diag="${1:-}"
+  [ -n "$diag" ] || return 0
+  printf '%s' "$diag" | jq -r '
+    def v: if . == null then "?" else tostring end;
+    "OpenCode worker settle evidence: reason=\(.reason // "unknown") active=\(.active | v) jobs=\(.running_jobs | v) delivered=\(.delivered | v)" +
+    (if .delivered_by != null then " delivered_by=\(.delivered_by)" else "" end) +
+    (if .fallback != null then " fallback=\(.fallback)" else "" end) +
+    " delivered_at=\(.delivered_at | v) idle_at=\(.idle_at | v) busy=\(.busy | v) idle=\(.idle | v)" +
+    (if .outcome != null then " outcome=\(.outcome)" else "" end) +
+    (if .idle_outcome != null then " idle_outcome=\(.idle_outcome)" else "" end) +
+    (if .message_count != null then " messages=\(.message_count)" else "" end) +
+    (if .pages_read != null then " pages=\(.pages_read)" else "" end) +
+    (if .history_capped != null then " history_capped=\(.history_capped)" else "" end) +
+    (if .elapsed_ms != null then " elapsed_ms=\(.elapsed_ms)" else "" end) +
+    (if .settled != null then " settled=\(.settled)" else "" end)
+  ' 2>/dev/null || true
 }
 
 opencode_settle_diagnostic_record() {
@@ -1954,6 +2071,22 @@ opencode_settle_diagnostic_clear() {
   current="$(state_read_json "$project" | jq -r 'if .settle_diagnostic == null then "null" else "present" end' 2>/dev/null || printf null)"
   [ "$current" = "present" ] || return 0
   state_update "$project" '.settle_diagnostic = null | .updated_at = $at' --arg at "$(now_iso)" 2>/dev/null || true
+}
+
+# opencode_settle_finish_success <project> -- record the settled evidence path
+# in the journal. The delivery path clears the live wait diagnostic; the
+# terminal-session fallback stores the settled evidence in settle_diagnostic.
+opencode_settle_finish_success() {
+  local project="$1" diag="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}" path="${BOSS_OPENCODE_SETTLE_PATH:-delivered}" line
+  if [ "$path" = "terminal-session" ]; then
+    opencode_settle_diagnostic_record "$project" "$diag"
+  else
+    opencode_settle_diagnostic_clear "$project"
+  fi
+  if [ -n "$project" ] && [ -d "$project/.boss" ] && [ -n "$diag" ]; then
+    line="$(opencode_settle_diagnostic_journal_line "$diag")"
+    [ -n "$line" ] && journal_append "$project" "$line"
+  fi
 }
 
 # wait_opencode_idle_boundary <session-id> [<timeout-ms>] -- wait until an
@@ -2049,78 +2182,143 @@ opencode_session_advanced_since() {
       )) ' >/dev/null 2>&1
 }
 
-# wait_opencode_settle <session-id> [<timeout-ms>] [<prompt-start-ms>] [nonce]
+# wait_opencode_settle <session-id> [<timeout-ms>] [<prompt-start-ms>] [nonce] [<project>]
 # -- wait for a delivered prompt to reach a post-delivery idle boundary with
-# no active execution and no running session-owned background job. Returns 0
-# settled, 1 timeout, 2 unreadable/unbound evidence.
+# no active execution and no running session-owned background job. When the
+# prompt cannot be proven from readable history, a terminal succeeded/idle
+# session that is inactive with zero jobs may settle via two confirmed polls.
+# Returns 0 settled, 1 timeout, 2 unreadable/unbound evidence.
 wait_opencode_settle() {
-  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" prompt_start="${3:-}" nonce="${4:-${BOSS_LAST_PROMPT_NONCE:-}}"
-  local deadline start_ms first_deadline detail busy idle seen=0 now
+  local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" prompt_start="${3:-}" nonce="${4:-${BOSS_LAST_PROMPT_NONCE:-}}" cwd="${5:-}"
+  local deadline start_ms first_deadline detail busy idle outcome seen=0 now
   local active_rc job_count job_floor=0 evidence delivered delivered_at delivered_id idle_at idle_id idle_outcome
-  local confirmed_sig="" sig diag
+  local evidence_delivered_by message_count pages_read history_capped elapsed_ms
+  local delivered_ready fallback_ready sig confirmed_sig="" diag path reason
+  local persist_interval="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC_INTERVAL_MS:-5000}" last_persist_ms=0 last_persist_sig="" ev_sig journal_line
+  local delivered_by fallback_flag active_flag now_start
+  case "$persist_interval" in ''|*[!0-9]*|0) persist_interval=5000 ;; esac
+  BOSS_OPENCODE_SETTLE_PATH=""
   case "$prompt_start" in
     ''|*[!0-9]*) start_ms=$(( $(now_ms) - 5000 )) ;;
     *) start_ms="$prompt_start" ;;
   esac
-  deadline=$(( $(now_ms) + timeout ))
+  now_start="$(now_ms)"
+  deadline=$(( now_start + timeout ))
   first_deadline=$(( $(now_ms) + 2000 ))
   while :; do
     now="$(now_ms)"
     [ "$now" -lt "$deadline" ] || break
+    elapsed_ms=$(( now - now_start ))
+    [ "$elapsed_ms" -ge 0 ] || elapsed_ms=0
     detail="$(opencode_session_detail_json "$sid")"
     if printf '%s' "$detail" | jq -e --arg sid "$sid" '.id == $sid' >/dev/null 2>&1; then
       seen=1
       busy="$(printf '%s' "$detail" | jq -r '.time.busy // 0' 2>/dev/null || printf 0)"
       idle="$(printf '%s' "$detail" | jq -r '.time.idle // 0' 2>/dev/null || printf 0)"
+      outcome="$(printf '%s' "$detail" | jq -r '.outcome // empty' 2>/dev/null || true)"
       case "$busy" in ''|*[!0-9]*) busy=0 ;; esac
       case "$idle" in ''|*[!0-9]*) idle=0 ;; esac
       opencode_session_is_active "$sid"; active_rc=$?
+      active_flag="$([ "$active_rc" -eq 0 ] && printf true || printf false)"
       if [ "$active_rc" -eq 2 ]; then
-        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_active" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_active" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle" "" "" "" "$outcome" "" "" "" "$elapsed_ms" "false" "$start_ms" "")"
         return 2
       fi
       if ! job_count="$(opencode_session_running_job_count "$sid")"; then
-        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_jobs" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_jobs" "$sid" "$active_flag" "null" "null" "null" "null" "$busy" "$idle" "" "" "" "$outcome" "" "" "" "$elapsed_ms" "false" "$start_ms" "")"
         return 2
       fi
       if ! evidence="$(opencode_session_turn_evidence_json "$sid" "$start_ms" "$nonce")"; then
-        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_messages" "$sid" "null" "null" "null" "null" "null" "$busy" "$idle")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unreadable_messages" "$sid" "$active_flag" "$job_count" "null" "null" "null" "$busy" "$idle" "" "" "" "$outcome" "" "" "" "$elapsed_ms" "false" "$start_ms" "")"
         return 2
       fi
-      delivered="$(printf '%s' "$evidence" | jq -r '.delivered // false')"
-      delivered_at="$(printf '%s' "$evidence" | jq -r '.delivered_at // empty')"
-      delivered_id="$(printf '%s' "$evidence" | jq -r '.delivered_id // empty')"
-      idle_at="$(printf '%s' "$evidence" | jq -r '.idle_at // empty')"
-      idle_id="$(printf '%s' "$evidence" | jq -r '.idle_id // empty')"
-      idle_outcome="$(printf '%s' "$evidence" | jq -r '.idle_outcome // empty')"
+      delivered="$(printf '%s' "$evidence" | jq -r 'if .delivered == true then "true" else "false" end' 2>/dev/null || printf false)"
+      delivered_at="$(printf '%s' "$evidence" | jq -r '.delivered_at // empty' 2>/dev/null || true)"
+      delivered_id="$(printf '%s' "$evidence" | jq -r '.delivered_id // empty' 2>/dev/null || true)"
+      evidence_delivered_by="$(printf '%s' "$evidence" | jq -r '.delivered_by // empty' 2>/dev/null || true)"
+      idle_at="$(printf '%s' "$evidence" | jq -r '.idle_at // empty' 2>/dev/null || true)"
+      idle_id="$(printf '%s' "$evidence" | jq -r '.idle_id // empty' 2>/dev/null || true)"
+      idle_outcome="$(printf '%s' "$evidence" | jq -r '.idle_outcome // empty' 2>/dev/null || true)"
+      message_count="$(printf '%s' "$evidence" | jq -r '.message_count // empty' 2>/dev/null || true)"
+      pages_read="$(printf '%s' "$evidence" | jq -r '.pages_read // empty' 2>/dev/null || true)"
+      history_capped="$(printf '%s' "$evidence" | jq -r 'if has("history_capped") then (.history_capped | tostring) else empty end' 2>/dev/null || true)"
       if [ "$job_count" -gt 0 ]; then
         job_floor="$now"
       fi
-      if [ "$active_rc" -eq 1 ] && [ "$job_count" -eq 0 ] && [ "$delivered" = "true" ] &&
-         [ -n "$idle_at" ] && [ "$idle" -ge "$busy" ] &&
-         { [ "$job_floor" -eq 0 ] || [ "$idle_at" -ge "$job_floor" ]; }; then
-        sig="${delivered_id:-$delivered_at}:${idle_id:-$idle_at}:${idle_outcome}"
-        if [ "$sig" = "$confirmed_sig" ]; then
-          return 0
+      delivered_ready=0
+      fallback_ready=0
+      if [ "$active_rc" -eq 1 ] && [ "$job_count" -eq 0 ]; then
+        if [ "$delivered" = "true" ] && [ -n "$idle_at" ] && [ "$idle" -ge "$busy" ] &&
+           { [ "$job_floor" -eq 0 ] || [ "$idle_at" -ge "$job_floor" ]; }; then
+          delivered_ready=1
+        elif [ "$delivered" != "true" ] && [ "$outcome" = "succeeded" ] &&
+             [ "$idle" -gt 0 ] && [ "$idle" -ge "$start_ms" ] && [ "$idle" -ge "$busy" ]; then
+          fallback_ready=1
         fi
-        confirmed_sig="$sig"
-      else
-        confirmed_sig=""
       fi
-      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "unsettled" "$sid" \
-        "$([ "$active_rc" -eq 0 ] && printf true || printf false)" "$job_count" "$delivered" "$delivered_at" "$idle_at" "$busy" "$idle")"
+      if [ "$delivered_ready" -eq 1 ]; then
+        sig="${delivered_id:-$delivered_at}:${idle_id:-$idle_at}:${idle_outcome}"
+        delivered_by="${evidence_delivered_by:-prompt}"
+        fallback_flag="false"
+        reason="delivered"
+      elif [ "$fallback_ready" -eq 1 ]; then
+        sig="terminal-session:${outcome}:${busy}:${idle}:${idle_at}:${idle_outcome}"
+        delivered_by="terminal-session"
+        fallback_flag="true"
+        reason="settled_fallback"
+      else
+        sig=""
+      fi
+      if [ -n "$sig" ] && [ "$sig" = "$confirmed_sig" ]; then
+        if [ "$delivered_ready" -eq 1 ]; then
+          path="delivered"
+        else
+          path="terminal-session"
+        fi
+        diag="$(opencode_settle_diagnostic_make "$reason" "$sid" "$active_flag" "$job_count" "$delivered" "$delivered_at" "$idle_at" "$busy" "$idle" "" "$delivered_by" "$idle_outcome" "$outcome" "$message_count" "$pages_read" "$history_capped" "$elapsed_ms" "$fallback_flag" "$start_ms" "true")"
+        BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+        BOSS_OPENCODE_SETTLE_PATH="$path"
+        return 0
+      fi
+      confirmed_sig="$sig"
+      if [ "$fallback_ready" -eq 1 ]; then
+        delivered_by="terminal-session"
+        fallback_flag="true"
+      elif [ "$delivered" = "true" ]; then
+        delivered_by="${evidence_delivered_by:-prompt}"
+        fallback_flag="false"
+      else
+        delivered_by=""
+        fallback_flag="false"
+      fi
+      diag="$(opencode_settle_diagnostic_make "unsettled" "$sid" "$active_flag" "$job_count" "$delivered" "$delivered_at" "$idle_at" "$busy" "$idle" "" "$delivered_by" "$idle_outcome" "$outcome" "$message_count" "$pages_read" "$history_capped" "$elapsed_ms" "$fallback_flag" "$start_ms" "false")"
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
+      if [ -n "$cwd" ] && [ -f "$(state_file_for "$cwd")" ]; then
+        ev_sig="$(printf '%s' "$diag" | jq -c 'del(.elapsed_ms)' 2>/dev/null || printf '%s' "$diag")"
+        if [ "$last_persist_ms" -eq 0 ] || [ "$ev_sig" != "$last_persist_sig" ] ||
+           [ "$now" -ge "$(( last_persist_ms + persist_interval ))" ]; then
+          opencode_settle_diagnostic_record "$cwd" "$diag"
+          if [ "$last_persist_ms" -eq 0 ] || [ "$ev_sig" != "$last_persist_sig" ]; then
+            journal_line="$(opencode_settle_diagnostic_journal_line "$diag")"
+            [ -n "$journal_line" ] && journal_append "$cwd" "$journal_line"
+          fi
+          last_persist_ms="$now"
+          last_persist_sig="$ev_sig"
+        fi
+      fi
     elif [ "$seen" -eq 0 ] && [ "$(now_ms)" -ge "$first_deadline" ]; then
-      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "session_unreadable" "$sid")"
+      BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "session_unreadable" "$sid" "null" "null" "null" "null" "null" "null" "null" "" "" "" "" "" "" "" "$elapsed_ms" "false" "$start_ms" "")"
       return 2
     fi
     sleep 0.5 2>/dev/null || sleep 1
   done
   if [ "$seen" -eq 0 ]; then
-    BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "session_unreadable" "$sid")"
+    BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$(opencode_settle_diagnostic_make "session_unreadable" "$sid" "null" "null" "null" "null" "null" "null" "null" "" "" "" "" "" "" "" "$elapsed_ms" "false" "$start_ms" "")"
     return 2
   fi
   diag="$(opencode_settle_diagnostic_make "timeout" "$sid" \
-    "$([ "${active_rc:-2}" -eq 0 ] && printf true || printf false)" "${job_count:-null}" "${delivered:-}" "${delivered_at:-}" "${idle_at:-}" "${busy:-null}" "${idle:-null}")"
+    "$([ "${active_rc:-2}" -eq 0 ] && printf true || printf false)" "${job_count:-null}" "${delivered:-}" "${delivered_at:-}" "${idle_at:-}" "${busy:-null}" "${idle:-null}" "" \
+    "${delivered_by:-}" "${idle_outcome:-}" "${outcome:-}" "${message_count:-}" "${pages_read:-}" "${history_capped:-}" "$elapsed_ms" "${fallback_flag:-false}" "$start_ms" "false")"
   BOSS_OPENCODE_SETTLE_DIAGNOSTIC="$diag"
   log "warning: OpenCode session $sid did not settle within ${timeout}ms"
   return 1
@@ -2988,15 +3186,20 @@ wait_worker_settle() {
   local prompt_start="${5:-}" cwd="${6:-}" nonce="${BOSS_LAST_PROMPT_NONCE:-}"
   local out rc state deadline settle_start terminal_at
   if [ "$kind" = "opencode" ]; then
-    local oc_rc=0 available=0 resolved="" diag
+    local oc_rc=0 available=0 resolved="" diag journal_line
     if [ -n "$sid" ]; then
-      wait_opencode_settle "$sid" "$timeout" "$prompt_start" "$nonce" || oc_rc=$?
+      wait_opencode_settle "$sid" "$timeout" "$prompt_start" "$nonce" "$cwd" || oc_rc=$?
       if [ "$oc_rc" -eq 0 ]; then
-        opencode_settle_diagnostic_clear "$cwd"
+        opencode_settle_finish_success "$cwd"
         return 0
       fi
       if [ "$oc_rc" -eq 1 ]; then
-        opencode_settle_diagnostic_record "$cwd"
+        diag="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}"
+        opencode_settle_diagnostic_record "$cwd" "$diag"
+        if [ -n "$cwd" ] && [ -d "$cwd/.boss" ] && [ -n "$diag" ]; then
+          journal_line="$(opencode_settle_diagnostic_journal_line "$diag")"
+          [ -n "$journal_line" ] && journal_append "$cwd" "$journal_line"
+        fi
         return 1
       fi
       # rc 2: the API did not know this id; check whether a real runtime is
@@ -3015,20 +3218,26 @@ wait_worker_settle() {
       fi
       if [ -n "$sid" ]; then
         oc_rc=0
-        wait_opencode_settle "$sid" "$timeout" "$prompt_start" "$nonce" || oc_rc=$?
+        wait_opencode_settle "$sid" "$timeout" "$prompt_start" "$nonce" "$cwd" || oc_rc=$?
         if [ "$oc_rc" -eq 0 ]; then
-          opencode_settle_diagnostic_clear "$cwd"
+          opencode_settle_finish_success "$cwd"
           return 0
         fi
         if [ "$oc_rc" -eq 1 ]; then
-          opencode_settle_diagnostic_record "$cwd"
+          diag="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}"
+          opencode_settle_diagnostic_record "$cwd" "$diag"
+          if [ -n "$cwd" ] && [ -d "$cwd/.boss" ] && [ -n "$diag" ]; then
+            journal_line="$(opencode_settle_diagnostic_journal_line "$diag")"
+            [ -n "$journal_line" ] && journal_append "$cwd" "$journal_line"
+          fi
           return 1
         fi
       fi
       diag="${BOSS_OPENCODE_SETTLE_DIAGNOSTIC:-}"
       opencode_settle_diagnostic_record "$cwd" "$diag"
-      if [ -n "$diag" ]; then
-        journal_append "$cwd" "OpenCode worker settle evidence: $(printf '%s' "$diag" | jq -cr '"\\(.reason // "unknown") active=\\(.active // "?") jobs=\\(.running_jobs // "?") delivered=\\(.delivered // "?") idle_at=\\(.idle_at // "?")"' 2>/dev/null || printf 'unreadable')"
+      if [ -n "$cwd" ] && [ -d "$cwd/.boss" ] && [ -n "$diag" ]; then
+        journal_line="$(opencode_settle_diagnostic_journal_line "$diag")"
+        [ -n "$journal_line" ] && journal_append "$cwd" "$journal_line"
       fi
       log "error: cannot settle OpenCode worker $target: no readable session timing record"
       return 2

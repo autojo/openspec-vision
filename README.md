@@ -298,16 +298,31 @@ creation when stop wins a boundary race.
 
 OpenCode workers resolve and persist their OpenCode session id on start, reuse
 and after prompt acceptance. Before prompting, the boss waits until the
-session is idle and owns no running background job. After prompting, it treats
-a turn as settled only when the prompt was delivered, an idle marker occurred
-after delivery, the session is not active and no session-owned background job
-is still running. Herdr `idle` and raw busy/idle timestamps alone are not
-settlement signals for a real OpenCode runtime. If a background job outlives
-the execution, the turn stays open until the job clears and a later idle
-marker arrives; unreadable evidence pauses with `worker_settle_unavailable`
-and timeout with `worker_settle_timeout`. The last evidence is shown in status,
-journal and operator requests. Stub environments without an OpenCode session
-API keep the Herdr fallback.
+session is idle and owns no running background job. After prompting, it reads
+the session message history with `limit=200`, follows `cursor.next` across
+bounded pages (default cap 20, `BOSS_OPENCODE_MESSAGES_MAX_PAGES`), deduplicates
+message ids and stops early once the prompt-start/nonce window is covered. A
+failed page keeps the evidence unreadable instead of silently truncating it.
+The turn settles through delivery evidence only when the prompt was delivered,
+an idle marker occurred after delivery, the session is not active and no
+session-owned background job is still running. Herdr `idle` and raw busy/idle
+timestamps alone are not settlement signals for a real OpenCode runtime. If a
+background job outlives the execution, the turn stays open until the job clears
+and a later idle marker arrives. When readable history cannot prove delivery,
+the terminal-session fallback may settle after two confirmations only when the
+session detail reports `outcome: succeeded`, `time.idle` at or after the prompt
+start with `idle >= busy`, the session is inactive and running jobs are zero.
+The fallback records `delivered_by: "terminal-session"` and `fallback: true` in
+`settle_diagnostic` and the journal; busy sessions, running jobs, failed
+outcomes, pre-prompt idle markers and unreadable session, active, job or
+message evidence stay on the existing fail-closed paths (unreadable pauses with
+`worker_settle_unavailable`, timeout with `worker_settle_timeout`). While
+waiting, a bounded live `settle_diagnostic` is persisted and exposed in status
+(text and JSON), the queue status tab and the journal with delivered flag,
+message count/pages (including `history_capped`), active state, running jobs,
+session idle/outcome and elapsed wait; the delivery path clears it on
+settlement and the fallback marks it settled. Stub environments without an
+OpenCode session API keep the Herdr fallback.
 
 Codex workers require bounded quiet/complete settlement evidence after Herdr
 reports `idle`, `done` or `blocked`. The runtime reads the bound Codex session
