@@ -29,7 +29,9 @@ Codex worker has finished writing.
   missing after the bounded guard, preserve the existing `artifacts_missing`
   pause and operator request with evidence.
 - Keep the guard bounded so a stuck or crashed worker still times out and
-  never loops forever; cover non-explore Codex worker turns where the same
+  never loops forever; extend the guard deadline while activity or artifact
+  writes continue up to a bounded cap that covers the documented multi-minute
+  late-write window; cover non-explore Codex worker turns where the same
   early-idle pattern can cause premature advancement if evidence is available.
 - Fix the OpenCode settlement running-job floor timestamp race surfaced by the
   acceptance gate by capturing the poll timestamp before reading job/evidence

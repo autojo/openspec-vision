@@ -331,10 +331,14 @@ the worker is quiet and artifacts remain incomplete. The guard honors project
 and session activity for every worker kind; Codex workers wait through the
 full bounded stabilization window before pausing because Codex tool calls can
 have quiet gaps longer than the quiet window. Non-Codex workers pause once
-genuinely quiet for `BOSS_CODEX_SETTLE_QUIET_MS`. The guard is bounded by
+genuinely quiet for `BOSS_CODEX_SETTLE_QUIET_MS`. Its initial deadline is
 `BOSS_ARTIFACT_GUARD_TIMEOUT_MS` (default 180000 ms, polled with
-`BOSS_ARTIFACT_GUARD_POLL_MS`); a worker that never becomes quiet ends with
-the existing `worker_settle_timeout` outcome. The turn start comes from the
+`BOSS_ARTIFACT_GUARD_POLL_MS`); while activity or artifact writes continue the
+deadline slides forward by that window up to `BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS`
+(default four times the initial timeout, 720000 ms), covering late-artifact
+spans of several minutes while staying bounded. A worker that remains active
+until the cap ends with the existing `worker_settle_timeout` outcome. The turn
+start comes from the
 newer of the settle diagnostic and the worker's recorded `started_ms`, so old
 diagnostics or unrelated old dirty files do not count as current activity.
 Artifact mtimes, worker activity evidence and the guard outcome are recorded

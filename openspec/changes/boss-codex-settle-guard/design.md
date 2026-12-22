@@ -81,7 +81,12 @@ for all of them: artifact writes and recent file changes reset the quiet
 window for every worker kind. Codex workers wait through the full bounded
 stabilization window before an `artifacts_missing` pause because Codex rollout
 tool calls can have quiet gaps longer than the quiet window; non-Codex workers
-may pause once they have been genuinely quiet for the configured window. The
+may pause once they have been genuinely quiet for the configured window.
+While activity or artifact writes continue, the guard deadline slides forward
+by `BOSS_ARTIFACT_GUARD_TIMEOUT_MS` up to the bounded cap
+`BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS` (default four times the initial timeout,
+720000 ms), so the documented multi-minute late-artifact span remains inside
+the guard while a stuck worker still reaches a named timeout at the cap. The
 turn start is taken from the newer of the Codex settle diagnostic and the
 worker's recorded `started_ms`, so an old diagnostic or unrelated old dirty
 file cannot be counted as current turn activity.
@@ -98,9 +103,10 @@ artifacts or worker activity are observed after the pause.
 - **[Late-write window longer than a short quiet window]** → Codex session
   rollout activity is checked as well as file changes; while the worker keeps
   writing the guard continues, and the Codex artifact guard does not pause
-  before its bounded stabilization deadline. A configurable quiet window and
-  guard deadline bound the wait and tests cover gaps longer than the quiet
-  window with late artifact writes.
+  before its bounded stabilization deadline, and activity slides that deadline
+  forward up to the bounded cap. A configurable quiet window, initial deadline
+  and cap bound the wait, and tests cover gaps longer than the quiet window as
+  well as activity continuing past the initial deadline.
 - **[Stale or unrelated file activity]** → Activity is scoped to the worker
   turn/prompt start and the active change's artifact/test paths; unrelated
   project edits do not extend the wait forever.

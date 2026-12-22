@@ -50,16 +50,25 @@
       margins so activity outlives the timeout plus quiet/poll slack
 - [x] 3.3 Explicitly scope the unrelated pre-existing OpenSpec proposals/queue
       edits in the apply commit and record verification
+- [x] 3.4 Slide the artifact-guard deadline forward while activity or artifact
+      writes continue, bounded by `BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS` (default
+      four times the initial timeout) covering the documented multi-minute
+      late-write spans, and add a regression for activity continuing past the
+      initial deadline
 
 ## Verification
 
-- Runtime acceptance gate for commit `846f5a7`
+- Parent commit `846f5a7` runtime acceptance gate
   (`boss-codex-settle-guard-test-EAqiijys`): **1890 passed, 0 failed**.
+- Reviewed commit `4e4804b` runtime acceptance gate
+  (`boss-codex-settle-guard-test-EaygppID`, 2026-12-22T12:50:34,
+  `.boss/test-operation.json` exit_code 0): **1905 passed, 0 failed**.
 - Review-fix focused diagnostics: Codex settlement / artifact-guard regression
   section **62 passed, 0 failed**; deterministic OpenCode running-job floor
   race regression **1 passed, 0 failed**; `openspec validate --all --strict`
   **21 passed, 0 failed**; runtime manifest **15 files verified**; `bash -n`,
-  `shellcheck -S warning` and `git diff --check` clean.
+  `shellcheck -S warning` and `git diff --check` clean; round-2 deadline
+  extension and bounded-timeout regressions: **13 passed, 0 failed**.
 
 ## Workflow follow-up
 

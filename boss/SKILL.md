@@ -201,8 +201,10 @@ as proposal, specs, design and tasks are ready; Codex workers wait through the
 bounded stabilization window before pausing with `artifacts_missing` once
 quiet and incomplete, while non-Codex workers pause once genuinely quiet. The
 guard records artifact mtimes and worker activity in state (`artifact_guard`),
-journal and request context, and uses `worker_settle_timeout` (bounded by
-`BOSS_ARTIFACT_GUARD_TIMEOUT_MS`) if the worker never becomes quiet. Complete
+journal and request context. Its initial deadline is
+`BOSS_ARTIFACT_GUARD_TIMEOUT_MS` and slides forward while activity continues up
+to `BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS` (default four times the initial timeout);
+a worker still active at the cap ends with `worker_settle_timeout`. Complete
 prewritten changes still skip exploration.
 
 ## Operator requests

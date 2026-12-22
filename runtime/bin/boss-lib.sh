@@ -35,6 +35,7 @@ BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS="${BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS:-300000
 BOSS_CODEX_SETTLE_QUIET_MS="${BOSS_CODEX_SETTLE_QUIET_MS:-15000}"
 BOSS_CODEX_SETTLE_POLL_MS="${BOSS_CODEX_SETTLE_POLL_MS:-500}"
 BOSS_ARTIFACT_GUARD_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_TIMEOUT_MS:-180000}"
+BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS:-}"
 BOSS_ARTIFACT_GUARD_POLL_MS="${BOSS_ARTIFACT_GUARD_POLL_MS:-500}"
 BOSS_LAST_PROMPT_NONCE=""
 BOSS_OPENCODE_SETTLE_DIAGNOSTIC=""
@@ -2785,18 +2786,21 @@ wait_codex_settle_evidence() {
 # object. Returns 0 ready, 1 timeout, 2 quiet with artifacts missing.
 guard_plan_artifacts() {
   local project="$1" change="$2"
-  local timeout="$BOSS_ARTIFACT_GUARD_TIMEOUT_MS" poll_ms="$BOSS_ARTIFACT_GUARD_POLL_MS"
+  local timeout="$BOSS_ARTIFACT_GUARD_TIMEOUT_MS" max_timeout="${BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS:-}"
+  local poll_ms="$BOSS_ARTIFACT_GUARD_POLL_MS"
   local quiet_ms="$BOSS_CODEX_SETTLE_QUIET_MS" effective_quiet
   case "$timeout" in ''|*[!0-9]*|0) timeout=180000 ;; esac
+  case "$max_timeout" in ''|*[!0-9]*|0) max_timeout=$(( timeout * 4 )) ;; esac
+  if [ "$max_timeout" -lt "$timeout" ]; then max_timeout="$timeout"; fi
   case "$poll_ms" in ''|*[!0-9]*|0) poll_ms=500 ;; esac
   case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=15000 ;; esac
   local state worker kind agent pane_id target session_id prompt_start
-  local started_at start_ms deadline now
-  local artifacts_json project_json session_json
+  local started_at start_ms deadline max_deadline now activity_mark
+  local artifacts_json project_json session_json extend_candidate
   local herdr_state="" session_readable=false session_last="" turn_complete=false
   local project_readable=false project_last="" artifact_latest="" changed_latest=""
   local last_activity=0 quiet_since="" quiet_for=0 active=false complete=false
-  local outcome="" rc=0 elapsed_ms guard_json summary
+  local outcome="" rc=0 elapsed_ms extended_ms guard_json summary
   state="$(state_read_json "$project")"
   worker="$(printf '%s' "$state" | jq -c '.workers.plan // .plan_worker // {}' 2>/dev/null || printf '{}')"
   kind="$(printf '%s' "$worker" | jq -r '.kind // empty' 2>/dev/null || true)"
@@ -2815,6 +2819,8 @@ guard_plan_artifacts() {
   started_at="$(now_iso)"
   start_ms="$(now_ms)"
   deadline=$(( start_ms + timeout ))
+  max_deadline=$(( start_ms + max_timeout ))
+  activity_mark="$start_ms"
   project_json='{"ok":false,"readable":false,"artifact_count":0,"artifact_latest_ms":null,"artifact_mtimes":[],"changed_count":0,"changed_latest_ms":null,"changed_paths":[],"last_activity_ms":null}'
   while :; do
     now="$(now_ms)"
@@ -2857,12 +2863,21 @@ guard_plan_artifacts() {
       active=true
       quiet_since="$now"
       quiet_for=0
+      extend_candidate=$(( now + timeout ))
+      if [ "$extend_candidate" -gt "$max_deadline" ]; then extend_candidate="$max_deadline"; fi
+      if [ "$extend_candidate" -gt "$deadline" ]; then deadline="$extend_candidate"; fi
     else
       active=false
       quiet_since="$start_ms"
       if [ "$last_activity" -gt "$quiet_since" ]; then quiet_since="$last_activity"; fi
       quiet_for=$(( now - quiet_since ))
       if [ "$quiet_for" -lt 0 ]; then quiet_for=0; fi
+      if [ "$last_activity" -gt "$activity_mark" ]; then
+        activity_mark="$last_activity"
+        extend_candidate=$(( now + timeout ))
+        if [ "$extend_candidate" -gt "$max_deadline" ]; then extend_candidate="$max_deadline"; fi
+        if [ "$extend_candidate" -gt "$deadline" ]; then deadline="$extend_candidate"; fi
+      fi
       if [ "$kind" = "codex" ] && [ "$session_readable" = "true" ] && [ "$turn_complete" = "true" ]; then
         complete=true
       fi
@@ -2899,10 +2914,13 @@ guard_plan_artifacts() {
   artifacts_json="$(artifacts_ready_json "$project" "$change")"
   project_json="$(project_turn_activity_json "$project" "$change" "$prompt_start")"
   elapsed_ms=$(( $(now_ms) - start_ms ))
+  extended_ms=$(( deadline - (start_ms + timeout) ))
+  if [ "$extended_ms" -lt 0 ]; then extended_ms=0; fi
   guard_json="$(jq -nc \
     --arg outcome "$outcome" --arg change "$change" \
     --arg started_at "$started_at" --arg at "$(now_iso)" \
     --argjson elapsed "$elapsed_ms" --argjson timeout "$timeout" \
+    --argjson max_timeout "$max_timeout" --argjson extended "$extended_ms" \
     --argjson quiet_window "$effective_quiet" \
     --argjson artifacts "$artifacts_json" --argjson p "$project_json" \
     --arg kind "$kind" --arg agent "$agent" --arg pane "$pane_id" \
@@ -2919,7 +2937,8 @@ guard_plan_artifacts() {
       elif . == "false" then false
       else (tonumber? // .) end;
     {outcome: $outcome, change: $change, started_at: $started_at, at: $at,
-     elapsed_ms: $elapsed, timeout_ms: $timeout, quiet_window_ms: $quiet_window,
+     elapsed_ms: $elapsed, timeout_ms: $timeout, max_timeout_ms: $max_timeout,
+     extended_ms: $extended, quiet_window_ms: $quiet_window,
      artifacts: $artifacts,
      artifact_mtimes: (($p.artifact_mtimes // []) | .[0:50]),
      artifact_latest_ms: ($p.artifact_latest_ms // null),

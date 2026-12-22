@@ -8,7 +8,7 @@ set -u
 unset BOSS_CONFIG BOSS_PROFILE BOSS_SUITE_LOCK BOSS_SUPERVISED BOSS_QUEUE_RUN_ID \
   BOSS_QUEUE_START_ID BOSS_QUEUE_LAUNCH_ID BOSS_SUPERVISOR_STOP_BASELINE BOSS_EXPLICIT_RESUME \
   BOSS_CODEX_SETTLE_QUIET_MS BOSS_CODEX_SETTLE_POLL_MS BOSS_ARTIFACT_GUARD_TIMEOUT_MS \
-  BOSS_ARTIFACT_GUARD_POLL_MS
+  BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS BOSS_ARTIFACT_GUARD_POLL_MS
 # Keep unrelated Codex settlement fixtures fast; specific tests override this.
 export BOSS_CODEX_SETTLE_QUIET_MS=300
 
@@ -6267,6 +6267,55 @@ check_eq "artifact guard claude: outcome ready" "artifacts_ready" "$(printf '%s'
 check_eq "artifact guard claude: activity evidence recorded" "true" \
   "$(printf '%s' "$guard_c_out" | jq -r '(.changed_latest_ms != null)')"
 
+# Activity continuing past the initial guard deadline extends the deadline up to
+# the bounded cap and still accepts the late artifacts.
+new_stub_state artifact-guard-extend-deadline
+P_AGE="$TMP/proj-artifact-guard-extend-deadline"
+make_project "$P_AGE"
+mkdir -p "$P_AGE/.boss"
+AGE_STARTED="$(date +%s%3N)"
+jq -n --argjson sm "$AGE_STARTED" '{version:1, active_change:"guard-deadline", phase:"explore", branch:"boss/guard-deadline",
+  status:"running", paused:false,
+  workers:{plan:{kind:"codex", agent:"plan-guard-deadline", pane_id:"pane-guard",
+    session_id:"ses-none", runner:"codex", started_ms:$sm}},
+  settle_diagnostic:{reason:"old", prompt_start_ms:1}}' >"$P_AGE/.boss/state.json"
+cat >"$STUB/deadline-activity.sh" <<'EOF'
+#!/usr/bin/env bash
+dir="$1"
+stop="$2"
+change="$3"
+i=0
+while [ "$i" -lt 100 ] && [ ! -f "$stop" ]; do
+  printf 'activity\n' >>"$dir/worker-activity.txt"
+  case "$i" in
+    11)
+      mkdir -p "$dir/openspec/changes/$change/specs/core"
+      printf '# Proposal late deadline\n' >"$dir/openspec/changes/$change/proposal.md"
+      printf '# Spec late deadline\n' >"$dir/openspec/changes/$change/specs/core/spec.md"
+      printf '# Design late deadline\n' >"$dir/openspec/changes/$change/design.md"
+      printf -- '- [ ] 1.1 Do it late\n' >"$dir/openspec/changes/$change/tasks.md"
+      ;;
+  esac
+  i=$((i + 1))
+  sleep 0.15
+done
+EOF
+chmod +x "$STUB/deadline-activity.sh"
+"$STUB/deadline-activity.sh" "$P_AGE" "$STUB/deadline-activity.stop" guard-deadline >/dev/null 2>&1 &
+age_rc=0
+guard_age_out="$(HERDR_STUB_SESSION_ID=ses-none BOSS_CODEX_SESSIONS_DIR="$STUB/no-codex-sessions" \
+  BOSS_CODEX_SETTLE_QUIET_MS=200 BOSS_ARTIFACT_GUARD_POLL_MS=50 \
+  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=800 BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS=5000 \
+  bash -c '. "$1/runtime/bin/boss-lib.sh"; . "$1/runtime/bin/boss-apply.sh"; guard_plan_artifacts "$2" guard-deadline' \
+  _ "$ROOT" "$P_AGE")" || age_rc=$?
+: >"$STUB/deadline-activity.stop"
+check_eq "artifact guard deadline: activity extends past initial timeout" "0" "$age_rc"
+check_eq "artifact guard deadline: outcome ready" "artifacts_ready" "$(printf '%s' "$guard_age_out" | jq -r '.outcome')"
+check_eq "artifact guard deadline: elapsed exceeds initial timeout" "true" \
+  "$(printf '%s' "$guard_age_out" | jq -r '(.elapsed_ms // 0) >= 900')"
+check_eq "artifact guard deadline: extension recorded within cap" "true" \
+  "$(printf '%s' "$guard_age_out" | jq -r '(.extended_ms // 0) > 0 and (.timeout_ms == 800) and (.max_timeout_ms == 5000)')"
+
 # Active worker never becomes quiet: guard ends in the existing settle timeout
 # outcome through the explore branch, preserving the active change.
 new_stub_state artifact-guard-timeout
@@ -6283,14 +6332,16 @@ EOF
 chmod +x "$STUB/guard-timeout-hook.sh"
 out="$(HERDR_NO_ARTIFACTS=1 HERDR_PROMPT_HOOK="$STUB/guard-timeout-hook.sh" \
   HERDR_STUB_AGENT_STATUS_FILE="$STUB/guard-timeout.status" \
-  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=700 BOSS_ARTIFACT_GUARD_POLL_MS=50 \
-  BOSS_CODEX_SETTLE_QUIET_MS=300 \
+  BOSS_ARTIFACT_GUARD_TIMEOUT_MS=700 BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS=1200 \
+  BOSS_ARTIFACT_GUARD_POLL_MS=50 BOSS_CODEX_SETTLE_QUIET_MS=300 \
   run_boss run --project "$P_AGT" --once --json)"
 agt_req="$(jq -c '.pending_request // null' "$P_AGT/.boss/state.json")"
 check_eq "artifact guard timeout: outcome" "worker_settle_timeout" "$(printf '%s' "$out" | jq -r '.outcome')"
 check_eq "artifact guard timeout: request kind" "worker_settle_timeout" "$(printf '%s' "$agt_req" | jq -r '.kind')"
 check_eq "artifact guard timeout: guard outcome" "worker_settle_timeout" \
   "$(jq -r '.artifact_guard.outcome // empty' "$P_AGT/.boss/state.json")"
+check_eq "artifact guard timeout: bounded extension cap recorded" "700/1200" \
+  "$(jq -r '"\(.artifact_guard.timeout_ms)/\(.artifact_guard.max_timeout_ms)"' "$P_AGT/.boss/state.json")"
 check_eq "artifact guard timeout: last result carries guard" "worker_settle_timeout" \
   "$(jq -r '.last_result.artifact_guard.outcome // empty' "$P_AGT/.boss/state.json")"
 check_eq "artifact guard timeout: active change preserved" "guard-timeout" \

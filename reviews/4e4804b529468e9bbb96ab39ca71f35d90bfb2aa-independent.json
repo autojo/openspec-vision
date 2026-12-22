@@ -1,0 +1,20 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P2",
+      "file": "runtime/bin/boss-lib.sh",
+      "line": 2875,
+      "title": "Default guard deadline still ends before the documented late-artifact writes complete",
+      "description": "Codex guards now wait until the fixed deadline (start_ms + BOSS_ARTIFACT_GUARD_TIMEOUT_MS, default 180000 ms at line 37) and then break, but the design Context still documents Komcierge as pause 01:10:57 with artifacts written 01:13:44-01:16:43 (167-346 s later, tasks at 337 s) and count-the-ascent as pause 20:14:52 with files at 20:17-20:21 (128-368 s later). With the default 15 s quiet window at line 35, wait_codex_settle_evidence settles around 01:11:12 and the guard deadline is 01:14:12 (195 s after the pause): only .openspec.yaml/proposal.md exist by then, specs/design/tasks are still being written, quiet_for is ~12 s (<15 s) so the deadline classifies worker_settle_timeout instead of artifacts_missing, and an operator request is created while the worker keeps writing until 01:16:43. Activity does not extend the deadline, so the exact motivating incident still pauses early by default. The new gap regression (tests/run.sh:6185-6225) only covers a 0.8 s gap with a 4 s guard timeout, not the documented multi-minute span. Either raise/derive the default guard deadline so it covers the cited late-write window, or make the deadline extend while activity continues up to a bounded cap, and add a regression for activity continuing past the initial deadline."
+    },
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-codex-settle-guard/tasks.md",
+      "line": 56,
+      "title": "Verification block cites the parent commit's gate count, not this commit's 1905-test gate",
+      "description": "Tasks.md lines 56-62 cite only the runtime gate for commit 846f5a7 (boss-codex-settle-guard-test-EAqiijys, 1890 passed, 0 failed) plus focused diagnostics; the commit message has no count. The gate that accepted the reviewed commit 4e4804b ran at 12:50:34 and recorded test gate pass (executed 1905) in .boss/journal.md, with .boss/test-operation.json exit_code 0 and log /home/ps/.local/state/openspec-boss/logs/boss-codex-settle-guard-test-EaygppID ending '1905 passed, 0 failed'. Update the Verification section to cite the final commit's full-suite count and log (or explicitly label the 1890 run as the parent commit's evidence) so task 2.5's report matches the reviewed tree."
+    }
+  ],
+  "reviewed_sha": "4e4804b529468e9bbb96ab39ca71f35d90bfb2aa"
+}

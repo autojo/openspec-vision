@@ -20,10 +20,14 @@
   pausing because rollout activity can have gaps longer than the quiet window,
   while non-Codex workers pause once genuinely quiet. The turn start uses the
   newer of the settle diagnostic and worker `started_ms`, so old diagnostics
-  and unrelated old dirty files are ignored. The guard is bounded by
+  and unrelated old dirty files are ignored. The guard's initial deadline is
   `BOSS_ARTIFACT_GUARD_TIMEOUT_MS` (default 180000 ms, polled with
-  `BOSS_ARTIFACT_GUARD_POLL_MS`); a worker that never becomes quiet ends with
-  `worker_settle_timeout`, preserving the active change. Artifact mtimes,
+  `BOSS_ARTIFACT_GUARD_POLL_MS`); while activity or artifact writes continue it
+  slides forward by that window up to `BOSS_ARTIFACT_GUARD_MAX_TIMEOUT_MS`
+  (default four times the initial timeout, 720000 ms), covering multi-minute
+  late-artifact spans while staying bounded. A worker still active at the cap
+  ends with `worker_settle_timeout`, preserving the active change. Artifact
+  mtimes,
   worker activity and the guard outcome are recorded in state
   (`artifact_guard`), journal, status and operator request context. Complete
   prewritten changes still skip exploration.
