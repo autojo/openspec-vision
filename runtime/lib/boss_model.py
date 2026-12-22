@@ -10,11 +10,15 @@ Usage:
   boss_model.py native-confirm --runner <json> --state <state-file|-> \
       [--since <iso>] [--session-id <id>] [--claude-dir <dir>] \
       [--codex-dir <dir>] [--json]
+  boss_model.py session-settle --session-id <id> [--since-ms <ms>] \
+      [--codex-dir <dir>]
 
 The Codex adapter reads read-only JSONL session rollouts from --codex-dir
 (overridable with BOSS_CODEX_SESSIONS_DIR, default ~/.codex/sessions) and
 otherwise the read-only ~/.codex/state*.sqlite threads table. It never writes
-either store.
+either store. session-settle reads a bounded tail of the bound rollout and
+reports the last record timestamp/type and turn-completion markers for the
+Codex settlement guard.
 
 Output is one compact JSON object on stdout:
   {status, source, model, effort, seen, cost_usd, tokens, message}
@@ -269,6 +273,15 @@ CODEX_MAX_FILES = 2000
 CODEX_MAX_FILE_BYTES = 4 * 1024 * 1024
 CODEX_MAX_LINES = 20000
 CODEX_META_LINES = 40
+CODEX_SETTLE_TAIL_BYTES = 512 * 1024
+CODEX_SETTLE_TAIL_LINES = 5000
+CODEX_TURN_COMPLETE_TYPES = {
+    "task_complete",
+    "turn_complete",
+    "turn_completed",
+    "turn_aborted",
+    "response_completed",
+}
 
 
 def codex_model_fields(container: dict) -> tuple[str | None, str | None]:
@@ -454,6 +467,168 @@ def read_codex_jsonl_record(root: str, since: float | None, session_id: str | No
             message=f"read {sum(counts.values())} model entries from {path}",
         )
     return result("unverifiable", source="codex_session", message="no Codex session record with a model entry")
+
+
+def _codex_settle_epoch_ms(value) -> int | None:
+    """Parse a Codex JSONL timestamp as epoch milliseconds."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+        if number > 1e17:
+            number /= 1e6
+        elif number > 1e14:
+            number /= 1e3
+        elif number > 1e11:
+            pass
+        else:
+            number *= 1000.0
+        return int(number)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            try:
+                import datetime
+
+                parsed = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+                return int(parsed.timestamp() * 1000)
+            except (ValueError, OverflowError):
+                return None
+        if number > 1e17:
+            number /= 1e6
+        elif number > 1e14:
+            number /= 1e3
+        elif number > 1e11:
+            pass
+        else:
+            number *= 1000.0
+        return int(number)
+    return None
+
+
+def _codex_tail_records(path: str, max_bytes: int, max_lines: int):
+    """Yield up to max_lines parsed records from the bounded tail of a file."""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            data = handle.read(max_bytes)
+    except OSError:
+        return
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if size > max_bytes and lines:
+        # The first line may be cut in the middle of a record.
+        lines = lines[1:]
+    for line in lines[-max_lines:]:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def read_codex_settle_evidence(root: str, session_id: str, since_ms: int = 0) -> dict:
+    """Read bounded activity and turn-completion evidence from a Codex rollout.
+
+    The reader is read-only and never fabricates evidence: an absent directory,
+    an unbound session or an unreadable file is reported as readable=False so
+    the runtime can fall back to its existing Herdr behaviour.
+    """
+    base = {
+        "status": "unreadable",
+        "source": "codex_session",
+        "readable": False,
+        "session_id": session_id or None,
+        "path": None,
+        "last_activity_ms": None,
+        "last_record_type": None,
+        "last_payload_type": None,
+        "turn_complete": False,
+        "turn_complete_ms": None,
+        "records": 0,
+        "message": "",
+    }
+    if not root or not os.path.isdir(root):
+        base["message"] = f"no Codex session directory at {root or '~/.codex/sessions'}"
+        return base
+    since_s = (since_ms / 1000.0) if since_ms and since_ms > 0 else None
+    if session_id:
+        candidates = codex_candidates(root, None, session_id)
+    else:
+        candidates = codex_candidates(root, since_s, None)
+    if session_id and not candidates:
+        base["message"] = f"no Codex session record for session {session_id}"
+        return base
+    if not candidates:
+        base["message"] = "no Codex session record updated for the turn"
+        return base
+    best = None
+    for path in candidates[:5]:
+        try:
+            mtime_ms = int(os.path.getmtime(path) * 1000)
+        except OSError:
+            continue
+        last_activity_ms = None
+        last_record_type = None
+        last_payload_type = None
+        turn_complete_ms = None
+        records = 0
+        for record in _codex_tail_records(path, CODEX_SETTLE_TAIL_BYTES, CODEX_SETTLE_TAIL_LINES):
+            records += 1
+            payload = record.get("payload")
+            if not isinstance(payload, dict):
+                payload = {}
+            stamp = None
+            for container in (record, payload):
+                for key in ("timestamp", "time", "created_at", "updated_at"):
+                    if stamp is None and key in container:
+                        stamp = _codex_settle_epoch_ms(container.get(key))
+                if stamp is not None:
+                    break
+            record_type = str(record.get("type") or "").lower() or None
+            payload_type = str(payload.get("type") or "").lower() or None
+            last_record_type = record_type or last_record_type
+            last_payload_type = payload_type or last_payload_type
+            if stamp is not None and (last_activity_ms is None or stamp > last_activity_ms):
+                last_activity_ms = stamp
+            if (record_type in CODEX_TURN_COMPLETE_TYPES
+                    or payload_type in CODEX_TURN_COMPLETE_TYPES):
+                marker_ms = stamp if stamp is not None else mtime_ms
+                if since_ms <= 0 or marker_ms >= since_ms:
+                    if turn_complete_ms is None or marker_ms > turn_complete_ms:
+                        turn_complete_ms = marker_ms
+        if last_activity_ms is None or mtime_ms > last_activity_ms:
+            last_activity_ms = mtime_ms
+        candidate = {
+            **base,
+            "status": "readable",
+            "readable": True,
+            "path": path,
+            "last_activity_ms": last_activity_ms,
+            "last_record_type": last_record_type,
+            "last_payload_type": last_payload_type,
+            "turn_complete": turn_complete_ms is not None,
+            "turn_complete_ms": turn_complete_ms,
+            "records": records,
+            "message": f"read {records} records from {path}",
+        }
+        if best is None or (candidate.get("last_activity_ms") or 0) > (best.get("last_activity_ms") or 0):
+            best = candidate
+    if best is None:
+        base["message"] = "no readable Codex session record"
+        return base
+    return best
 
 
 def _codex_epoch(value) -> float | None:
@@ -659,6 +834,20 @@ def confirm(
     return record
 
 
+def cmd_session_settle(args) -> int:
+    override = args.codex_dir or os.environ.get("BOSS_CODEX_SESSIONS_DIR") or ""
+    codex_home = os.path.join(os.path.expanduser("~"), ".codex")
+    root = override or os.path.join(codex_home, "sessions")
+    out = read_codex_settle_evidence(
+        root,
+        str(args.session_id or ""),
+        int(args.since_ms or 0),
+    )
+    json.dump(out, sys.stdout, separators=(",", ":"))
+    sys.stdout.write("\n")
+    return 0
+
+
 def cmd_native_confirm(args) -> int:
     runner = read_runner(args.runner, args.runner_json)
     state = read_state(args.state)
@@ -749,9 +938,15 @@ def main(argv: list[str]) -> int:
     native.add_argument("--claude-dir", default="")
     native.add_argument("--codex-dir", default="")
     native.add_argument("--json", action="store_true")
+    settle = sub.add_parser("session-settle", help="read bounded Codex turn activity evidence")
+    settle.add_argument("--session-id", default="")
+    settle.add_argument("--since-ms", type=int, default=0)
+    settle.add_argument("--codex-dir", default="")
     args = parser.parse_args(argv)
     if args.command == "native-confirm":
         return cmd_native_confirm(args)
+    if args.command == "session-settle":
+        return cmd_session_settle(args)
     return 2
 
 

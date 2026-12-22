@@ -4,7 +4,7 @@ description: Starts or reconnects to an autonomous OpenSpec queue run for the cu
 allowed-tools: Bash(openspec:*), Bash(boss:*)
 license: MIT
 metadata:
-  version: "2.9.0"
+  version: "2.10.0"
 ---
 
 # Boss – autonomous OpenSpec change loop
@@ -187,6 +187,21 @@ marker arrives. Unreadable evidence pauses with `worker_settle_unavailable`
 and timeout with `worker_settle_timeout`; status, journal and operator requests
 show the last evidence. Stub environments without an OpenCode session API keep
 the Herdr fallback.
+
+For Codex workers Herdr `idle`/`done`/`blocked` is verified with bounded
+session-rollout and project-activity evidence: a clear turn-completion record
+settles immediately, otherwise the terminal state must stay quiet for
+`BOSS_CODEX_SETTLE_QUIET_MS` (default 2000 ms). No readable evidence keeps the
+Herdr fallback; continuing activity times out with `worker_settle_timeout`.
+The evidence fields are recorded in `settle_diagnostic` and the journal. After
+an explore plan worker settles, a bounded artifact guard keeps waiting while
+worker or artifact writes continue and advances as soon as proposal, specs,
+design and tasks are ready; it pauses with `artifacts_missing` only after the
+worker is quiet and artifacts remain incomplete, records artifact mtimes and
+worker activity in state (`artifact_guard`), journal and request context, and
+uses `worker_settle_timeout` (bounded by `BOSS_ARTIFACT_GUARD_TIMEOUT_MS`) if
+the worker never becomes quiet. Complete prewritten changes still skip
+exploration.
 
 ## Operator requests
 

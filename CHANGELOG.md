@@ -1,3 +1,34 @@
+## 2.10.0
+
+- Codex worker settlement now requires bounded quiet/complete evidence after
+  Herdr reports terminal: the runtime reads the bound Codex session rollout
+  (last record timestamp/type and turn-completion markers) and project file
+  activity scoped to the active change and turn prompt start, settling
+  immediately on a clear turn-completion record or after
+  `BOSS_CODEX_SETTLE_QUIET_MS` (default 2000 ms, polled with
+  `BOSS_CODEX_SETTLE_POLL_MS`). Unreadable evidence keeps the existing Herdr
+  fallback without inventing evidence; continuing activity times out with
+  `worker_settle_timeout`. Evidence fields are recorded in
+  `settle_diagnostic`, status and the journal.
+- The explore phase runs a bounded artifact guard after plan-worker settle:
+  while worker activity or late artifact writes continue it keeps polling,
+  advances to apply as soon as all required artifacts are ready, and pauses
+  with `artifacts_missing` only once the worker is quiet and artifacts remain
+  incomplete. The guard is bounded by `BOSS_ARTIFACT_GUARD_TIMEOUT_MS`
+  (default 180000 ms, polled with `BOSS_ARTIFACT_GUARD_POLL_MS`); a worker that
+  never becomes quiet ends with `worker_settle_timeout`, preserving the active
+  change. Artifact mtimes, worker activity and the guard outcome are recorded
+  in state (`artifact_guard`), journal, status and operator request context.
+  Complete prewritten changes still skip exploration.
+- Added regression tests for early Codex idle with late writes/artifacts,
+  quiet turns, unreadable session evidence, stuck workers, late artifact
+  writes, genuinely missing artifacts, active-worker bounds and the guard
+  timeout path.
+- Fixed an OpenCode settlement timestamp race: the running-job floor is now
+  captured at the start of the poll before reading evidence, so an idle marker
+  written while the job clears is not rejected by a later floor timestamp.
+- `BOSS_VERSION` is `2.10.0`.
+
 ## 2.9.0
 
 - Queue entries support trailing per-change runner overrides

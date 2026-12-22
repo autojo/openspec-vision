@@ -5,7 +5,7 @@
 
 set -u
 
-BOSS_VERSION="2.9.0"
+BOSS_VERSION="2.10.0"
 
 # Private per-process cache file for the validated project configuration.
 # runtime/bin/boss creates it with mktemp (mode 0600) and removes it on exit;
@@ -32,8 +32,13 @@ BOSS_MAX_APPLY_FIX_ROUNDS="${BOSS_MAX_APPLY_FIX_ROUNDS:-}"
 BOSS_MAX_REVIEW_ROUNDS="${BOSS_MAX_REVIEW_ROUNDS:-}"
 BOSS_OPENCODE_SESSION_WAIT_MS="${BOSS_OPENCODE_SESSION_WAIT_MS:-3000}"
 BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS="${BOSS_OPENCODE_PREPROMPT_TIMEOUT_MS:-300000}"
+BOSS_CODEX_SETTLE_QUIET_MS="${BOSS_CODEX_SETTLE_QUIET_MS:-2000}"
+BOSS_CODEX_SETTLE_POLL_MS="${BOSS_CODEX_SETTLE_POLL_MS:-500}"
+BOSS_ARTIFACT_GUARD_TIMEOUT_MS="${BOSS_ARTIFACT_GUARD_TIMEOUT_MS:-180000}"
+BOSS_ARTIFACT_GUARD_POLL_MS="${BOSS_ARTIFACT_GUARD_POLL_MS:-500}"
 BOSS_LAST_PROMPT_NONCE=""
 BOSS_OPENCODE_SETTLE_DIAGNOSTIC=""
+BOSS_CODEX_SETTLE_DIAGNOSTIC=""
 BOSS_OPENCODE_ENV_DEFAULT='OPENCODE_CONFIG_CONTENT={"permission":"allow"}'
 BOSS_LOG_FILE="${BOSS_LOG_FILE:-}"
 BOSS_OPENCODE_MAJOR="${BOSS_OPENCODE_MAJOR:-}"
@@ -2049,7 +2054,7 @@ opencode_session_advanced_since() {
 # settled, 1 timeout, 2 unreadable/unbound evidence.
 wait_opencode_settle() {
   local sid="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" prompt_start="${3:-}" nonce="${4:-${BOSS_LAST_PROMPT_NONCE:-}}"
-  local deadline start_ms first_deadline detail busy idle seen=0
+  local deadline start_ms first_deadline detail busy idle seen=0 now
   local active_rc job_count job_floor=0 evidence delivered delivered_at delivered_id idle_at idle_id idle_outcome
   local confirmed_sig="" sig diag
   case "$prompt_start" in
@@ -2058,7 +2063,9 @@ wait_opencode_settle() {
   esac
   deadline=$(( $(now_ms) + timeout ))
   first_deadline=$(( $(now_ms) + 2000 ))
-  while [ "$(now_ms)" -lt "$deadline" ]; do
+  while :; do
+    now="$(now_ms)"
+    [ "$now" -lt "$deadline" ] || break
     detail="$(opencode_session_detail_json "$sid")"
     if printf '%s' "$detail" | jq -e --arg sid "$sid" '.id == $sid' >/dev/null 2>&1; then
       seen=1
@@ -2086,7 +2093,7 @@ wait_opencode_settle() {
       idle_id="$(printf '%s' "$evidence" | jq -r '.idle_id // empty')"
       idle_outcome="$(printf '%s' "$evidence" | jq -r '.idle_outcome // empty')"
       if [ "$job_count" -gt 0 ]; then
-        job_floor="$(now_ms)"
+        job_floor="$now"
       fi
       if [ "$active_rc" -eq 1 ] && [ "$job_count" -eq 0 ] && [ "$delivered" = "true" ] &&
          [ -n "$idle_at" ] && [ "$idle" -ge "$busy" ] &&
@@ -2505,17 +2512,441 @@ Delivery tag (ignore): $nonce"
   return 1
 }
 
+# codex_session_settle_json <session-id> [<since-ms>] -- bounded read-only
+# Codex rollout evidence for a worker turn.
+codex_session_settle_json() {
+  local sid="${1:-}" since="${2:-0}" py out
+  case "$since" in ''|*[!0-9]*) since=0 ;; esac
+  if py="$(boss_model_py 2>/dev/null)"; then :; else
+    jq -nc --arg sid "$sid" '
+      {status:"unreadable", source:"codex_session", readable:false,
+       session_id:(if $sid == "" then null else $sid end), path:null,
+       last_activity_ms:null, last_record_type:null, last_payload_type:null,
+       turn_complete:false, turn_complete_ms:null, records:0,
+       message:"boss_model.py is missing"}'
+    return 0
+  fi
+  out="$(python3 "$py" session-settle --session-id "$sid" --since-ms "$since" 2>/dev/null || true)"
+  if printf '%s' "$out" | jq -e 'type == "object" and (.readable | type) == "boolean"' >/dev/null 2>&1; then
+    printf '%s\n' "$out"
+  else
+    jq -nc --arg sid "$sid" '
+      {status:"unreadable", source:"codex_session", readable:false,
+       session_id:(if $sid == "" then null else $sid end), path:null,
+       last_activity_ms:null, last_record_type:null, last_payload_type:null,
+       turn_complete:false, turn_complete_ms:null, records:0,
+       message:"the Codex session reader failed"}'
+  fi
+}
+
+# project_turn_activity_json <project> <change> [<since-ms>] -- bounded file
+# activity evidence scoped to the active change's artifacts and worker-dirty
+# files at or after the turn start. Never fails the caller: errors yield an
+# unreadable object.
+project_turn_activity_json() {
+  local project="$1" change="${2:-}" since="${3:-0}" out
+  case "$since" in ''|*[!0-9]*) since=0 ;; esac
+  if [ -z "$project" ] || [ ! -d "$project" ]; then
+    printf '{"ok":false,"readable":false,"artifact_count":0,"artifact_latest_ms":null,"artifact_mtimes":[],"changed_count":0,"changed_latest_ms":null,"changed_paths":[],"last_activity_ms":null,"error":"project directory unavailable"}\n'
+    return 0
+  fi
+  out="$(python3 - "$project" "$change" "$since" <<'PY' 2>/dev/null || true
+import json, os, subprocess, sys
+project, change, since_arg = sys.argv[1], sys.argv[2], sys.argv[3]
+try:
+    since_ms = int(since_arg)
+except ValueError:
+    since_ms = 0
+artifacts = []
+artifact_dir = os.path.join(project, "openspec", "changes", change) if change else ""
+if artifact_dir and os.path.isdir(artifact_dir):
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(artifact_dir):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if seen >= 500:
+                break
+            path = os.path.join(dirpath, name)
+            try:
+                mtime_ms = int(os.stat(path).st_mtime * 1000)
+            except OSError:
+                continue
+            rel = os.path.relpath(path, project).replace(os.sep, "/")
+            artifacts.append({"path": rel, "mtime_ms": mtime_ms})
+            seen += 1
+        if seen >= 500:
+            break
+artifacts.sort(key=lambda item: (-item["mtime_ms"], item["path"]))
+changed = []
+try:
+    proc = subprocess.run(
+        ["git", "-C", project, "status", "--porcelain", "-z", "--untracked-files=all"],
+        capture_output=True,
+    )
+    if proc.returncode == 0:
+        parts = proc.stdout.decode("utf-8", "surrogateescape").split("\0")
+        paths = []
+        i = 0
+        while i < len(parts):
+            entry = parts[i]
+            i += 1
+            if not entry:
+                continue
+            code = entry[:2]
+            path = entry[3:]
+            if code[:1] in ("R", "C") or code[1:2] in ("R", "C"):
+                if i < len(parts):
+                    i += 1
+            paths.append(path)
+        for path in sorted(set(paths)):
+            if (path.startswith(".boss/") or path.startswith("reviews/")
+                    or path.startswith("openspec/")
+                    or path in ("boss.toml", ".gitignore")):
+                continue
+            full = os.path.join(project, path)
+            try:
+                mtime_ms = int(os.stat(full).st_mtime * 1000)
+            except OSError:
+                continue
+            if since_ms > 0 and mtime_ms < since_ms:
+                continue
+            changed.append({"path": path, "mtime_ms": mtime_ms})
+except Exception:
+    changed = []
+changed.sort(key=lambda item: (-item["mtime_ms"], item["path"]))
+artifact_latest = max((item["mtime_ms"] for item in artifacts), default=None)
+changed_latest = max((item["mtime_ms"] for item in changed), default=None)
+values = [v for v in (artifact_latest, changed_latest) if v is not None]
+last_activity = max(values) if values else None
+out = {
+    "ok": True,
+    "readable": bool(artifacts or changed),
+    "artifact_count": len(artifacts),
+    "artifact_latest_ms": artifact_latest,
+    "artifact_mtimes": artifacts[:50],
+    "changed_count": len(changed),
+    "changed_latest_ms": changed_latest,
+    "changed_paths": changed[:50],
+    "last_activity_ms": last_activity,
+}
+print(json.dumps(out, separators=(",", ":")))
+PY
+)"
+  if ! printf '%s' "$out" | jq -e 'type == "object" and (.ok | type) == "boolean"' >/dev/null 2>&1; then
+    printf '{"ok":false,"readable":false,"artifact_count":0,"artifact_latest_ms":null,"artifact_mtimes":[],"changed_count":0,"changed_latest_ms":null,"changed_paths":[],"last_activity_ms":null,"error":"project activity helper failed"}\n'
+  else
+    printf '%s\n' "$out"
+  fi
+}
+
+# wait_codex_settle_evidence <target> <deadline-ms> [<prompt-start-ms>]
+# [<cwd>] [<terminal-at-ms>] -- after Herdr reports terminal for a Codex
+# worker, require bounded quiet/complete evidence from the bound session
+# rollout and project file activity. Falls back to Herdr immediately when no
+# evidence source is readable. Records evidence in settle_diagnostic/journal.
+# Returns 0 settled, 1 timeout.
+wait_codex_settle_evidence() {
+  local target="$1" deadline="$2" prompt_start="${3:-}" cwd="${4:-}" terminal_at="${5:-}"
+  local quiet_ms="${BOSS_CODEX_SETTLE_QUIET_MS:-2000}" poll_ms="${BOSS_CODEX_SETTLE_POLL_MS:-500}"
+  case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=2000 ;; esac
+  case "$poll_ms" in ''|*[!0-9]*|0) poll_ms=500 ;; esac
+  case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
+  case "$terminal_at" in ''|*[!0-9]*|0) terminal_at="$(now_ms)" ;; esac
+  local session_id="" change="" now state herdr_terminal=1 terminal_since="$terminal_at"
+  local session_json session_readable=false session_last="" session_type="" turn_complete=false
+  local project_json project_readable=false project_last="" artifact_latest="" changed_latest=""
+  local last_activity=0 quiet_since="$terminal_at" quiet_for=0 active=false
+  local reason="" rc=0 source="herdr" diag journal_line
+  if [ -n "$cwd" ] && [ -f "$(state_file_for "$cwd")" ]; then
+    change="$(state_read_json "$cwd" | jq -r '.active_change // .active.change // empty' 2>/dev/null || true)"
+  fi
+  while :; do
+    now="$(now_ms)"
+    state="$(agent_state_of "$target")"
+    if [ "$state" = "working" ]; then
+      herdr_terminal=0
+      terminal_since=""
+    elif [ "$herdr_terminal" -eq 0 ] || [ -z "$terminal_since" ]; then
+      herdr_terminal=1
+      terminal_since="$now"
+    fi
+    if [ -z "$session_id" ]; then
+      session_id="$(agent_session_of "$target" 2>/dev/null || true)"
+    fi
+    session_json="$(codex_session_settle_json "$session_id" "$prompt_start")"
+    session_readable="$(printf '%s' "$session_json" | jq -r '.readable // false' 2>/dev/null || printf false)"
+    session_last="$(printf '%s' "$session_json" | jq -r '.last_activity_ms // empty' 2>/dev/null || true)"
+    session_type="$(printf '%s' "$session_json" | jq -r '.last_record_type // empty' 2>/dev/null || true)"
+    turn_complete="$(printf '%s' "$session_json" | jq -r '.turn_complete // false' 2>/dev/null || printf false)"
+    project_json="$(project_turn_activity_json "$cwd" "$change" "$prompt_start")"
+    project_readable="$(printf '%s' "$project_json" | jq -r '.readable // false' 2>/dev/null || printf false)"
+    project_last="$(printf '%s' "$project_json" | jq -r '.last_activity_ms // empty' 2>/dev/null || true)"
+    artifact_latest="$(printf '%s' "$project_json" | jq -r '.artifact_latest_ms // empty' 2>/dev/null || true)"
+    changed_latest="$(printf '%s' "$project_json" | jq -r '.changed_latest_ms // empty' 2>/dev/null || true)"
+    last_activity=0
+    if [ "$session_readable" = "true" ]; then
+      case "$session_last" in ''|*[!0-9]*) ;; *) last_activity="$session_last" ;; esac
+      if [ "$last_activity" -gt "$now" ]; then last_activity="$now"; fi
+    fi
+    if [ "$project_readable" = "true" ]; then
+      case "$project_last" in ''|*[!0-9]*) ;; *) if [ "$project_last" -gt "$last_activity" ]; then last_activity="$project_last"; fi ;; esac
+      if [ "$last_activity" -gt "$now" ]; then last_activity="$now"; fi
+    fi
+    if [ "$state" = "working" ]; then
+      active=true
+      quiet_since="$now"
+      quiet_for=0
+    else
+      active=false
+      quiet_since="$terminal_since"
+      if [ "$last_activity" -gt "$quiet_since" ]; then quiet_since="$last_activity"; fi
+      quiet_for=$(( now - quiet_since ))
+      if [ "$quiet_for" -lt 0 ]; then quiet_for=0; fi
+    fi
+    if [ "$session_readable" = "true" ] && [ "$project_readable" = "true" ]; then
+      source="codex_session+project"
+    elif [ "$session_readable" = "true" ]; then
+      source="codex_session"
+    elif [ "$project_readable" = "true" ]; then
+      source="project"
+    else
+      source="herdr"
+    fi
+    if [ "$session_readable" != "true" ] && [ "$project_readable" != "true" ]; then
+      reason="herdr_fallback"
+      rc=0
+      break
+    fi
+    if [ "$herdr_terminal" -eq 1 ] && [ "$turn_complete" = "true" ]; then
+      reason="turn_complete"
+      rc=0
+      break
+    fi
+    if [ "$herdr_terminal" -eq 1 ] && [ "$active" != "true" ] && [ "$quiet_for" -ge "$quiet_ms" ]; then
+      reason="quiet"
+      rc=0
+      break
+    fi
+    if [ "$now" -ge "$deadline" ]; then
+      reason="timeout"
+      rc=1
+      break
+    fi
+    sleep_ms "$poll_ms"
+  done
+  diag="$(jq -nc \
+    --arg reason "$reason" --arg source "$source" \
+    --arg sid "$session_id" --arg sr "$session_readable" \
+    --arg sl "$session_last" --arg st "$session_type" --arg tc "$turn_complete" \
+    --arg pr "$project_readable" --arg pl "$project_last" \
+    --arg al "$artifact_latest" --arg cl "$changed_latest" \
+    --arg la "$last_activity" --arg qf "$quiet_for" --arg qw "$quiet_ms" \
+    --arg hs "$state" --arg ps "$prompt_start" \
+    --arg active "$active" --arg kind "codex" '
+    def val:
+      if . == "" or . == "null" then null
+      elif . == "true" then true
+      elif . == "false" then false
+      else (tonumber? // .) end;
+    {reason: $reason, kind: "codex", source: $source,
+     session_id: (if $sid == "" then null else $sid end),
+     session_readable: ($sr | val),
+     session_last_activity_at: ($sl | val),
+     session_last_record_type: (if $st == "" then null else $st end),
+     turn_complete: ($tc | val),
+     project_readable: ($pr | val),
+     project_last_activity_at: ($pl | val),
+     artifact_latest_ms: ($al | val),
+     changed_latest_ms: ($cl | val),
+     last_activity_at: ($la | val),
+     quiet_for_ms: ($qf | val),
+     quiet_window_ms: ($qw | val),
+     herdr_state: (if $hs == "" then null else $hs end),
+     active: ($active | val),
+     prompt_start_ms: ($ps | val)}' 2>/dev/null)" || diag="{}"
+  BOSS_CODEX_SETTLE_DIAGNOSTIC="$diag"
+  opencode_settle_diagnostic_record "$cwd" "$diag"
+  if [ -n "$cwd" ] && [ -d "$cwd/.boss" ]; then
+    journal_line="$(printf '%s' "$diag" | jq -r '
+      "Codex worker settle evidence: reason=\(.reason // "unknown") source=\(.source // "unknown") session_readable=\(.session_readable // false) last_activity_at=\(.last_activity_at // "unknown") quiet_for_ms=\(.quiet_for_ms // 0) turn_complete=\(.turn_complete // false) herdr_state=\(.herdr_state // "unknown") artifact_latest_ms=\(.artifact_latest_ms // "unknown")"' 2>/dev/null || true)"
+    [ -n "$journal_line" ] && journal_append "$cwd" "$journal_line"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    log "warning: Codex worker $target did not produce quiet/complete settle evidence before the timeout"
+  fi
+  return "$rc"
+}
+
+# guard_plan_artifacts <project> <change> -- bounded artifact guard after the
+# explore plan worker settles. Polls worker/session/file activity while required
+# artifacts are incomplete, advances when artifacts become ready, pauses with
+# artifacts_missing only once the worker is quiet, and returns a timeout when
+# activity continues until the bounded deadline. Prints a guard evidence JSON
+# object. Returns 0 ready, 1 timeout, 2 quiet with artifacts missing.
+guard_plan_artifacts() {
+  local project="$1" change="$2"
+  local timeout="$BOSS_ARTIFACT_GUARD_TIMEOUT_MS" poll_ms="$BOSS_ARTIFACT_GUARD_POLL_MS"
+  local quiet_ms="$BOSS_CODEX_SETTLE_QUIET_MS" effective_quiet
+  case "$timeout" in ''|*[!0-9]*|0) timeout=180000 ;; esac
+  case "$poll_ms" in ''|*[!0-9]*|0) poll_ms=500 ;; esac
+  case "$quiet_ms" in ''|*[!0-9]*) quiet_ms=2000 ;; esac
+  local state worker kind agent pane_id target session_id prompt_start
+  local started_at start_ms deadline now
+  local artifacts_json project_json session_json
+  local herdr_state="" session_readable=false session_last="" turn_complete=false
+  local project_readable=false project_last="" artifact_latest="" changed_latest=""
+  local last_activity=0 quiet_since="" quiet_for=0 active=false complete=false
+  local outcome="" rc=0 elapsed_ms guard_json summary
+  state="$(state_read_json "$project")"
+  worker="$(printf '%s' "$state" | jq -c '.workers.plan // .plan_worker // {}' 2>/dev/null || printf '{}')"
+  kind="$(printf '%s' "$worker" | jq -r '.kind // empty' 2>/dev/null || true)"
+  agent="$(printf '%s' "$worker" | jq -r '.agent // empty' 2>/dev/null || true)"
+  pane_id="$(printf '%s' "$worker" | jq -r '.pane_id // empty' 2>/dev/null || true)"
+  session_id="$(printf '%s' "$worker" | jq -r '.session_id // empty' 2>/dev/null || true)"
+  target="${agent:-$pane_id}"
+  prompt_start="$(printf '%s' "$state" | jq -r '.settle_diagnostic.prompt_start_ms // .workers.plan.turn_started_ms // 0' 2>/dev/null || printf 0)"
+  case "$prompt_start" in ''|*[!0-9]*) prompt_start=0 ;; esac
+  effective_quiet="$quiet_ms"
+  if [ "$kind" != "codex" ]; then effective_quiet=0; fi
+  started_at="$(now_iso)"
+  start_ms="$(now_ms)"
+  deadline=$(( start_ms + timeout ))
+  project_json='{"ok":false,"readable":false,"artifact_count":0,"artifact_latest_ms":null,"artifact_mtimes":[],"changed_count":0,"changed_latest_ms":null,"changed_paths":[],"last_activity_ms":null}'
+  while :; do
+    now="$(now_ms)"
+    artifacts_json="$(artifacts_ready_json "$project" "$change")"
+    if printf '%s' "$artifacts_json" | jq -e '.ready == true' >/dev/null 2>&1; then
+      outcome="artifacts_ready"
+      rc=0
+      break
+    fi
+    herdr_state=""
+    if [ -n "$target" ]; then herdr_state="$(agent_state_of "$target")"; fi
+    session_readable=false
+    session_last=""
+    turn_complete=false
+    if [ "$kind" = "codex" ]; then
+      if [ -z "$session_id" ] && [ -n "$target" ]; then
+        session_id="$(agent_session_of "$target" 2>/dev/null || true)"
+      fi
+      session_json="$(codex_session_settle_json "$session_id" "$prompt_start")"
+      session_readable="$(printf '%s' "$session_json" | jq -r '.readable // false' 2>/dev/null || printf false)"
+      session_last="$(printf '%s' "$session_json" | jq -r '.last_activity_ms // empty' 2>/dev/null || true)"
+      turn_complete="$(printf '%s' "$session_json" | jq -r '.turn_complete // false' 2>/dev/null || printf false)"
+    fi
+    project_json="$(project_turn_activity_json "$project" "$change" "$prompt_start")"
+    project_readable="$(printf '%s' "$project_json" | jq -r '.readable // false' 2>/dev/null || printf false)"
+    project_last="$(printf '%s' "$project_json" | jq -r '.last_activity_ms // empty' 2>/dev/null || true)"
+    artifact_latest="$(printf '%s' "$project_json" | jq -r '.artifact_latest_ms // empty' 2>/dev/null || true)"
+    changed_latest="$(printf '%s' "$project_json" | jq -r '.changed_latest_ms // empty' 2>/dev/null || true)"
+    last_activity=0
+    if [ "$session_readable" = "true" ]; then
+      case "$session_last" in ''|*[!0-9]*) ;; *) last_activity="$session_last" ;; esac
+      if [ "$last_activity" -gt "$now" ]; then last_activity="$now"; fi
+    fi
+    if [ "$project_readable" = "true" ]; then
+      case "$project_last" in ''|*[!0-9]*) ;; *) if [ "$project_last" -gt "$last_activity" ]; then last_activity="$project_last"; fi ;; esac
+      if [ "$last_activity" -gt "$now" ]; then last_activity="$now"; fi
+    fi
+    complete=false
+    if [ "$herdr_state" = "working" ]; then
+      active=true
+      quiet_since="$now"
+      quiet_for=0
+    else
+      active=false
+      quiet_since="$start_ms"
+      if [ "$last_activity" -gt "$quiet_since" ]; then quiet_since="$last_activity"; fi
+      quiet_for=$(( now - quiet_since ))
+      if [ "$quiet_for" -lt 0 ]; then quiet_for=0; fi
+      if [ "$kind" = "codex" ] && [ "$session_readable" = "true" ] && [ "$turn_complete" = "true" ]; then
+        complete=true
+      fi
+    fi
+    if [ "$active" != "true" ] && { [ "$complete" = "true" ] || [ "$quiet_for" -ge "$effective_quiet" ]; }; then
+      outcome="artifacts_missing"
+      rc=2
+      break
+    fi
+    if [ "$now" -ge "$deadline" ]; then
+      outcome="worker_settle_timeout"
+      rc=1
+      break
+    fi
+    sleep_ms "$poll_ms"
+  done
+  artifacts_json="$(artifacts_ready_json "$project" "$change")"
+  project_json="$(project_turn_activity_json "$project" "$change" "$prompt_start")"
+  elapsed_ms=$(( $(now_ms) - start_ms ))
+  guard_json="$(jq -nc \
+    --arg outcome "$outcome" --arg change "$change" \
+    --arg started_at "$started_at" --arg at "$(now_iso)" \
+    --argjson elapsed "$elapsed_ms" --argjson timeout "$timeout" \
+    --argjson quiet_window "$effective_quiet" \
+    --argjson artifacts "$artifacts_json" --argjson p "$project_json" \
+    --arg kind "$kind" --arg agent "$agent" --arg pane "$pane_id" \
+    --arg sid "$session_id" --arg hs "$herdr_state" \
+    --arg sr "$session_readable" --arg sl "$session_last" \
+    --arg tc "$turn_complete" --arg pr "$project_readable" \
+    --arg pl "$project_last" --arg al "$artifact_latest" \
+    --arg cl "$changed_latest" --arg la "$last_activity" \
+    --arg qf "$quiet_for" --arg active "$active" \
+    --arg ps "$prompt_start" '
+    def val:
+      if . == "" or . == "null" then null
+      elif . == "true" then true
+      elif . == "false" then false
+      else (tonumber? // .) end;
+    {outcome: $outcome, change: $change, started_at: $started_at, at: $at,
+     elapsed_ms: $elapsed, timeout_ms: $timeout, quiet_window_ms: $quiet_window,
+     artifacts: $artifacts,
+     artifact_mtimes: (($p.artifact_mtimes // []) | .[0:50]),
+     artifact_latest_ms: ($p.artifact_latest_ms // null),
+     changed_paths: (($p.changed_paths // []) | map(.path) | .[0:50]),
+     changed_latest_ms: ($p.changed_latest_ms // null),
+     worker: {
+       kind: (if $kind == "" then null else $kind end),
+       agent: (if $agent == "" then null else $agent end),
+       pane_id: (if $pane == "" then null else $pane end),
+       session_id: (if $sid == "" then null else $sid end),
+       herdr_state: (if $hs == "" then null else $hs end),
+       session_readable: ($sr | val),
+       session_last_activity_at: ($sl | val),
+       turn_complete: ($tc | val),
+       project_readable: ($pr | val),
+       project_last_activity_at: ($pl | val),
+       artifact_latest_ms: ($al | val),
+       changed_latest_ms: ($cl | val),
+       last_activity_at: ($la | val),
+       quiet_for_ms: ($qf | val),
+       active: ($active | val),
+       prompt_start_ms: ($ps | val)
+     }}' 2>/dev/null)" || guard_json="{}"
+  if [ -f "$(state_file_for "$project")" ]; then
+    state_update "$project" '.artifact_guard = $g | .updated_at = $at' \
+      --argjson g "$guard_json" --arg at "$(now_iso)" 2>/dev/null || true
+  fi
+  if [ -d "$project/.boss" ]; then
+    summary="$(printf '%s' "$guard_json" | jq -r '
+      "artifact guard for \(.change): outcome=\(.outcome) elapsed_ms=\(.elapsed_ms) quiet_for_ms=\(.worker.quiet_for_ms // 0) active=\(.worker.active // false) session_readable=\(.worker.session_readable // false) turn_complete=\(.worker.turn_complete // false) artifacts_ready=\(.artifacts.ready // false) artifact_mtimes=" + (((.artifact_mtimes // []) | map("\(.path)@\(.mtime_ms // 0)") | join(",")))' 2>/dev/null || true)"
+    [ -n "$summary" ] && journal_append "$project" "$summary"
+  fi
+  printf '%s\n' "$guard_json"
+  return "$rc"
+}
+
 # wait_worker_settle <agent-or-pane> [<timeout-ms>] [<kind>] [<session-id>]
 # [<prompt-start-ms>] [<cwd>] -- wait until the native agent settles
 # (idle/done/blocked). OpenCode mini keeps Herdr's status idle during a turn,
 # so for kind=opencode wait on the OpenCode session timing record instead.
+# Codex requires bounded quiet/complete evidence after Herdr reports terminal.
 # Returns 0 on settlement, 1 on timeout, and 2 when a real OpenCode runtime
 # cannot bind the worker to a readable session; the Herdr fallback is only for
 # stub environments where the OpenCode session list is unavailable.
 wait_worker_settle() {
   local target="$1" timeout="${2:-$BOSS_AGENT_SETTLE_TIMEOUT_MS}" kind="${3:-}" sid="${4:-}"
   local prompt_start="${5:-}" cwd="${6:-}" nonce="${BOSS_LAST_PROMPT_NONCE:-}"
-  local out rc state deadline
+  local out rc state deadline settle_start terminal_at
   if [ "$kind" = "opencode" ]; then
     local oc_rc=0 available=0 resolved="" diag
     if [ -n "$sid" ]; then
@@ -2565,26 +2996,52 @@ wait_worker_settle() {
     # OpenCode session listing is unavailable (stub/test runtime): fall back
     # to the native Herdr settle wait below.
   fi
-  deadline=$(( $(now_ms) + timeout ))
+  settle_start="$(now_ms)"
+  deadline=$(( settle_start + timeout ))
+  terminal_at=0
   if out="$(exec 8>&-; herdr agent wait "$target" --until idle --until "done" --until blocked --timeout "$timeout" 2>&1)"; then
-    return 0
-  fi
-  state="$(agent_state_of "$target")"
-  case "$state" in
-    idle|done|blocked) return 0 ;;
-    "") return 0 ;;
-  esac
-  while [ "$(now_ms)" -lt "$deadline" ]; do
+    terminal_at="$(now_ms)"
+  else
     state="$(agent_state_of "$target")"
     case "$state" in
-      idle|done|blocked) return 0 ;;
-      "") return 0 ;;
-      working|unknown) ;;
+      idle|done|blocked|"") terminal_at="$(now_ms)" ;;
     esac
-    sleep 0.2 2>/dev/null || sleep 1
-  done
-  log "warning: agent $target did not settle within ${timeout}ms (last state: ${state:-unknown})"
-  return 1
+  fi
+  if [ "$terminal_at" -eq 0 ]; then
+    while [ "$(now_ms)" -lt "$deadline" ]; do
+      state="$(agent_state_of "$target")"
+      case "$state" in
+        idle|done|blocked|"") terminal_at="$(now_ms)"; break ;;
+        working|unknown) ;;
+      esac
+      sleep 0.2 2>/dev/null || sleep 1
+    done
+  fi
+  if [ "$terminal_at" -eq 0 ]; then
+    if [ "$kind" = "codex" ]; then
+      local to_diag
+      to_diag="$(jq -nc --arg hs "${state:-unknown}" --arg ps "${prompt_start:-0}" --arg qw "${BOSS_CODEX_SETTLE_QUIET_MS:-2000}" '
+        def val: if . == "" or . == "null" then null elif . == "true" then true elif . == "false" then false else (tonumber? // .) end;
+        {reason:"timeout", kind:"codex", source:"herdr", session_id:null,
+         session_readable:false, session_last_activity_at:null,
+         session_last_record_type:null, turn_complete:false,
+         project_readable:false, project_last_activity_at:null,
+         artifact_latest_ms:null, changed_latest_ms:null,
+         last_activity_at:null, quiet_for_ms:0, quiet_window_ms:($qw | val),
+         herdr_state:$hs, active:true, prompt_start_ms:($ps | val)}' 2>/dev/null || printf '{}')"
+      BOSS_CODEX_SETTLE_DIAGNOSTIC="$to_diag"
+      opencode_settle_diagnostic_record "$cwd" "$to_diag"
+      if [ -n "$cwd" ] && [ -d "$cwd/.boss" ]; then
+        journal_append "$cwd" "Codex worker settle evidence: reason=timeout source=herdr session_readable=false last_activity_at=unknown quiet_for_ms=0 turn_complete=false herdr_state=${state:-unknown}"
+      fi
+    fi
+    log "warning: agent $target did not settle within ${timeout}ms (last state: ${state:-unknown})"
+    return 1
+  fi
+  if [ "$kind" = "codex" ]; then
+    wait_codex_settle_evidence "$target" "$deadline" "$prompt_start" "$cwd" "$terminal_at" || return $?
+  fi
+  return 0
 }
 
 close_worker_tabs() {

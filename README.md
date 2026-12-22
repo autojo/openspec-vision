@@ -309,6 +309,31 @@ and timeout with `worker_settle_timeout`. The last evidence is shown in status,
 journal and operator requests. Stub environments without an OpenCode session
 API keep the Herdr fallback.
 
+Codex workers require bounded quiet/complete settlement evidence after Herdr
+reports `idle`, `done` or `blocked`. The runtime reads the bound Codex session
+rollout (last record timestamp/type and turn-completion markers) and project
+activity scoped to the active change artifacts and worker changes since the
+prompt start. A clear turn-completion record settles immediately; otherwise
+the state must stay terminal and quiet for `BOSS_CODEX_SETTLE_QUIET_MS`
+(default 2000 ms, polled with `BOSS_CODEX_SETTLE_POLL_MS`). If no session or
+project evidence is readable, the runtime keeps the existing Herdr fallback
+without inventing evidence. Continued activity reaches the existing
+`BOSS_AGENT_SETTLE_TIMEOUT_MS` and pauses with `worker_settle_timeout`; the
+observed source, session readability, last activity, quiet duration and
+turn-complete flag are recorded in `settle_diagnostic` and the journal.
+
+After an explore plan worker settles, a bounded artifact guard polls while
+worker/session or artifact activity continues, advances to apply as soon as
+`artifacts_ready` becomes true, and pauses with `artifacts_missing` only after
+the worker is quiet and artifacts remain incomplete. Non-Codex workers keep
+the existing fast behavior unless their Herdr state still shows active work.
+The guard is bounded by `BOSS_ARTIFACT_GUARD_TIMEOUT_MS` (default 180000 ms,
+polled with `BOSS_ARTIFACT_GUARD_POLL_MS`); a worker that never becomes quiet
+ends with the existing `worker_settle_timeout` outcome. Artifact mtimes, worker
+activity evidence and the guard outcome are recorded in state
+(`artifact_guard`), the journal, status output and the `artifacts_missing`
+operator request context; complete prewritten changes still skip exploration.
+
 ### Supervised queue runs
 
 `boss queue run --project <path>` starts a project supervisor or reports the

@@ -50,8 +50,32 @@ Event types map to meaningful boundaries only: `change-started`,
 `exploration-skipped`, `exploration-complete`, `apply-settled`,
 `test-gate-passed`, `test-gate-failed`, `review-clean`, `review-findings`,
 `change-archived`, `request-created`, `request-answered`,
-`agent-decision`, `model-mismatch`, `quota-wait`, `quota-resume`,
-`supervisor-stopped`, `supervisor-failed`, `queue-drained`.
+`agent-decision`, `turn-heartbeat`, `model-mismatch`, `quota-wait`,
+`quota-resume`, `supervisor-stopped`, `supervisor-failed`,
+`queue-drained`.
+
+### Periodic active-turn heartbeat and stall detection
+
+The supervisor/run loop tracks the active child and worker phase. While a
+change or worker turn is active, every `[agent] heartbeat_s` seconds (default
+600) it emits one `turn-heartbeat` event with a bounded progress snapshot:
+change, phase, elapsed time, current state/journal mtimes, current test log
+size/mtime and tail summary, suite-lock holder, worker kind/runner/session and
+whether the child/worker process is still alive. Heartbeat slots are keyed by
+change + phase + slot timestamp/window so repeated polls in the same slot do
+not duplicate events, and no heartbeat is emitted while idle, waiting for an
+operator request or waiting for quota.
+
+A heartbeat event follows the same event/notifier path and, when agent policy
+is enabled, wakes the boss agent with the snapshot and current status so it
+can inspect session/pane/log evidence and decide to keep waiting, notify the
+operator, retry, stop or escalate before a two-hour settle timeout. Heartbeats
+do not interrupt a running worker; they are observation prompts. If no agent
+is available or the agent turn is busy, the event remains visible to status
+and `notify_command`, and the next heartbeat slot is scheduled without
+hot-looping. This restores the old Boss waiter's periodic “check why this is
+taking long” behavior as a runtime-owned, cross-project mechanism instead of
+an ad-hoc shell loop per project.
 
 ### Visibility and notifier
 
@@ -103,6 +127,8 @@ Config `[agent]` (operator-owned, validated like other config):
 - `max_auto_extra_rounds` — default 2 extra rounds total for a budget window
   occurrence; `continue` resets to configured limits without extra allowance,
   `continue-extra` may add up to the remaining allowance.
+- `heartbeat_s` — positive integer seconds between active-turn heartbeat
+  events, default 600.
 - `notify_command` — optional command for event notifications.
 
 Counters live under `.boss/state.json` (`agent_policy`) and reset when the
@@ -129,9 +155,13 @@ operator-facing skill continues to wait for the operator.
 - **[Agent misreads evidence]** → Runtime validates allowed action, evidence
   presence and caps; ambiguous cases escalate; every decision is journaled
   with reasons.
-- **[Agent cost/latency]** → Wakeups occur only at meaningful decision events
-  and use existing runner/tab machinery serially; routine transitions stay
-  deterministic and token-free.
+- **[Agent cost/latency]** → Wakeups occur at meaningful decision events and
+  configured heartbeat slots, use existing runner/tab machinery serially, and
+  heartbeat slots are deduplicated; routine transitions stay deterministic and
+  token-free. Operators can raise `heartbeat_s` or disable agent policy.
+- **[Heartbeat spam on idle or waiting]** → Heartbeats run only while a change
+  or worker turn is active; idle, operator-request and quota waiting paths use
+  the existing quiet wait behavior.
 - **[Notifier command hangs]** → Invoke with a bounded timeout/background
   handling and warning logging; failures never block loop progress.
 - **[Event duplication after crash]** → Dedupe keys and persisted events keep

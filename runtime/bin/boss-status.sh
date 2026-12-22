@@ -138,6 +138,7 @@ status_build_json() {
         last_review: $last_review,
         last_result: ($s.last_result // null),
         settle_diagnostic: ($s.settle_diagnostic // null),
+        artifact_guard: ($s.artifact_guard // null),
         model: ($s.model // $worker.model // null),
         limits: $limits,
         effective_limits: $effective_limits,
@@ -231,7 +232,15 @@ cmd_status() {
      else "last review: -" end),
     (if .settle_diagnostic != null then
        (.settle_diagnostic) as $sd
-       | "worker settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) delivered_at=\($sd.delivered_at | sval) idle_at=\($sd.idle_at | sval) busy=\($sd.busy | sval) idle=\($sd.idle | sval)"
+       | if ($sd.kind // "") == "codex" then
+           "worker settle evidence: reason=\($sd.reason // "unknown") source=\($sd.source // "unknown") session_readable=\($sd.session_readable | sval) last_activity_at=\($sd.last_activity_at | sval) quiet_for_ms=\($sd.quiet_for_ms | sval) turn_complete=\($sd.turn_complete | sval) herdr_state=\($sd.herdr_state | sval) artifact_latest_ms=\($sd.artifact_latest_ms | sval)"
+         else
+           "worker settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) delivered_at=\($sd.delivered_at | sval) idle_at=\($sd.idle_at | sval) busy=\($sd.busy | sval) idle=\($sd.idle | sval)"
+         end
+     else empty end),
+    (if .artifact_guard != null then
+       (.artifact_guard) as $ag
+       | "artifact guard: outcome=\($ag.outcome // "unknown") elapsed_ms=\($ag.elapsed_ms // 0) active=\($ag.worker.active // false | sval) quiet_for_ms=\($ag.worker.quiet_for_ms // 0 | sval) artifacts_ready=\($ag.artifacts.ready // false | sval) artifact_mtimes=" + (((($ag.artifact_mtimes // []) | map("\(.path)@\(.mtime_ms // 0)") | join(","))))
      else empty end),
     "limits: max_apply_fix_rounds=\(.limits.max_apply_fix_rounds // 3) max_review_rounds=\(.limits.max_review_rounds // 5)",
     "effective limits: max_apply_fix_rounds=\(.effective_limits.max_apply_fix_rounds // 3) max_review_rounds=\(.effective_limits.max_review_rounds // 5)",
@@ -365,7 +374,15 @@ queue_watch_render() {
     (if .pending_request then "Request \(.pending_request.id): \(.pending_request.reason)" else empty end),
     (if .settle_diagnostic then
        (.settle_diagnostic) as $sd
-       | "Settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) idle_at=\($sd.idle_at | sval)"
+       | if ($sd.kind // "") == "codex" then
+           "Settle evidence: reason=\($sd.reason // "unknown") source=\($sd.source // "unknown") session_readable=\($sd.session_readable | sval) last_activity_at=\($sd.last_activity_at | sval) quiet_for_ms=\($sd.quiet_for_ms | sval) turn_complete=\($sd.turn_complete | sval)"
+         else
+           "Settle evidence: reason=\($sd.reason // "unknown") active=\($sd.active | sval) jobs=\($sd.running_jobs | sval) delivered=\($sd.delivered | sval) idle_at=\($sd.idle_at | sval)"
+         end
+     else empty end),
+    (if .artifact_guard then
+       (.artifact_guard) as $ag
+       | "Artifact guard: outcome=\($ag.outcome // "unknown") elapsed_ms=\($ag.elapsed_ms // 0) artifacts_ready=\($ag.artifacts.ready // false | sval)"
      else empty end),
     (if .supervisor.last_error then "Detail: \(.supervisor.last_error)" else empty end),
     (if .current_test.status == "waiting_suite_lock" then

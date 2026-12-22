@@ -35,6 +35,25 @@ The supervisor SHALL append one durable JSON object per meaningful loop boundary
 - **WHEN** the supervisor or run process restarts while a change is active
 - **THEN** existing events remain readable and no duplicate event is created for an already recorded transition
 
+### Requirement: Periodic active-turn heartbeat
+
+While a change or worker turn is active, the supervisor SHALL emit one `turn-heartbeat` event per configured `heartbeat_s` slot with a bounded progress snapshot (phase, elapsed time, state/journal activity, test log activity, suite lock and worker/session state). Heartbeats SHALL wake the boss agent or notifier like other events, SHALL NOT run while idle, waiting for a request or waiting for quota, and SHALL NOT duplicate within one slot.
+
+#### Scenario: Active long turn emits heartbeat
+
+- **WHEN** an apply or test turn stays active for a configured heartbeat interval
+- **THEN** one heartbeat event is appended with elapsed time, phase, log/state activity and worker/session evidence, and the configured boss agent or notifier is invoked once
+
+#### Scenario: Heartbeat lets boss inspect a slow worker
+
+- **WHEN** a worker or test gate runs longer than expected and a heartbeat fires
+- **THEN** the boss agent receives the snapshot and may keep waiting, notify the operator, retry, stop or escalate before the settle timeout
+
+#### Scenario: Idle and waiting states stay quiet
+
+- **WHEN** the supervisor is idle, waiting for an unanswered request or waiting for quota
+- **THEN** no heartbeat events or agent wakeups are generated
+
 ### Requirement: Boss-agent wakeup and fallback
 
 For decision-worthy events (actionable pauses, budget exhaustion, model mismatch, repeated failures and requests), the supervisor SHALL invoke the configured `roles.boss` runner with the event JSON, current status and bounded policy context when agent policy is enabled. Agent wakeup SHALL be bounded and serialized so one event does not spawn concurrent agent turns, and an unavailable or failed agent turn SHALL fall back to the existing unanswered operator request.

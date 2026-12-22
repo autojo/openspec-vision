@@ -5,5 +5,8 @@
 - [x] boss-supervisor — done
 - [x] boss-claude-openspec-spelling — done
 - [x] boss-queue-runner-overrides — done
-- [ ] boss-codex-settle-guard — pending
+- [ ] boss-codex-settle-guard — active
+- [ ] boss-opencode-settle-history — pending
+- [ ] boss-opencode-model-pin — pending
+- [ ] boss-gate-evidence-for-review — pending
 - [ ] boss-agent-event-supervision — pending

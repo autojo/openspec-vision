@@ -4,9 +4,10 @@
 
 - [ ] 1.1 Add optional `[agent]` config validation to `runtime/bin/boss-lib.sh`
       with `enabled`, `max_auto_retries` (default 2),
-      `max_auto_extra_rounds` (default 2) and `notify_command`; verify
-      defaults without a table, default-on only with `roles.boss`, explicit
-      disable and named errors for bad keys/types/limits
+      `max_auto_extra_rounds` (default 2), `heartbeat_s` (default 600) and
+      `notify_command`; verify defaults without a table, default-on only with
+      `roles.boss`, explicit disable, custom heartbeat interval and named
+      errors for bad keys/types/limits
 - [ ] 1.2 Persist and reset autonomous decision counters under
       `.boss/state.json` (`agent_policy`) per change/error kind and per budget
       window; verify status/run JSON report remaining caps and a new change or
@@ -32,6 +33,18 @@
 - [ ] 2.4 Add event/status/notifier regressions and documentation updates;
       verify status text/JSON/status-tab output shows the archived→started
       transition and unread count
+- [ ] 2.5 Implement the periodic active-turn heartbeat in the supervisor/run
+      loop: while a child/worker turn is active and not idle, waiting for a
+      request or waiting for quota, emit one deduplicated `turn-heartbeat`
+      event per `heartbeat_s` slot with phase, elapsed time, state/journal
+      and test-log activity, suite-lock holder and worker/session evidence;
+      verify active-turn heartbeat emission, idle/waiting quietness and
+      restart-safe slot dedupe
+- [ ] 2.6 Route heartbeat events through the same serialized boss-agent
+      wakeup/notifier path so the agent can inspect a long or stalled worker
+      and keep waiting, notify, retry, stop or escalate before the two-hour
+      settle timeout; verify an agent/notifier wakeup per slot, no concurrent
+      agent turns, and an unavailable agent still leaves the event visible
 
 ## 3. Boss-agent wakeup and bounded autonomous decisions
 

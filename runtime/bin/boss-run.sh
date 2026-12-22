@@ -363,7 +363,9 @@ pause_worker_turn_failure() {
   settle_json="$(state_read_json "$project" | jq -c '.settle_diagnostic // null' 2>/dev/null || printf null)"
   settle_summary="$(printf '%s' "$settle_json" | jq -r '
     def v: if . == null then "?" else tostring end;
-    if . == null then "" else
+    if . == null then "" elif .kind == "codex" then
+      " (evidence: reason=\(.reason // "unknown") source=\(.source // "unknown") session_readable=\(.session_readable | v) last_activity_at=\(.last_activity_at | v) quiet_for_ms=\(.quiet_for_ms | v) turn_complete=\(.turn_complete | v) herdr_state=\(.herdr_state | v))"
+    else
       " (evidence: reason=\(.reason // "unknown") active=\(.active | v) jobs=\(.running_jobs | v) delivered=\(.delivered | v) idle_at=\(.idle_at | v) busy=\(.busy | v) idle=\(.idle | v))"
     end' 2>/dev/null || true)"
   case "$rc" in
@@ -995,11 +997,30 @@ cmd_run() {
             break
           fi
           if [ "$gate_rc" -eq 3 ]; then continue; fi
-          if ! artifacts_ready "$project" "$active"; then
-            local art art_result
-            art="$(artifacts_ready_json "$project" "$active")"
-            art_result="$(jq -nc --arg change "$active" --argjson a "$art" --arg at "$(now_iso)" \
-              '{status: "artifacts_missing", change: $change, artifacts: $a, at: $at}')"
+          local guard_rc=0 guard_json guard_settle art art_result timeout_result
+          guard_json="$(guard_plan_artifacts "$project" "$active")" || guard_rc=$?
+          guard_settle="$(state_read_json "$project" | jq -c '.settle_diagnostic // null' 2>/dev/null || printf null)"
+          if [ "$guard_rc" -eq 1 ]; then
+            timeout_result="$(jq -nc --arg change "$active" --arg phase "explore" --arg at "$(now_iso)" \
+              --argjson g "$guard_json" --argjson sd "$guard_settle" '
+              {status: "worker_settle_timeout", change: $change, phase: $phase,
+               operation: "explore", artifact_guard: $g, at: $at}
+              + (if $sd == null then {} else {settle_diagnostic: $sd} end)')"
+            if pause_change "$project" "because the worker remained active during the explore artifact guard" "$timeout_result" "$timeout_result"; then
+              outcome="worker_settle_timeout"
+            else
+              outcome="${PAUSE_OUTCOME:-stopped}"
+            fi
+            stop_loop=1
+            break
+          fi
+          if [ "$guard_rc" -ne 0 ]; then
+            art="$(printf '%s' "$guard_json" | jq -c '.artifacts // {}' 2>/dev/null || printf '{}')"
+            art_result="$(jq -nc --arg change "$active" --argjson a "$art" --argjson g "$guard_json" \
+              --argjson sd "$guard_settle" --arg at "$(now_iso)" '
+              {status: "artifacts_missing", change: $change, artifacts: $a,
+               artifact_guard: $g, at: $at}
+              + (if $sd == null then {} else {settle_diagnostic: $sd} end)')"
             if pause_change "$project" "because exploration did not write the change artifacts" "$art_result" "$art_result"; then
               outcome="artifacts_missing"
             else

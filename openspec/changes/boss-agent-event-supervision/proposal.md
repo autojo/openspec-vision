@@ -25,6 +25,11 @@ message feed in Boss.
 - Wake the configured `roles.boss` agent at decision-worthy events with the
   event JSON, current status and bounded policy context; when no boss agent is
   configured or available, keep the existing operator-request flow.
+- Add a periodic active-turn heartbeat/watchdog: while a child or worker turn
+  runs, emit progress snapshots (state, journal/test log activity, suite lock,
+  worker/session state, elapsed time) and wake the boss agent or notifier so
+  long or stalled turns are inspected and acted on instead of waiting silently
+  until the two-hour settle timeout.
 - Allow the boss agent to make bounded autonomous decisions and record them as
   audited `source = "boss-agent"` answers/decisions: retry transient
   `artifacts_missing` only with evidence of late artifacts or an active worker,
@@ -47,9 +52,9 @@ None.
 
 ### Modified Capabilities
 
-- `boss-supervisor`: structured transition events, agent wakeups at decision
-  boundaries, operator-visible event feed/notifications and audited autonomous
-  decisions.
+- `boss-supervisor`: structured transition events, periodic active-turn
+  heartbeats, agent wakeups at decision boundaries and long-running turns,
+  operator-visible event feed/notifications and audited autonomous decisions.
 - `boss-autonomous-loop`: runtime and boss-agent request-answer semantics with
   bounded, evidence-based autonomous policy and escalation.
 - `boss-project-config`: optional agent/notification policy configuration in
