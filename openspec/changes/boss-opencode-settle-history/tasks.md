@@ -49,10 +49,10 @@
 
 ## Verification
 
-- Runtime acceptance gate for `boss-opencode-settle-history` commit `31fa8a3`
-  (`boss-opencode-settle-history-test-4rigSJWv`, 2026-12-22T15:26:57,
-  exit_code 0): **1995 passed, 0 failed**; log
-  `/home/ps/.local/state/openspec-boss/logs/boss-opencode-settle-history-test-4rigSJWv`.
+- Runtime acceptance gate for `boss-opencode-settle-history` reviewed commit
+  `8d5337d` (`boss-opencode-settle-history-test-I6fGqeYb`,
+  2026-12-22T16:29:15, exit_code 0): **2004 passed, 0 failed**; log
+  `/home/ps/.local/state/openspec-boss/logs/boss-opencode-settle-history-test-I6fGqeYb`.
 - Review-fix focused diagnostics: paginated history **33/33**, paged and
   fallback e2e **22/22**, fallback rejection and preflight-idle **21/21**,
   live diagnostics **18/18**.

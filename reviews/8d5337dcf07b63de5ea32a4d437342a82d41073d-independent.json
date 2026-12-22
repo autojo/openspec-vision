@@ -1,0 +1,13 @@
+{
+  "verdict": "findings",
+  "findings": [
+    {
+      "severity": "P3",
+      "file": "openspec/changes/boss-opencode-settle-history/tasks.md",
+      "line": 52,
+      "title": "Verification block cites the parent commit's 1995-test gate, not this commit's 2004-test gate",
+      "description": "tasks.md:52-55 cites only the runtime acceptance gate for commit `31fa8a3` (`boss-opencode-settle-history-test-4rigSJWv`, 1995 passed, 0 failed) plus focused diagnostics (33+22+21+18 = 94, matching the new 36b block). The gate for this commit itself ran at 16:29:15 and recorded `test gate for boss-opencode-settle-history: pass (executed 2004)` in `.boss/journal.md` (log `/home/ps/.local/state/openspec-boss/logs/boss-opencode-settle-history-test-I6fGqeYb` ending `2004 passed, 0 failed`, `.boss/test-operation.json` exit_code 0). Update the Verification section to cite this commit's full-suite count and log (or add it on the integration/archive pass) so the reported full-suite evidence matches the reviewed tree."
+    }
+  ],
+  "reviewed_sha": "8d5337dcf07b63de5ea32a4d437342a82d41073d"
+}
